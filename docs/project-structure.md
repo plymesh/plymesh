@@ -1,0 +1,37 @@
+# 目录规范
+
+| 目录 | 放什么 | 不放什么 |
+|---|---|---|
+| `crates/` | 供开发者引用的库 | 可执行程序 |
+| `apps/` | 供用户直接运行的程序 | 可复用的协议或传输逻辑 |
+| `examples/` | SDK 示例，每个示例是一个独立的小项目 | 正式产品功能 |
+| `deploy/` | Dockerfile、systemd 单元、示例配置 | 真实密钥、线上配置 |
+| `docs/sdk/` | 面向开发者的使用文档 | 设计稿、计划 |
+| `docs/app/` | 面向用户的安装和使用文档 | 设计稿、计划 |
+| `scripts/` | 构建和检查脚本 | 一次性的个人脚本 |
+
+目录在有实际内容时才创建，不提交空目录。
+
+## 模块
+
+| 模块 | 职责 | 状态 |
+|---|---|---|
+| `crates/plymesh-proto` | 协议格式和公共类型 | 骨架 |
+| `crates/plymesh` | 核心 P2P 库，对外入口 | 骨架 |
+| `crates/plymesh-netstack` | 用户态网络栈、子网路由 | 未创建 |
+| `crates/plymesh-ffi` | 其他语言的绑定 | 未创建 |
+| `apps/plymesh-relay` | 自建中继服务端 | 骨架 |
+| `apps/plymesh-vpn` | 开箱即用的组网客户端 | 未创建 |
+
+## 依赖规则
+
+1. `apps/` 可以依赖 `crates/`，反过来不行。
+2. `plymesh` 不能依赖虚拟网卡、`plymesh-netstack` 或 `plymesh-ffi`，必须能在普通权限的进程里运行。
+3. `plymesh-proto` 位于最底层，不依赖其他 Plymesh 模块。
+
+前两条由 `scripts/check-layers.sh` 在 CI 中检查（需要 `jq`）。第 2 条按已知包名检查，引入新的虚拟网卡库时要同步更新脚本。
+
+## 命名
+
+- 包名和目录名一致，使用 `plymesh-` 前缀，核心库直接叫 `plymesh`。
+- 文档文件名使用小写英文和连字符，例如 `getting-started.md`。

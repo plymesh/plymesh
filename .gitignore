@@ -1,0 +1,32 @@
+# AI 助手 / 本地工具配置
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+
+# Rust 构建产物（Cargo.lock 需要提交，不要忽略）
+target/
+*.pdb
+**/*.rs.bk
+
+# 多语言绑定产物
+node_modules/
+__pycache__/
+.venv/
+*.node
+*.so
+*.dylib
+*.dll
+
+# 密钥与本地配置
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+*.log

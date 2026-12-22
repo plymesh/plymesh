@@ -1,0 +1,13 @@
+[package]
+name = "plymesh"
+description = "Multipath peer-to-peer transport library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+plymesh-proto.workspace = true
