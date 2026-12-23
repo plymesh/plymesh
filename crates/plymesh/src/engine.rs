@@ -35,7 +35,7 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_INCOMING: usize = 256;
 /// TCP connections with other nodes.
 const MAX_LINKS: usize = 1024;
-const MAX_LINKS_PER_SOURCE: usize = 32;
+const MAX_LINKS_PER_SOURCE: usize = 64;
 /// Time for making use of one.
 const LINK_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_CANDIDATES: usize = 32;
@@ -637,8 +637,11 @@ impl Engine {
         now: Time,
     ) -> Option<ConnectionId> {
         let larger = self.node_id() > key.0;
-        let conn =
+        let mut conn =
             Connection::new(e.session, larger, remote, &e.params, self.settings, now).ok()?;
+        if self.relay_only {
+            conn.forbid_direct();
+        }
         let id = conn.session_id();
         let entry = Entry {
             conn,

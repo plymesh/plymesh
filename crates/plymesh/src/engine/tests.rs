@@ -229,6 +229,8 @@ struct World {
     broken: HashSet<(usize, usize)>,
     /// Larger datagrams between nodes are lost.
     max_direct: usize,
+    /// Nodes that sent something to others without the relay.
+    revealed: HashSet<usize>,
     nats: Vec<Nat>,
     /// The NAT each node is behind.
     behind: HashMap<usize, usize>,
@@ -237,6 +239,8 @@ struct World {
     tcp_direct: bool,
     connections: u64,
     tcp_delay: Duration,
+    /// Between a node and the relay.
+    relay_delay: Duration,
     busy: bool,
     /// Also busy.
     busy_link: Option<Remote>,
@@ -282,12 +286,14 @@ impl World {
             resolved: 0,
             broken: HashSet::new(),
             max_direct: usize::MAX,
+            revealed: HashSet::new(),
             nats: Vec::new(),
             behind: HashMap::new(),
             tcp: BTreeMap::new(),
             tcp_direct: true,
             connections: 0,
             tcp_delay: 12 * MS,
+            relay_delay: 10 * MS,
             busy: false,
             busy_link: None,
             delivered: 0,
@@ -362,7 +368,9 @@ impl World {
             return (n == RELAY || n < self.nodes.len()).then_some((n, source));
         }
         let nat = (0..self.nats.len()).find(|n| Nat::ip(*n) == to.ip() && Some(*n) != nat)?;
-        Some((self.nats[nat].incoming(to.port(), source)?, source))
+        let node = self.nats[nat].incoming(to.port(), source)?;
+        // Others than the simulated nodes may have a port.
+        (node < self.nodes.len()).then_some((node, source))
     }
 
     fn connect_tcp(&mut self, node: usize, owner: Owner, to: SocketAddr) {
@@ -407,6 +415,9 @@ impl World {
     fn send(&mut self, from: usize, to: Remote, packet: Vec<u8>) {
         let (receiver, source) = match to {
             Remote::Udp(a) => {
+                if from != RELAY && a != addr(RELAY) {
+                    self.revealed.insert(from);
+                }
                 let Some((to, source)) = self.route(from, a) else { return };
                 let relayed = from == RELAY || to == RELAY;
                 let open = if relayed { self.udp_to_relay } else { self.udp_direct };
@@ -428,6 +439,9 @@ impl World {
             Remote::Relayed { .. } => panic!("relayed packets must be wrapped"),
         };
         let delay = match to {
+            Remote::Udp(_) if from == RELAY || receiver == RELAY => {
+                self.relay_delay + MS * self.rng.below(3) as u32
+            }
             Remote::Udp(_) => MS * (10 + self.rng.below(3) as u32),
             _ => self.tcp_delay,
         };
@@ -1451,6 +1465,19 @@ fn tcp_is_used_if_udp_is_blocked() {
             w.run(65 * SECOND);
             assert_eq!(route(&w, ends[0]), Route::DirectTcp(tcp_addr(1)));
         }
+        if !relay {
+            // There is no other way, so the connection is made again.
+            for _ in 0..3 {
+                let link = *w.tcp.iter().next().unwrap().0;
+                w.end_tcp(link, None);
+                w.run(500 * MS);
+                let started = w.now;
+                w.transfer(ends[0], ends[1], 1000, |_, _| {});
+                w.transfer(ends[1], ends[0], 1000, |_, _| {});
+                assert!(w.now < started + SECOND);
+                w.run(60 * SECOND);
+            }
+        }
         ends.into_iter().for_each(|e| w.release(e));
         w.run(60 * SECOND);
         assert_eq!(direct(&w), 0, "unused TCP connections are closed");
@@ -1527,10 +1554,12 @@ fn addresses_stay_private_if_only_relays_may_be_used() {
         let n = w.add(Options { relay_only: true, ..options(new_key(), vec![relay]) });
         let local = Candidate { transport: Transport::Udp, addr: addr(n) };
         w.nodes[n].set_local(vec![local], w.now);
+        listen_tcp(&mut w, 0);
         let ends = connected(&mut w, [0, n][relay_only], [n, 0][relay_only]);
         w.transfer(ends[0], ends[1], 1 << 20, |_, _| {});
         w.run(20 * SECOND);
         assert!(ends.iter().all(|e| !is_direct(&w, *e)));
+        assert!(!w.revealed.contains(&n) && w.tcp.is_empty());
         let addr = w.nodes[n].addr();
         assert!(addr.direct.is_empty() && addr.relays.len() == 1);
         // Not even somebody who knows the address gets an answer.
@@ -1538,5 +1567,146 @@ fn addresses_stay_private_if_only_relays_may_be_used() {
         let stranger = w.add(options(new_key(), vec![]));
         assert_eq!(w.connect(stranger, w.direct(n)), Err(ConnectError::TimedOut));
         assert_eq!(w.connect(n, w.direct(stranger)), Err(ConnectError::TimedOut));
+        assert!(!w.revealed.contains(&n));
     }
+}
+
+/// Whatever happens to the network, data arrives as long as there is some way.
+#[test]
+fn connections_survive_any_change_of_the_network() {
+    for seed in 0..60 {
+        let mut w = World::new(0, seed);
+        w.udp_direct = true;
+        let kinds = [NatKind::Open, NatKind::Address, NatKind::Port, NatKind::Symmetric];
+        let nodes: [usize; 2] = std::array::from_fn(|_| match w.rng.below(5) as usize {
+            4 => {
+                let relay = (w.relay_addr(), vec![Access::Listed]);
+                let n = w.add(options(new_key(), vec![relay]));
+                listen_tcp(&mut w, n);
+                n
+            }
+            k => w.add_nat(kinds[k], 1)[0],
+        });
+        let ends = connected(&mut w, nodes[0], nodes[1]);
+        let mut events = Vec::new();
+        let mut next = w.now;
+        for _ in 0..3 {
+            for sender in 0..2 {
+                w.transfer(ends[sender], ends[1 - sender], 3 << 20, |w, _| {
+                    if w.now < next {
+                        return;
+                    }
+                    next = w.now + MS * (20 + w.rng.below(4000) as u32);
+                    let event = w.rng.below(10);
+                    events.push((w.now, event));
+                    match event {
+                        0 | 1 => w.udp_direct = !w.udp_direct,
+                        2 => w.relay_up = !w.relay_up,
+                        3 => w.restart_relay(),
+                        4 => w.udp_to_relay = !w.udp_to_relay,
+                        5 => w.tcp_direct = !w.tcp_direct,
+                        6 => w.loss = w.rng.below(4) * 3,
+                        7 => drop(w.broken.insert((nodes[sender], nodes[1 - sender]))),
+                        8 => w.broken.clear(),
+                        _ => {
+                            for nat in &mut w.nats {
+                                // Continues with other ports.
+                                let used = nat.ports.len();
+                                nat.sent.clear();
+                                let old = std::mem::take(&mut nat.ports).into_values();
+                                nat.ports =
+                                    old.map(|p| ((usize::MAX - p as usize, None), p)).collect();
+                                assert_eq!(nat.ports.len(), used);
+                            }
+                        }
+                    }
+                    if !w.relay_up && w.rng.below(2) == 0 {
+                        w.relay_up = true;
+                    }
+                });
+            }
+        }
+        for end in ends {
+            assert_eq!(w.error(end), None, "seed {seed}: {events:?}");
+            w.release(end);
+        }
+        (w.loss, w.relay_up, w.udp_to_relay) = (0, true, true);
+        w.run(40 * SECOND);
+        w.assert_clean();
+    }
+}
+
+/// The peer must not end up with another session than this node.
+#[test]
+fn ways_that_are_equally_fast_do_not_get_mixed_up() {
+    for seed in 0..100 {
+        let mut w = World::new(2, seed);
+        w.udp_direct = true;
+        w.relay_delay = 4 * MS;
+        w.run(SECOND);
+        w.loss = seed % 3 * 5;
+        let to = w.direct(1).with_relay(w.relay_addr());
+        let a = w.connect(0, to).unwrap();
+        let started = w.now;
+        let ends = [(0, a), (1, w.accept(1))];
+        assert!(w.loss > 0 || w.now < started + 100 * MS);
+        w.transfer(ends[0], ends[1], 10_000, |_, _| {});
+        w.run(15 * SECOND);
+        for (n, id) in ends {
+            assert_eq!(w.error((n, id)), None, "seed {seed}");
+            assert_eq!(w.nodes[n].connections.len(), 1, "seed {seed}");
+            w.release((n, id));
+        }
+        w.loss = 0;
+        w.assert_clean();
+    }
+}
+
+#[test]
+fn tcp_is_not_used_without_a_reason() {
+    let mut w = World::new(2, 11);
+    w.udp_direct = true;
+    listen_tcp(&mut w, 1);
+    let direct = w.direct(1).with_tcp(tcp_addr(1)).with_relay(w.relay_addr());
+    for to in [direct, w.by_relay(1)] {
+        let a = w.connect(0, to).unwrap();
+        w.run(30 * SECOND);
+        assert!(is_direct(&w, (0, a)));
+        assert_eq!(w.connections, 0);
+        w.release((0, a));
+        w.run(5 * SECOND);
+    }
+}
+
+#[test]
+fn new_addresses_are_announced() {
+    let mut w = World::new(2, 12);
+    let ends = connected(&mut w, 0, 1);
+    w.run(20 * SECOND);
+    assert_eq!(route(&w, ends[0]), Route::Relay(w.relay.key.node_id()));
+    listen_tcp(&mut w, 1);
+    w.run(4 * SECOND);
+    assert_eq!(route(&w, ends[0]), Route::DirectTcp(tcp_addr(1)));
+}
+
+#[test]
+fn a_lost_tcp_connection_is_made_again_while_connecting() {
+    let mut w = World::without_relay(2, 13);
+    let to = NodeAddr::new(w.id(1)).with_tcp(tcp_addr(1));
+    w.nodes[0].connect(to.clone(), PROTOCOL, w.now).unwrap();
+    let link = w.wait(SECOND, |w| w.tcp.keys().next().copied());
+    w.run(5 * MS);
+    w.end_tcp(link, None);
+    w.wait(2 * SECOND, |w| w.nodes[0].poll_connect(to.node, PROTOCOL, Waker::noop())).unwrap();
+}
+
+/// A computer that moved to another network should not wait for the next regular ping.
+#[test]
+fn relays_are_checked_when_the_network_changes() {
+    let mut w = World::new(1, 14);
+    w.run(2 * SECOND);
+    w.udp_to_relay = false;
+    let local = Candidate { transport: Transport::Udp, addr: ([10, 9, 9, 9], 1).into() };
+    w.nodes[0].set_local(vec![local], w.now);
+    w.wait(7 * SECOND, |w| (!w.tcp.is_empty()).then_some(()));
 }

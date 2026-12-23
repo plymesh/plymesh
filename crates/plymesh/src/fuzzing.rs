@@ -5,6 +5,7 @@ use std::sync::{Arc, LazyLock};
 use std::task::Waker;
 use std::time::Duration;
 
+use plymesh_proto::RelayAddress;
 use plymesh_proto::attempt::Attempt;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
@@ -40,9 +41,19 @@ fn sessions(remote: Remote, now: Duration) -> [Session; 2] {
 }
 
 /// A peer that sends anything, while the application uses the connection. `data` consists
-/// of steps, each with a kind, a number, and for packets that many bytes.
+/// of steps, each with a kind, a number, and for packets that many bytes. The kind also
+/// selects where packets come from.
 pub fn connection(data: &[u8]) {
     let remote = Remote::Udp(SocketAddr::from(([192, 0, 2, 1], 1)));
+    let address = RelayAddress(1);
+    let remotes: [Remote; 8] = std::array::from_fn(|n| {
+        let addr = SocketAddr::from(([192, 0, 2, 1], 1 + n as u16));
+        match n {
+            0..4 => Remote::Udp(addr),
+            4..6 => Remote::Stream { addr, connection: n as u64 },
+            _ => Remote::Relayed { relay: n as u64, local: address, peer: address },
+        }
+    });
     let mut now = Duration::from_secs(100);
     let [mut peer, victim] = sessions(remote, now);
     let path = peer.open_path().unwrap();
@@ -59,7 +70,8 @@ pub fn connection(data: &[u8]) {
     while let Some(([kind, n], tail)) = rest.split_first_chunk::<2>() {
         rest = tail;
         let id = u64::from(n % 32);
-        match kind % 12 {
+        let from = remotes[usize::from(kind / 16 % 8)];
+        match kind % 16 {
             0 => drop(victim.open(w)),
             1 => drop(victim.accept(w)),
             2 => drop(victim.write(id, &vec![1; usize::from(*n) * 40], w)),
@@ -70,11 +82,14 @@ pub fn connection(data: &[u8]) {
             7 => victim.release(id),
             8 => victim.on_interrupted(|_| true, now),
             9 => now += Duration::from_millis(1 << (n % 12)),
+            10 => victim.on_disconnected(&from, now),
+            11 => victim.add_remote(from, now),
+            12 => drop(victim.next_tcp(now)),
             _ => {
                 let content;
                 (content, rest) = rest.split_at(rest.len().min((*n).into()));
                 let packet = peer.seal(path, content, now).unwrap();
-                victim.receive(remote, &packet, now);
+                victim.receive(from, &packet, now);
             }
         }
         // It must come to an end, and wait for something.

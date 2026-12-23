@@ -17,6 +17,7 @@ use plymesh_proto::session::{Session, Signal};
 
 use super::connection::*;
 use super::frame::{Ack, Frame};
+use plymesh_proto::control::{Candidate, Candidates, Transport};
 
 const MS: Duration = Duration::from_millis(1);
 const SECOND: Duration = Duration::from_secs(1);
@@ -60,12 +61,16 @@ fn sessions() -> [Session; 2] {
     [ours.unwrap().session, theirs.unwrap().session]
 }
 
-fn pair_with(settings: [Settings; 2]) -> [Connection; 2] {
+fn pair_at(remote: Remote, settings: [Settings; 2]) -> [Connection; 2] {
     let [a, b] = sessions();
     let params = settings.map(|s| s.encode());
-    let a = Connection::new(a, false, remote(), &params[1], settings[0], START).unwrap();
-    let b = Connection::new(b, true, remote(), &params[0], settings[1], START).unwrap();
+    let a = Connection::new(a, false, remote, &params[1], settings[0], START).unwrap();
+    let b = Connection::new(b, true, remote, &params[0], settings[1], START).unwrap();
     [a, b]
+}
+
+fn pair_with(settings: [Settings; 2]) -> [Connection; 2] {
+    pair_at(remote(), settings)
 }
 
 fn pair() -> [Connection; 2] {
@@ -880,4 +885,214 @@ fn arbitrary_frames_do_no_harm() {
         }
         while victim.poll(START + SECOND, &|_| true).is_some() {}
     }
+}
+
+// Several paths
+
+fn way(n: u8) -> SocketAddr {
+    ([10, 0, 0, n], 1).into()
+}
+
+fn relayed(n: u64) -> Remote {
+    let address = plymesh_proto::RelayAddress(n);
+    Remote::Relayed { relay: n, local: address, peer: address }
+}
+
+fn candidates(revision: u32, udp: &[u8]) -> Vec<u8> {
+    let list = udp.iter().map(|n| Candidate { transport: Transport::Udp, addr: way(*n) });
+    Candidates { revision, list: list.collect() }.encode().unwrap()
+}
+
+/// Two ends with several ways between them. Each has the same address at both.
+struct Ways {
+    now: Time,
+    ends: [Connection; 2],
+    /// How long packets take, for the ways that work.
+    delays: HashMap<Remote, Duration>,
+    on_way: Vec<(Time, usize, Remote, Vec<u8>)>,
+    sent: HashMap<Remote, usize>,
+}
+
+impl Ways {
+    /// Starts through a relay with 30 ms.
+    fn new() -> Self {
+        let ends = pair_at(relayed(1), [Settings::default(); 2]);
+        let delays = HashMap::from([(relayed(1), 30 * MS)]);
+        Self { now: START, ends, delays, on_way: Vec::new(), sent: HashMap::new() }
+    }
+
+    fn open(&mut self, n: u8, delay: u32) {
+        self.delays.insert(Remote::Udp(way(n)), delay * MS);
+    }
+
+    fn run(&mut self, time: Duration, mut step: impl FnMut(&mut [Connection; 2]) -> bool) -> bool {
+        let end = self.now + time;
+        loop {
+            let done = step(&mut self.ends);
+            for (i, e) in self.ends.iter_mut().enumerate() {
+                while let Some((to, p)) = e.poll(self.now, &|_| true) {
+                    *self.sent.entry(to).or_default() += 1;
+                    if let Some(delay) = self.delays.get(&to) {
+                        self.on_way.push((self.now + *delay, 1 - i, to, p));
+                    }
+                }
+            }
+            if done {
+                return true;
+            }
+            let timers = self.ends.iter().filter_map(|e| e.next_wakeup(self.now));
+            let next = timers.chain(self.on_way.iter().map(|p| p.0)).min().unwrap();
+            assert!(next > self.now, "something was forgotten");
+            if next > end {
+                self.now = end;
+                return false;
+            }
+            self.now = next;
+            let mut arrived: Vec<_> = self.on_way.extract_if(.., |p| p.0 <= next).collect();
+            arrived.sort_by_key(|p| p.0);
+            for (_, to, from, p) in arrived {
+                self.ends[to].receive(from, &p, self.now);
+            }
+        }
+    }
+
+    fn wait(&mut self, time: Duration) {
+        self.run(time, |_| false);
+    }
+
+    fn transfer(&mut self, from: usize, size: u64) -> Duration {
+        let id = self.ends[from].open(W).unwrap();
+        let (mut t, started) = (Transfer::new(from, id, size), self.now);
+        assert!(self.run(60 * SECOND, |ends| t.step(ends)), "stalled at {}", t.read);
+        self.now - started
+    }
+
+    fn uses(&self, n: u8) -> bool {
+        self.ends.iter().all(|e| e.remote() == Remote::Udp(way(n)))
+    }
+
+    fn announce(&mut self, revision: u32, udp: &[u8]) {
+        for e in &mut self.ends {
+            e.set_candidates(&candidates(revision, udp), self.now);
+        }
+    }
+}
+
+#[test]
+fn the_fastest_direct_path_is_used() {
+    for (first, second, best) in [(5, 50, 1), (30, 8, 2), (20, 19, 1), (60, 5, 2)] {
+        let mut w = Ways::new();
+        w.open(1, first);
+        w.open(2, second);
+        w.announce(1, &[1, 2, 3]);
+        w.wait(3 * SECOND);
+        // One that is only a little faster is not worth changing.
+        assert!(w.uses(best) || first.abs_diff(second) == 1, "{first} {second}");
+        w.transfer(0, 100_000);
+    }
+}
+
+#[test]
+fn a_faster_path_that_is_found_later_replaces_the_first() {
+    let mut w = Ways::new();
+    w.open(1, 30);
+    w.announce(1, &[1, 2]);
+    w.wait(200 * MS);
+    assert!(w.uses(1));
+    w.open(2, 8);
+    w.wait(2 * SECOND);
+    assert!(w.uses(2));
+}
+
+#[test]
+fn only_the_newest_list_of_addresses_counts() {
+    let mut w = Ways::new();
+    w.announce(5, &[1]);
+    w.wait(SECOND);
+    assert!(w.sent.contains_key(&Remote::Udp(way(1))));
+    w.announce(4, &[2]);
+    w.wait(20 * SECOND);
+    assert!(!w.sent.contains_key(&Remote::Udp(way(2))));
+    w.announce(6, &[3]);
+    w.wait(2 * SECOND);
+    let before = w.sent[&Remote::Udp(way(1))];
+    w.wait(100 * SECOND);
+    assert_eq!(w.sent[&Remote::Udp(way(1))], before, "it is no longer an address of the peer");
+    w.open(3, 5);
+    w.wait(61 * SECOND);
+    assert!(w.uses(3));
+}
+
+#[test]
+fn a_direct_path_that_was_not_used_for_long_is_not_trusted() {
+    let mut w = Ways::new();
+    w.open(1, 5);
+    w.open(2, 5);
+    w.announce(1, &[1, 2]);
+    w.wait(SECOND);
+    let used = if w.uses(1) { 1 } else { 2 };
+    assert!(w.uses(used));
+    w.wait(60 * SECOND);
+    // Both are gone, but only one of them is tried.
+    w.delays.remove(&Remote::Udp(way(1)));
+    w.delays.remove(&Remote::Udp(way(2)));
+    let took = w.transfer(0, 1000);
+    assert!(took < 250 * MS, "{took:?}");
+    assert_eq!(w.ends[0].remote(), relayed(1));
+}
+
+#[test]
+fn a_path_starts_slowly_after_a_pause() {
+    let mut w = Ways::new();
+    w.transfer(0, 3_000_000);
+    let window = w.ends[0].stats().congestion_window;
+    assert!(window > 500_000);
+    w.open(1, 5);
+    w.announce(1, &[1]);
+    w.wait(SECOND);
+    assert!(w.uses(1));
+    w.delays.remove(&Remote::Udp(way(1)));
+    w.transfer(0, 1000);
+    assert!(w.ends[0].stats().congestion_window < 50_000);
+    // Everything that was lost is counted, whatever happens to the path.
+    let lost = w.ends[0].stats().lost_packets;
+    assert!(lost > 0);
+    w.open(1, 5);
+    w.wait(20 * SECOND);
+    assert!(w.uses(1));
+    assert_eq!(w.ends[0].stats().lost_packets, lost);
+}
+
+/// Each address change of a peer leads to another path.
+#[test]
+fn paths_do_not_accumulate() {
+    let mut w = Ways::new();
+    for n in 1..80 {
+        w.open(n, 5);
+        w.announce(n.into(), &[n]);
+        w.transfer(usize::from(n % 2), 10_000);
+        w.wait(SECOND);
+        assert!(w.uses(n), "{n}");
+        assert!(w.ends[0].remotes().count() < 12);
+        w.delays.remove(&Remote::Udp(way(n)));
+    }
+}
+
+/// Checking addresses must not cause further packets.
+#[test]
+fn checks_are_not_acknowledged() {
+    let mut w = Ways::new();
+    w.transfer(0, 100);
+    w.wait(SECOND);
+    let quiet = w.sent[&relayed(1)];
+    let encoded = candidates(1, &[1]);
+    w.ends[0].set_candidates(&encoded, w.now);
+    w.wait(4 * SECOND);
+    // The list and its acknowledgement.
+    assert_eq!(w.sent[&relayed(1)], quiet + 2);
+    w.open(1, 5);
+    w.wait(8 * SECOND);
+    assert_eq!(w.ends[1].remote(), Remote::Udp(way(1)));
+    // Six without an answer, then two for each side with their answers.
+    assert_eq!(w.sent[&Remote::Udp(way(1))], 6 + 8);
 }

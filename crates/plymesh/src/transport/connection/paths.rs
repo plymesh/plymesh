@@ -19,6 +19,8 @@ use super::{Connection, ConnectionError};
 
 /// Paths that are kept in addition to the one in use.
 const MAX_SPARE_PATHS: usize = 8;
+/// Addresses to which this side makes TCP connections.
+const MAX_TCP_TARGETS: usize = 8;
 /// Answers to challenges that wait for being sent.
 const MAX_ANSWERS: usize = 16;
 /// A direct path that was silent for longer may have been closed by a NAT.
@@ -38,7 +40,7 @@ fn rank(remote: &Remote) -> u8 {
 }
 
 /// An address of the peer that needs a TCP connection first.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct TcpTarget {
     addr: SocketAddr,
     pub next: Time,
@@ -68,28 +70,40 @@ impl Connection {
             Remote::Udp(a) => addrs(Transport::Udp).any(|b| b == *a),
             _ => true,
         });
-        self.tcp.clear();
+        let known: Vec<_> = std::mem::take(&mut self.tcp);
         for a in addrs(Transport::Udp) {
             self.add_remote(Remote::Udp(a), now);
         }
         for a in addrs(Transport::Tcp) {
             self.add_tcp(a, now);
         }
+        for t in &mut self.tcp {
+            if let Some(old) = known.iter().find(|k| k.addr == t.addr) {
+                *t = *old;
+            }
+        }
         Ok(())
     }
 
     /// Checks whether the peer can be reached there, and then uses it if it is better.
     pub fn add_remote(&mut self, remote: Remote, now: Time) {
-        if self.error.is_none() {
+        if self.error.is_none() && (!self.relay_only || rank(&remote) == 2) {
             self.prober.add(remote, true, now);
         }
     }
 
     /// Like [`add_remote`](Self::add_remote) for an address the peer accepts TCP at.
     pub fn add_tcp(&mut self, addr: SocketAddr, now: Time) {
-        if self.tcp.iter().all(|t| t.addr != addr) && self.error.is_none() {
+        let known = self.tcp.iter().any(|t| t.addr == addr);
+        let useful = self.error.is_none() && !self.relay_only;
+        if !known && useful && self.tcp.len() < MAX_TCP_TARGETS {
             self.tcp.push(TcpTarget { addr, next: now + TCP_DELAY, tries: 0 });
         }
+    }
+
+    /// Never sends anything to the peer directly.
+    pub fn forbid_direct(&mut self) {
+        self.relay_only = true;
     }
 
     /// An address to which a TCP connection should be made now. If that succeeds, pass it
@@ -105,9 +119,8 @@ impl Connection {
     }
 
     pub(super) fn wants_tcp(&self) -> bool {
-        self.error.is_none()
-            && rank(&self.path.remote) > 1
-            && self.spare.iter().all(|p| !p.usable || rank(&p.remote) > 1)
+        let is_direct = |p: &Path| p.usable && !p.is_suspicious() && rank(&p.remote) < 2;
+        self.error.is_none() && !is_direct(&self.path) && !self.spare.iter().any(is_direct)
     }
 
     /// A TCP connection has ended.
@@ -147,7 +160,7 @@ impl Connection {
         let i = match self.spare.iter().position(|p| p.remote == remote) {
             Some(i) => i,
             None => {
-                self.make_space();
+                self.make_space(now);
                 let Ok(id) = self.session.open_path() else { return };
                 self.spare.push(Path::new(id, remote, now));
                 self.spare.len() - 1
@@ -159,14 +172,9 @@ impl Connection {
         let (new, current) = (rank(&remote), rank(&self.path.remote));
         let (fast, slow) = (p.rtt.min(), self.path.rtt.min());
         let faster = fast + slow / 5 + Duration::from_millis(1) < slow;
-        if !self.path.usable
-            || self.path.is_suspicious()
-            || new < current
-            || new == current && faster
-        {
-            if !self.path.usable || self.path.is_suspicious() {
-                return self.leave_path(i, now);
-            }
+        if !self.path.usable || self.path.is_suspicious() {
+            self.leave_path(i, now);
+        } else if new < current || new == current && faster {
             self.use_path(i, now);
         }
     }
@@ -199,8 +207,6 @@ impl Connection {
         self.path.resume();
         self.chosen_at = now;
         self.paced_until = None;
-        // Lets the peer and any NAT know, and shows soon whether it works.
-        self.controls.insert(Control::Ping);
     }
 
     fn remove_spare(&mut self, i: usize) {
@@ -209,11 +215,11 @@ impl Connection {
         self.session.close_path(p.id);
     }
 
-    fn make_space(&mut self) {
+    fn make_space(&mut self, now: Time) {
         while self.spare.len() >= MAX_SPARE_PATHS {
             let oldest = |(_, p): &(usize, &Path)| (p.usable, p.last_received);
             let Some((i, _)) = self.spare.iter().enumerate().min_by_key(oldest) else { return };
-            let outcome = self.spare[i].on_interrupted(self.last_received);
+            let outcome = self.spare[i].on_interrupted(now);
             self.prober.remove(&self.spare[i].remote);
             self.remove_spare(i);
             self.process(outcome);

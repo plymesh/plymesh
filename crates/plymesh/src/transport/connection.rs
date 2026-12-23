@@ -271,10 +271,9 @@ pub struct Connection {
     /// This side's addresses for the peer, encoded.
     candidates: Vec<u8>,
     peer_revision: Option<u32>,
-    /// Where data of the peer came from last.
-    peer_uses: Option<Remote>,
     /// When the path in use was chosen.
     chosen_at: Time,
+    relay_only: bool,
     /// The link cannot take packets now.
     blocked: bool,
 
@@ -344,8 +343,8 @@ impl Connection {
             tcp: Vec::new(),
             candidates: Vec::new(),
             peer_revision: None,
-            peer_uses: None,
             chosen_at: now,
+            relay_only: false,
             blocked: false,
             side: side.into(),
             streams: HashMap::new(),
@@ -757,14 +756,6 @@ impl Connection {
         let r = self.receiving.entry(received.path).or_default();
         r.on_packet(from, received.number, eliciting, now);
         r.trim();
-        if eliciting
-            && self.peer_uses.replace(from) == Some(self.path.remote)
-            && from != self.path.remote
-            && self.error.is_none()
-        {
-            // The peer has changed its path, maybe because the one in use here is broken.
-            self.controls.insert(Control::Ping);
-        }
         self.on_arrival(from, now);
         signal
     }
