@@ -1,8 +1,8 @@
 //! Sends a file to another node.
 //!
 //! ```sh
-//! cargo run --release --example file -- receive <new file> [<relay> [<token>]]
-//! cargo run --release --example file -- send <file> <address printed by the other one>
+//! cargo run --release -p plymesh-example-file -- receive <new file> [<relay> [<token>]]
+//! cargo run --release -p plymesh-example-file -- send <file> <address printed by the other one>
 //! ```
 //!
 //! A relay is given as `<node ID>@<host>:<port>`. Without one, both nodes must be on this

@@ -9,6 +9,9 @@ mod addr;
 mod driver;
 mod endpoint;
 mod engine;
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing;
 mod lookup;
 mod relay;
 mod stream;

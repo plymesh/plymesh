@@ -230,6 +230,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "plymesh-example-echo"
+version = "0.0.0"
+dependencies = [
+ "plymesh",
+ "tokio",
+]
+
+[[package]]
+name = "plymesh-example-file"
+version = "0.0.0"
+dependencies = [
+ "plymesh",
+ "tokio",
+]
+
+[[package]]
 name = "plymesh-proto"
 version = "0.0.0"
 dependencies = [

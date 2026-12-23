@@ -46,7 +46,7 @@ fn add_path(mut s: Session) -> Option<(Session, PathId)> {
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let [a, b] = &*CONFIGS;
     let from = Remote::Udp(SocketAddr::from(([192, 0, 2, 1], 1)));
-    let accept = Arc::new(|_, _: &_| Decision::Accept(Standing::Idle));
+    let accept = Arc::new(|_, _: &_, _: &_| Decision::Accept(Standing::Idle));
     let mut listener = Listener::new(b.clone(), Limits::default(), accept).unwrap();
     let mut now = Duration::from_secs(100);
     let mut attempt = Attempt::connect(a.clone(), b.node_id(), now).unwrap();

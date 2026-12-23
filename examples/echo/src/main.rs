@@ -1,8 +1,8 @@
 //! Sends lines of text to another node, which sends them back.
 //!
 //! ```sh
-//! cargo run --example echo -- listen [<relay> [<token>]]
-//! cargo run --example echo -- connect <address printed by the other one>
+//! cargo run -p plymesh-example-echo -- listen [<relay> [<token>]]
+//! cargo run -p plymesh-example-echo -- connect <address printed by the other one>
 //! ```
 //!
 //! A relay is given as `<node ID>@<host>:<port>`. Without one, both nodes must be on this
