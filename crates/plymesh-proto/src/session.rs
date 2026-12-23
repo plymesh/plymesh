@@ -109,6 +109,13 @@ impl Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PathId(u32);
 
+impl PathId {
+    /// As [`Received::path`] shows it to the peer.
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// Notices repeated until the peer acknowledges them. See
 /// [`simultaneous`](crate::simultaneous).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -477,6 +484,11 @@ impl Session {
     /// Stops sending on a path. Its number is not used again.
     pub fn close_path(&mut self, path: PathId) {
         self.paths.remove(&path);
+    }
+
+    /// The number the next packet on a path will have, or `None` if it is not open.
+    pub fn next_number(&self, path: PathId) -> Option<u64> {
+        self.paths.get(&path).copied()
     }
 
     /// Encrypts application data of at most [`MAX_PAYLOAD`] bytes.

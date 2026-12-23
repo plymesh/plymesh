@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::MAX_PACKET;
 use crate::attempt::{Attempt, TIMEOUT};
 use crate::carrier::Remote;
 use crate::identity::NodeId;
 use crate::listener::{Limits, Listener};
+use crate::{MAX_PACKET, RelayAddress};
 
 const MS: Duration = Duration::from_millis(1);
 // Offsets in a handshake packet without a cookie.
@@ -21,7 +21,7 @@ fn udp(n: u32) -> Remote {
 }
 
 fn listener(config: Config, limits: Limits) -> Listener {
-    let accept = Arc::new(|_, _: &NodeId| Decision::Accept(Standing::Idle));
+    let accept = Arc::new(|_, _: &NodeId, _: &[u8]| Decision::Accept(Standing::Idle));
     Listener::new(config, limits, accept).unwrap()
 }
 
@@ -110,7 +110,7 @@ fn cookies_need_no_memory_and_are_bound_to_the_source() {
 #[test]
 fn stream_connections_need_no_cookie() {
     let mut l = listener(config(), Limits { unverified: 0, ..Default::default() });
-    let remote = Remote::Stream { addr: udp(1).addr(), connection: 1 };
+    let remote = Remote::Stream { addr: udp(1).addr().unwrap(), connection: 1 };
     l.receive(remote, &connect().1[0], NOW);
     assert_eq!(l.pending(), 1);
 }
@@ -242,7 +242,7 @@ fn limits_apply_to_each_kind_of_attempt() {
     assert_eq!((l.pending(), drain(&mut l, NOW).len()), (2, 4), "two of them cookies");
     // Without a need for cookies, only the total counts.
     for n in 0..9 {
-        let remote = Remote::Stream { addr: udp(10 + n).addr(), connection: n.into() };
+        let remote = Remote::Stream { addr: udp(10 + n).addr().unwrap(), connection: n.into() };
         l.receive(remote, &connect().1[0], NOW);
     }
     assert_eq!(l.pending(), 5);
@@ -262,13 +262,14 @@ fn connects(l: &mut Listener, target: NodeId, from: Remote, now: Time) -> bool {
 }
 
 fn tcp(ip: u32, connection: u64) -> Remote {
-    Remote::Stream { addr: udp(ip).addr(), connection }
+    Remote::Stream { addr: udp(ip).addr().unwrap(), connection }
 }
 
 #[test]
 fn each_source_has_its_own_rate() {
     let limits = Limits { rate_per_source: 2, pending_per_source: 3, ..Default::default() };
-    for from in [|_| udp(1), |n| tcp(1, n)] {
+    let relayed = |_| Remote::Relayed { relay: 1, local: RelayAddress(1), peer: RelayAddress(2) };
+    for from in [|_| udp(1), |n| tcp(1, n), relayed] {
         let b = config();
         let mut l = listener(b.clone(), limits);
         let mut succeeded = |ip: Option<u32>, now| {

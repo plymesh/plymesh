@@ -38,7 +38,8 @@ pub struct Config {
     key: Arc<SecretKey>,
     tls: TlsConfig,
     purpose: Purpose,
-    alpn: Arc<[u8]>,
+    /// The first one is used for connecting, all for accepting.
+    alpns: Arc<[Vec<u8>]>,
     params: Arc<[u8]>,
     session: session::Config,
 }
@@ -53,10 +54,19 @@ impl Config {
             key,
             tls: TlsConfig::new()?,
             purpose,
-            alpn: alpn.into(),
+            alpns: [alpn.to_vec()].into(),
             params: Arc::default(),
             session: session::Config::default(),
         })
+    }
+
+    /// Accepts any of these application protocols.
+    pub fn accepting(mut self, alpns: Vec<Vec<u8>>) -> Result<Self, Error> {
+        if alpns.is_empty() || alpns.iter().any(|a| a.len() > MAX_ALPN) {
+            return Err(Error::TooLarge);
+        }
+        self.alpns = alpns.into();
+        Ok(self)
     }
 
     /// Opaque bytes delivered to the peer, encrypted and authenticated.
@@ -92,6 +102,8 @@ impl Config {
 #[derive(Debug)]
 pub struct Established {
     pub peer: NodeId,
+    /// The application protocol.
+    pub alpn: Vec<u8>,
     /// The responder's situation; only meaningful to the initiator.
     pub standing: Standing,
     /// Parameters the peer supplied with [`Config::with_params`].
@@ -106,8 +118,9 @@ pub enum Decision {
     Reject,
 }
 
-/// Called once per handshake, only with a verified identity.
-pub type Accept = Box<dyn FnOnce(&NodeId) -> Decision + Send>;
+/// Called once per handshake, only with a verified identity, and with the application
+/// protocol.
+pub type Accept = Box<dyn FnOnce(&NodeId, &[u8]) -> Decision + Send>;
 
 enum Mode {
     Initiator {
@@ -212,8 +225,15 @@ impl Handshake {
                 let c = tls::check(&self.conn, self.cfg.purpose)?;
                 self.channel = Some(c.clone());
                 if let Mode::Initiator { target, .. } = self.mode {
-                    let sent =
-                        self.send_auth(&c, Role::Initiator, Standing::Idle, target, &[0; 32])?;
+                    let alpn = self.cfg.alpns[0].clone();
+                    let sent = self.send_auth(
+                        &c,
+                        Role::Initiator,
+                        Standing::Idle,
+                        target,
+                        &alpn,
+                        &[0; 32],
+                    )?;
                     self.mode = Mode::Initiator { target, sent: Some(sent) };
                 }
                 c
@@ -231,6 +251,7 @@ impl Handshake {
         role: Role,
         standing: Standing,
         peer: NodeId,
+        alpn: &[u8],
         previous: &[u8; 32],
     ) -> Result<(u64, [u8; 32]), Error> {
         let session_id = random_u64()?;
@@ -241,7 +262,7 @@ impl Handshake {
             session_id,
             reset_token: self.cfg.key.reset_token(session_id),
             params: self.cfg.params.to_vec(),
-            alpn: self.cfg.alpn.to_vec(),
+            alpn: alpn.to_vec(),
             keys: self.cfg.key.public().clone(),
         };
         let sigs = self.cfg.key.sign(&claims.signed_content(channel, previous))?;
@@ -300,7 +321,11 @@ impl Handshake {
         if peer == me {
             return Err(Error::SelfConnection);
         }
-        if claims.alpn != *self.cfg.alpn {
+        let acceptable = match self.mode {
+            Mode::Initiator { .. } => &self.cfg.alpns[..1],
+            Mode::Responder { .. } => &self.cfg.alpns[..],
+        };
+        if !acceptable.contains(&claims.alpn) {
             return Err(Error::Negotiation("application protocol differs"));
         }
 
@@ -317,11 +342,17 @@ impl Handshake {
             Mode::Responder { accept } => {
                 claims.keys.verify(&claims.signed_content(channel, &[0; 32]), &sigs)?;
                 let accept = accept.take().ok_or(Error::Closed)?;
-                let Decision::Accept(standing) = accept(&peer) else {
+                let Decision::Accept(standing) = accept(&peer, &claims.alpn) else {
                     return Err(Error::Rejected);
                 };
-                let (id, sent) =
-                    self.send_auth(channel, Role::Responder, standing, peer, &received)?;
+                let (id, sent) = self.send_auth(
+                    channel,
+                    Role::Responder,
+                    standing,
+                    peer,
+                    &claims.alpn,
+                    &received,
+                )?;
                 (Role::Responder, id, received, sent)
             }
         };
@@ -339,7 +370,8 @@ impl Handshake {
             },
             now,
         )?;
-        Ok(Established { peer, standing: claims.standing, params: claims.params, session })
+        let Claims { standing, params, alpn, .. } = claims;
+        Ok(Established { peer, alpn, standing, params, session })
     }
 }
 

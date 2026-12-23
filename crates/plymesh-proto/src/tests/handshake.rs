@@ -206,7 +206,7 @@ fn application_decides_on_verified_peers_only() {
     let seen: Arc<Mutex<Vec<NodeId>>> = Arc::default();
     let log = seen.clone();
     let mut i = Handshake::initiator(a.clone(), b.node_id()).unwrap();
-    let reject: Accept = Box::new(move |id| {
+    let reject: Accept = Box::new(move |id, _| {
         log.lock().unwrap().push(*id);
         Decision::Reject
     });
@@ -219,7 +219,7 @@ fn application_decides_on_verified_peers_only() {
 
     let mut i = Handshake::initiator(a, b.node_id()).unwrap();
     i.tamper = Some(Box::new(xor_from_end(MLDSA_SIG)));
-    let never: Accept = Box::new(|_| panic!("asked about an unverified peer"));
+    let never: Accept = Box::new(|_, _| panic!("asked about an unverified peer"));
     let mut r = Handshake::responder(b, never).unwrap();
     assert_eq!(err(drive(&mut i, &mut r).1), Error::BadMlDsaSignature);
 }
@@ -238,6 +238,20 @@ fn application_protocols_must_match() {
     let (mut i, mut r) = pair(&a, &config());
     let e = err(drive(&mut i, &mut r).1);
     assert_eq!(e, Error::Negotiation("application protocol differs"));
+}
+
+#[test]
+fn responders_can_offer_several_application_protocols() {
+    let with = |alpn: &[u8]| {
+        Config::new(Arc::new(SecretKey::generate().unwrap()), Purpose::EndToEnd, alpn).unwrap()
+    };
+    let b = with(b"b/1").accepting(vec![b"b/1".to_vec(), b"b/2".to_vec()]).unwrap();
+    for alpn in [b"b/1", b"b/2"] {
+        let (i, r) = establish(&with(alpn), &b);
+        assert_eq!((&i.alpn[..], &r.alpn[..]), (&alpn[..], &alpn[..]));
+    }
+    let (mut i, mut r) = pair(&with(b"b/3"), &b);
+    assert_eq!(err(drive(&mut i, &mut r).1), Error::Negotiation("application protocol differs"));
 }
 
 #[test]

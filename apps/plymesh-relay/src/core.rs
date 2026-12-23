@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -178,7 +179,7 @@ impl Core {
         now: Time,
     ) -> Result<Self, Error> {
         let config = Config::new(key.clone(), Purpose::Relay, PROTOCOL)?;
-        let accept = Arc::new(|_, _: &NodeId| Decision::Accept(Standing::Idle));
+        let accept = Arc::new(|_, _: &NodeId, _: &[u8]| Decision::Accept(Standing::Idle));
         let networks = settings.networks.iter().map(|(id, l)| (Group::Network(*id), *l));
         let groups = networks.chain([(Group::Access, settings.access)]).map(|(group, limits)| {
             let bucket = Bucket::bytes(limits.rate, now);
@@ -274,7 +275,7 @@ impl Core {
             self.remove(oldest, Some(close::BUSY), now);
         }
         let id = session.local_id();
-        debug!(%node, remote = %remote.addr(), "connected");
+        debug!(%node, %remote, "connected");
         let client = Client {
             session,
             path,
@@ -579,7 +580,7 @@ impl Core {
             return;
         }
         let old = std::mem::replace(&mut c.remote, remote);
-        debug!(node = %c.node, from = %old.addr(), to = %remote.addr(), "address changed");
+        debug!(node = %c.node, from = %old, to = %remote, "address changed");
         if self.remotes.get(&old) == Some(&id) {
             self.remotes.remove(&old);
         }
@@ -678,8 +679,9 @@ fn refused(request: u32, reason: Refusal) -> FromRelay {
 
 fn observed(remote: &Remote) -> Candidate {
     let transport = match remote {
-        Remote::Udp(_) => Transport::Udp,
         Remote::Stream { .. } => Transport::Tcp,
+        _ => Transport::Udp,
     };
-    Candidate { transport, addr: remote.addr() }
+    let addr = remote.addr().unwrap_or((Ipv4Addr::UNSPECIFIED, 0).into());
+    Candidate { transport, addr }
 }

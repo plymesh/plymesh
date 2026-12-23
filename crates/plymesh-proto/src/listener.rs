@@ -59,8 +59,9 @@ impl Default for Limits {
     }
 }
 
-/// Decides on a verified initiator. Must return quickly.
-pub type AcceptFn = Arc<dyn Fn(AttemptId, &NodeId) -> Decision + Send + Sync>;
+/// Decides on a verified initiator and the application protocol it chose. Must return
+/// quickly.
+pub type AcceptFn = Arc<dyn Fn(AttemptId, &NodeId, &[u8]) -> Decision + Send + Sync>;
 
 /// A handshake completed by a remote initiator.
 #[derive(Debug)]
@@ -298,13 +299,13 @@ impl Listener {
             return None;
         }
         let (accept, id) = (self.accept.clone(), p.attempt);
-        let accept = Box::new(move |peer: &NodeId| accept(id, peer));
+        let accept = Box::new(move |peer: &NodeId, alpn: &[u8]| accept(id, peer, alpn));
         let handshake = Handshake::responder(self.config.clone(), accept).ok()?;
         Attempt::respond(handshake, id, verified, now).ok()
     }
 
     fn cookie(&self, remote: &Remote, id: AttemptId, period: u64) -> [u8; COOKIE_LEN] {
-        let addr = remote.addr().to_string();
+        let addr = remote.to_string();
         let msg = Writer::new().var(addr.as_bytes()).u64(id).u64(period).finish();
         let tag = hmac::sign(&self.cookie_key, &msg);
         tag.as_ref()[..COOKIE_LEN].try_into().expect("tag is 32 bytes")

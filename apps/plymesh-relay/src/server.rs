@@ -312,6 +312,8 @@ impl Server {
                         let _ = c.writer.try_send(packet);
                     }
                 }
+                // Nodes behind other relays are not known here.
+                Remote::Relayed { .. } => {}
             }
         }
         for list in self.core.take_revocation_lists() {

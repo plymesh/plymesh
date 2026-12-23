@@ -8,9 +8,10 @@
 //! - **Stream** carriers (TCP, WebSocket) prefix each packet with its length as a
 //!   `u16`. Use [`encode_frame`] and [`FrameDecoder`].
 
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
-use crate::{Error, MAX_DATAGRAM};
+use crate::{Error, MAX_DATAGRAM, RelayAddress};
 
 /// Where a packet came from or goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -21,12 +22,33 @@ pub enum Remote {
         addr: SocketAddr,
         connection: u64,
     },
+    /// Another node, reached through a relay. Packets travel inside
+    /// [`Relayed`](crate::Relayed).
+    Relayed {
+        /// The relay, numbered by the caller.
+        relay: u64,
+        /// This node's own address there.
+        local: RelayAddress,
+        peer: RelayAddress,
+    },
+}
+
+impl fmt::Display for Remote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Remote::Udp(addr) => write!(f, "udp {addr}"),
+            Remote::Stream { addr, .. } => write!(f, "tcp {addr}"),
+            Remote::Relayed { relay, peer, .. } => write!(f, "relay {relay} {:016x}", peer.0),
+        }
+    }
 }
 
 impl Remote {
-    pub fn addr(&self) -> SocketAddr {
+    /// The network address, unless it is only known to a relay.
+    pub fn addr(&self) -> Option<SocketAddr> {
         match self {
-            Remote::Udp(addr) | Remote::Stream { addr, .. } => *addr,
+            Remote::Udp(addr) | Remote::Stream { addr, .. } => Some(*addr),
+            Remote::Relayed { .. } => None,
         }
     }
 
@@ -37,12 +59,15 @@ impl Remote {
     }
 
     /// The part of the address one party typically controls: a whole IPv4 address,
-    /// or an IPv6 /64.
+    /// an IPv6 /64, or a single node behind a relay.
     pub fn group(&self) -> [u8; 8] {
         let mut group = [0xff; 8];
-        match self.addr().ip().to_canonical() {
-            IpAddr::V4(v4) => group[..4].copy_from_slice(&v4.octets()),
-            IpAddr::V6(v6) => group.copy_from_slice(&v6.octets()[..8]),
+        match self {
+            Remote::Relayed { peer, .. } => group = peer.0.to_be_bytes(),
+            Remote::Udp(addr) | Remote::Stream { addr, .. } => match addr.ip().to_canonical() {
+                IpAddr::V4(v4) => group[..4].copy_from_slice(&v4.octets()),
+                IpAddr::V6(v6) => group.copy_from_slice(&v6.octets()[..8]),
+            },
         }
         group
     }

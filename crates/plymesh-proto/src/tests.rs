@@ -20,7 +20,7 @@ fn config() -> Config {
 }
 
 fn accept_all() -> Accept {
-    Box::new(|_| Decision::Accept(Standing::Idle))
+    Box::new(|_, _| Decision::Accept(Standing::Idle))
 }
 
 fn pair(a: &Config, b: &Config) -> (Handshake, Handshake) {

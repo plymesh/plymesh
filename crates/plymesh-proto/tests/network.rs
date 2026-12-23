@@ -47,7 +47,7 @@ impl Node {
         let config = Config::new(key.clone(), Purpose::EndToEnd, b"test/1").unwrap();
         let resolver = Arc::new(Mutex::new(Resolver::new(&key.node_id(), &peer)));
         let r = resolver.clone();
-        let accept = Arc::new(move |id, from: &NodeId| match *from == peer {
+        let accept = Arc::new(move |id, from: &NodeId, _: &[u8]| match *from == peer {
             true => Decision::Accept(r.lock().unwrap().on_inbound(id)),
             false => Decision::Reject,
         });
@@ -410,7 +410,7 @@ fn data(listener: &mut Option<Established>, packet: &[u8], now: Time) -> bool {
 fn accept_all(key: Arc<SecretKey>) -> Listener {
     use plymesh_proto::handshake::Standing;
     let config = Config::new(key, Purpose::EndToEnd, b"test/1").unwrap();
-    let accept = Arc::new(|_, _: &NodeId| Decision::Accept(Standing::Idle));
+    let accept = Arc::new(|_, _: &NodeId, _: &[u8]| Decision::Accept(Standing::Idle));
     Listener::new(config, Limits::default(), accept).unwrap()
 }
 
@@ -459,7 +459,7 @@ fn works_over_udp_sockets() {
     loop {
         assert!(start.elapsed() < LIMIT);
         while let Some((to, p)) = listener.poll(start.elapsed()) {
-            server.send_to(&p, to.addr()).unwrap();
+            server.send_to(&p, to.addr().unwrap()).unwrap();
         }
         let Ok((n, from)) = server.recv_from(&mut buf) else { continue };
         if data(&mut established, &buf[..n], start.elapsed()) {

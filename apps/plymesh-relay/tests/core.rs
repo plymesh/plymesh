@@ -208,7 +208,7 @@ fn nodes_exchange_packets_over_udp_and_tcp() {
     match net.node(b).answer(request).unwrap() {
         FromRelay::Registered { observed, .. } => {
             assert_eq!(observed.transport, Transport::Tcp);
-            assert_eq!(observed.addr, tcp(2, 1).addr());
+            assert_eq!(observed.addr, tcp(2, 1).addr().unwrap());
         }
         other => panic!("{other:?}"),
     }
@@ -848,11 +848,11 @@ fn nodes_connect_end_to_end_through_the_relay() {
     let (at_a, at_b) = (net.token(a), net.token(b));
     let config = |key: Arc<SecretKey>| Config::new(key, Purpose::EndToEnd, b"test/1").unwrap();
     let (key_a, key_b) = (net.nodes[a].1.key.clone(), net.nodes[b].1.key.clone());
-    let accept = Arc::new(|_, _: &NodeId| Decision::Accept(Standing::Idle));
+    let accept = Arc::new(|_, _: &NodeId, _: &[u8]| Decision::Accept(Standing::Idle));
     let mut listener = Listener::new(config(key_b.clone()), Limits::default(), accept).unwrap();
     let mut attempt = Attempt::connect(config(key_a.clone()), key_b.node_id(), net.now).unwrap();
     // To the listener, the other node's address on the relay is what counts.
-    let via = Remote::Stream { addr: udp(0).addr(), connection: at_a.0 };
+    let via = Remote::Stream { addr: udp(0).addr().unwrap(), connection: at_a.0 };
     let (mut ours, mut theirs) = (None, None);
     for _ in 0..10 {
         while let Some(p) = attempt.poll(net.now) {
