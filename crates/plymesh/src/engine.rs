@@ -28,6 +28,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Closed connections stay for this long, to repeat the notice if it got lost.
 const LINGER: Duration = Duration::from_secs(3);
+/// Connections that are no longer used stay for at most this long to deliver what was
+/// written.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections that wait for [`Engine::accept`].
 const MAX_INCOMING: usize = 256;
 /// Relays of other nodes are left if they were not needed for between one and two of
@@ -78,6 +81,15 @@ impl fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
+/// How packets of a connection travel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Route {
+    Direct(SocketAddr),
+    /// Through the relay with this ID.
+    Relay(NodeId),
+}
+
 /// Whether to talk to a node, given the application protocol.
 pub type Filter = Arc<dyn Fn(&NodeId, &[u8]) -> bool + Send + Sync>;
 
@@ -98,6 +110,8 @@ struct Entry {
     active: bool,
     /// Handles the application has.
     handles: usize,
+    /// When it dropped the last one, if data was left.
+    released: Option<Time>,
     closed: Option<Time>,
     /// Waits in the queue for sending.
     queued: bool,
@@ -411,6 +425,12 @@ impl Engine {
         }
         let key = (addr.node, protocol.to_vec());
         self.drop_ended(&key);
+        if let Some(id) = self.active(&key)
+            && let Some(e) = self.connections.get_mut(&id)
+        {
+            // It was about to be closed.
+            e.released = None;
+        }
         if self.active(&key).is_some() || self.peers.get(&key).is_some_and(|p| p.dial.is_some()) {
             self.peers.entry(key).or_default().connecting += 1;
             return Ok(());
@@ -488,6 +508,7 @@ impl Engine {
         } else if let Some(id) = self.active(&key) {
             let e = self.connections.get_mut(&id).expect("active connections exist");
             e.handles += 1;
+            e.released = None;
             Ok(id)
         } else if let Some(d) = self.peers.get_mut(&key).and_then(|p| p.dial.as_mut()) {
             d.waiting.add(waker);
@@ -578,6 +599,7 @@ impl Engine {
             attempt,
             active: false,
             handles: 0,
+            released: None,
             closed: None,
             queued: false,
             timer: None,
@@ -833,17 +855,26 @@ impl Engine {
         Some(out)
     }
 
+    /// How packets currently reach the peer.
+    pub fn route(&self, id: ConnectionId) -> Option<Route> {
+        Some(match self.connections.get(&id)?.conn.remote() {
+            Remote::Relayed { relay, .. } => Route::Relay(self.relays.get(&relay)?.addr.node),
+            Remote::Udp(addr) | Remote::Stream { addr, .. } => Route::Direct(addr),
+        })
+    }
+
     pub fn peer(&self, id: ConnectionId) -> Option<&(NodeId, Vec<u8>)> {
         self.connections.get(&id).map(|e| &e.key)
     }
 
     /// The application dropped a handle that it got from [`poll_connect`](Self::poll_connect)
-    /// or [`accept`](Self::accept). The connection closes with the last one.
-    pub fn release(&mut self, id: ConnectionId) {
+    /// or [`accept`](Self::accept). The connection closes when this was the last one
+    /// and what was written to finished streams has arrived.
+    pub fn release(&mut self, id: ConnectionId, now: Time) {
         if let Some(e) = self.connections.get_mut(&id) {
             e.handles -= 1;
             if e.handles == 0 {
-                e.conn.close(0);
+                e.released = Some(now);
                 self.touch(id);
             }
         }
@@ -861,7 +892,8 @@ impl Engine {
 
     pub fn close(&mut self, code: u16, now: Time) {
         self.closed = true;
-        for id in self.connections.keys().copied().collect::<Vec<_>>() {
+        let used = self.connections.iter().filter(|(_, e)| e.released.is_none());
+        for id in used.map(|(id, _)| *id).collect::<Vec<_>>() {
             self.with(id, |c| c.close(code));
         }
         for key in self.peers.keys().cloned().collect::<Vec<_>>() {
@@ -874,6 +906,13 @@ impl Engine {
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// Closes connections that still deliver data after [`close`](Self::close).
+    pub fn stop_flushing(&mut self) {
+        for id in self.connections.keys().copied().collect::<Vec<_>>() {
+            self.with(id, |c| c.close(0));
+        }
     }
 
     /// To be called some time after [`close`](Self::close), since the peers must first
@@ -972,7 +1011,15 @@ impl Engine {
     fn after_poll(&mut self, id: ConnectionId, now: Time) {
         self.stop_timer(id);
         let Some(e) = self.connections.get_mut(&id) else { return };
-        let mut wakeup = e.conn.next_wakeup();
+        if let Some(at) = e.released.filter(|_| e.conn.error().is_none())
+            && (e.conn.is_flushed() || now >= at + FLUSH_TIMEOUT)
+        {
+            e.conn.close(0);
+            return self.touch(id);
+        }
+        let open = e.conn.error().is_none();
+        let flush = e.released.filter(|_| open).map(|at| at + FLUSH_TIMEOUT);
+        let mut wakeup = e.conn.next_wakeup().into_iter().chain(flush).min();
         if e.conn.is_suspicious()
             && let Some(h) = relay_of(&e.conn.remote()).and_then(|i| self.relays.get_mut(&i))
         {
@@ -1029,9 +1076,10 @@ impl Engine {
         relays.chain(others).fold(self.next_sweep, Time::min)
     }
 
-    /// Whether closing is complete: every peer had a chance to learn about it.
-    pub fn is_quiet(&self) -> bool {
-        self.ready.is_empty() && self.outgoing.is_empty()
+    /// Whether all connections have ended and nothing is left to send.
+    pub fn is_settled(&self) -> bool {
+        let ended = self.connections.values().all(|e| e.conn.error().is_some());
+        ended && self.ready.is_empty() && self.blocked.is_empty() && self.outgoing.is_empty()
     }
 }
 

@@ -538,6 +538,14 @@ impl Connection {
         Err(WriteError::Blocked)
     }
 
+    /// Whether the peer has everything that was written to finished streams.
+    pub fn is_flushed(&self) -> bool {
+        !self.streams.values().any(|s| {
+            let sending = matches!(s.send.end, End::Due | End::Sent) || s.send.buffer.len() > 0;
+            s.send.end != End::Open && sending && s.send.stopped.is_none()
+        })
+    }
+
     /// Gives up sending. The peer may lose data that it has not read yet.
     pub fn reset(&mut self, id: u64, code: u64) {
         let Some(s) = self.streams.get_mut(&id) else { return };

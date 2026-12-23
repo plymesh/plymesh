@@ -131,6 +131,15 @@ impl Cubic {
         self.epoch = None;
     }
 
+    /// The losses since then were none.
+    pub fn undo(&mut self, before: Self) {
+        if self.window < before.window {
+            *self = before;
+        } else {
+            self.threshold = self.threshold.max(before.threshold);
+        }
+    }
+
     /// Nothing got through for a long time.
     pub fn collapse(&mut self) {
         self.on_loss();

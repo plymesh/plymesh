@@ -284,6 +284,30 @@ fn random_loss_reduces_speed_but_not_much() {
     assert!(rate > 0.9 * 1.22 * 1200.0 / 0.041 / 0.1, "{rate} {:?}", ends[0].stats());
 }
 
+/// Packets that overtake each other are not lost.
+#[test]
+fn a_changing_order_costs_little() {
+    for (jitter, share) in [(1, 0.8), (3, 0.8), (10, 0.7), (30, 0.45)] {
+        let mut net = Net::new(Link { jitter: MS * jitter, ..CLEAN }, 1);
+        let mut ends = pair();
+        let size = 30_000_000;
+        let took = transfer(&mut net, &mut ends, size).unwrap();
+        let rate = size as f64 / took.as_secs_f64();
+        let stats = ends[0].stats();
+        assert!(rate > share * CLEAN.rate as f64, "{jitter} ms: {rate} {stats:?} {}", net.dropped);
+        let repeated = stats.sent_bytes as f64 / size as f64;
+        assert!(repeated < 1.15, "{jitter} ms: {repeated}");
+    }
+    // Real losses still count.
+    let mut net = Net::new(Link { loss: 1, jitter: 3 * MS, rate: 2_500_000, ..CLEAN }, 1);
+    let mut ends = pair();
+    let size = 5_000_000;
+    let took = transfer(&mut net, &mut ends, size).unwrap();
+    let rate = size as f64 / took.as_secs_f64();
+    assert!((0.7..1.8).contains(&(rate / (1.22 * 1200.0 / 0.042 / 0.1))), "{rate}");
+    assert!(ends[0].stats().lost_packets >= net.dropped * 7 / 10);
+}
+
 #[test]
 fn nothing_is_lost_without_a_reason() {
     let mut net = Net::new(CLEAN, 1);

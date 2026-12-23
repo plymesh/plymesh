@@ -347,6 +347,10 @@ impl World {
         self.wait(5 * SECOND, |w| w.nodes[node].accept(Waker::noop())).unwrap()
     }
 
+    fn release(&mut self, (node, id): (usize, ConnectionId)) {
+        self.nodes[node].release(id, self.now);
+    }
+
     fn error(&mut self, (node, id): (usize, ConnectionId)) -> Option<ConnectionError> {
         self.nodes[node].with(id, |c| c.error())?
     }
@@ -420,10 +424,10 @@ fn nodes_connect_directly() {
     assert_eq!(w.nodes[1].peer(b), Some(&(w.id(0), PROTOCOL.to_vec())));
     w.transfer((0, a), (1, b), 1 << 20, |_, _| {});
     w.transfer((1, b), (0, a), 1 << 20, |_, _| {});
-    w.nodes[0].release(a);
+    w.release((0, a));
     w.run(SECOND);
     assert_eq!(w.error((1, b)), Some(ConnectionError::ClosedByPeer(0)));
-    w.nodes[1].release(b);
+    w.release((1, b));
     w.assert_clean();
 }
 
@@ -473,8 +477,8 @@ fn both_connect_at_the_same_time() {
             assert!(w.nodes[n].accept(Waker::noop()).is_none(), "seed {seed}");
             assert_eq!(w.nodes[n].connections.len(), 1, "seed {seed}");
         }
-        w.nodes[0].release(a);
-        w.nodes[1].release(b);
+        w.release((0, a));
+        w.release((1, b));
         w.loss = 0;
         w.assert_clean();
     }
@@ -651,8 +655,16 @@ fn calls_share_one_connection() {
     assert_eq!(w.connect(1, w.by_relay(0).with_direct(addr(0))), Ok(b));
     for _ in 0..3 {
         assert_eq!(w.error((0, first)), None);
-        w.nodes[0].release(first);
+        w.release((0, first));
     }
+    // It can still be used again at this moment.
+    assert_eq!(w.connect(0, to.clone()), Ok(first));
+    w.release((0, first));
+    w.nodes[0].connect(to.clone(), PROTOCOL, w.now).unwrap();
+    w.run(SECOND);
+    assert_eq!(poll(&mut w), Some(Ok(first)));
+    w.release((0, first));
+    w.step();
     assert_eq!(w.error((0, first)), Some(ConnectionError::Closed));
     // A new one replaces the closed one.
     let second = w.connect(0, to).unwrap();
@@ -670,7 +682,7 @@ fn giving_up_leaves_nothing_behind() {
         w.nodes[0].cancel_connect(to.node, PROTOCOL, w.now);
         w.run(SECOND);
         while let Some(id) = w.nodes[1].accept(Waker::noop()) {
-            w.nodes[1].release(id.unwrap());
+            w.release((1, id.unwrap()));
         }
         w.assert_clean();
     }
@@ -701,7 +713,7 @@ fn relays_of_others_are_left_when_no_longer_needed() {
             w.run(100 * SECOND);
             assert_eq!(w.error((n, a)), None);
             assert_eq!(w.nodes[n].relays.len(), 1);
-            w.nodes[n].release(a);
+            w.release((n, a));
             // Before it is forgotten, and after that.
             w.run(65 * SECOND);
         }
@@ -718,10 +730,9 @@ fn busy_links_get_no_packets() {
     let a = w.connect(0, w.direct(1)).unwrap();
     let b = w.accept(1);
     let mut pauses = 0;
-    w.transfer((0, a), (1, b), 4 << 20, |w, received| {
+    w.transfer((0, a), (1, b), 32 << 20, |w, received| {
         if received > (pauses + 1) << 20 && pauses < 3 {
             pauses += 1;
-            w.run(100 * MS);
             w.busy = true;
             w.step();
             w.run(30 * MS);
@@ -798,4 +809,57 @@ fn garbage_does_no_harm() {
         }
     });
     assert_eq!(w.nodes[0].connections.len() + w.nodes[1].connections.len(), 2);
+}
+
+#[test]
+fn finished_streams_arrive_although_the_connection_was_dropped() {
+    let waker = Waker::noop();
+    for close in [false, true] {
+        let mut w = World::without_relay(2, 17);
+        let a = w.connect(0, w.direct(1)).unwrap();
+        let b = w.accept(1);
+        let data = vec![7; 1 << 20];
+        let n = w.nodes[0].with(a, |c| {
+            let s = c.open(waker).unwrap();
+            let n = c.write(s, &data, waker).unwrap();
+            c.finish(s).unwrap();
+            // Not finished, so nobody can expect that it arrives.
+            let s = c.open(waker).unwrap();
+            c.write(s, &data, waker).unwrap();
+            n
+        });
+        w.release((0, a));
+        if close {
+            w.nodes[0].close(5, w.now);
+        }
+        assert!(!w.nodes[0].is_settled());
+        w.wait(5 * SECOND, |w| w.nodes[0].is_settled().then_some(()));
+        w.run(100 * MS);
+        assert_eq!(w.error((1, b)), Some(ConnectionError::ClosedByPeer(0)));
+        let mut buf = vec![0; 2 << 20];
+        let read = w.nodes[1].with(b, |c| {
+            let s = c.accept(waker).unwrap();
+            c.read(s, &mut buf, waker).unwrap()
+        });
+        assert_eq!(read, n);
+        assert_eq!(n, Some(data.len()));
+    }
+}
+
+#[test]
+fn undeliverable_data_does_not_keep_a_connection_forever() {
+    let waker = Waker::noop();
+    let mut w = World::without_relay(2, 18);
+    let a = w.connect(0, w.direct(1)).unwrap();
+    // The peer never reads, so more than its window cannot be delivered.
+    w.nodes[0].with(a, |c| {
+        let s = c.open(waker).unwrap();
+        while c.write(s, &[0; 4096], waker).is_ok() {}
+        c.finish(s).unwrap();
+    });
+    w.release((0, a));
+    w.run(FLUSH_TIMEOUT - SECOND);
+    assert_eq!(w.error((0, a)), None);
+    w.run(2 * SECOND);
+    assert_eq!(w.error((0, a)), Some(ConnectionError::Closed));
 }

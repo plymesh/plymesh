@@ -1,6 +1,8 @@
 //! Packets on their way over one path, and what has arrived over one of the peer's.
 //!
-//! Loss detection follows RFC 9002.
+//! Loss detection follows RFC 9002. In addition, it adapts to paths that change the
+//! order of packets: if a packet arrives after all that was considered lost, later ones
+//! get more time, and the window returns to its previous size.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -14,8 +16,12 @@ use super::congestion::{Cubic, MAX_ACK_DELAY, Pacer, Rtt};
 use super::frame::Ack;
 use super::ranges::RangeSet;
 
-/// A packet is lost if one sent this many packets later was acknowledged.
+/// A packet is lost if one sent this many packets later was acknowledged, at first.
 const PACKET_THRESHOLD: u64 = 3;
+/// Beyond this only time decides.
+const MAX_PACKET_THRESHOLD: u64 = 1000;
+/// Lost packets that are remembered in case they arrive after all.
+const MAX_MISSING: usize = 2048;
 /// Keeps a connection responsive after an interruption.
 const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Unanswered probes after which the window is no longer trusted.
@@ -56,6 +62,16 @@ struct Sent {
     content: Vec<Content>,
 }
 
+/// Several losses during one round trip, which may turn out to be none.
+#[derive(Debug)]
+struct Event {
+    /// Losses of packets sent earlier belong to this event.
+    start: Time,
+    /// Before the window was reduced.
+    before: Option<Cubic>,
+    missing: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub acked: Vec<Content>,
@@ -79,8 +95,12 @@ pub struct Path {
     probed: u32,
     /// Packets that may be sent regardless of the window.
     probes: u8,
-    /// Losses of packets sent earlier belong to the same event.
-    recovery: Option<Time>,
+    event: Option<Event>,
+    /// Packets of `event` that were considered lost.
+    missing: BTreeMap<u64, Sent>,
+    /// How far packets have overtaken others, in packets and time.
+    packet_threshold: u64,
+    tolerance: Duration,
     /// The window was not the limit, so acknowledgements say nothing about it.
     unused_window: bool,
     pub lost_packets: u64,
@@ -101,7 +121,10 @@ impl Path {
             loss_at: None,
             probed: 0,
             probes: 0,
-            recovery: None,
+            event: None,
+            missing: BTreeMap::new(),
+            packet_threshold: PACKET_THRESHOLD,
+            tolerance: Duration::ZERO,
             unused_window: false,
             lost_packets: 0,
         }
@@ -165,49 +188,90 @@ impl Path {
                     sample = Some(now.saturating_sub(p.at));
                 }
                 out.acked.extend(p.content);
-                if self.recovery.is_none_or(|start| p.at > start) && !self.unused_window {
+                if self.event.as_ref().is_none_or(|e| p.at > e.start) && !self.unused_window {
                     self.cubic.on_ack(p.size, self.rtt.get(), now);
                 }
             }
         }
+        self.newest_acked = self.newest_acked.max(Some(newest));
+        self.find_missing(ack, now, &mut out);
         if bytes == 0 {
             return out;
         }
         self.in_flight -= bytes;
-        self.newest_acked = self.newest_acked.max(Some(newest));
         if let Some(sample) = sample {
             self.rtt.update(sample, Duration::from_micros(ack.delay));
         }
         if self.probed >= COLLAPSE_AFTER {
             self.cubic.collapse();
-            self.recovery = Some(now);
+            self.start_event(None, now);
         }
         (self.probed, self.probes) = (0, 0);
         self.detect_loss(now, &mut out);
         out
     }
 
+    fn start_event(&mut self, before: Option<Cubic>, now: Time) {
+        self.missing.clear();
+        self.event = Some(Event { start: now, before, missing: 0 });
+    }
+
+    /// Learns from packets that were late, not lost.
+    fn find_missing(&mut self, ack: &Ack, now: Time, out: &mut Outcome) {
+        for r in &ack.ranges {
+            while let Some((&number, _)) = self.missing.range(r.clone()).next_back() {
+                let Some(p) = self.missing.remove(&number) else { break };
+                out.acked.extend(p.content);
+                self.lost_packets -= 1;
+                let distance = self.newest_acked.unwrap_or_default().saturating_sub(number);
+                self.packet_threshold =
+                    self.packet_threshold.max(distance + 1).min(MAX_PACKET_THRESHOLD);
+                let late = now.saturating_sub(p.at + self.rtt.loss_delay());
+                self.tolerance = self.tolerance.max(late).min(self.rtt.get());
+                if let Some(e) = &mut self.event {
+                    e.missing -= 1;
+                }
+            }
+        }
+        if let Some(before) =
+            self.event.as_mut().filter(|e| e.missing == 0).and_then(|e| e.before.take())
+        {
+            self.cubic.undo(before);
+            self.event = None;
+        }
+    }
+
     fn detect_loss(&mut self, now: Time, out: &mut Outcome) {
         self.loss_at = None;
         let Some(newest) = self.newest_acked else { return };
-        let delay = self.rtt.loss_delay();
-        let mut latest = None;
+        let delay = self.rtt.loss_delay() + self.tolerance;
+        let mut lost = Vec::new();
         while let Some(first) = self.sent.first_entry()
             && *first.key() < newest
         {
-            if *first.key() + PACKET_THRESHOLD > newest && now < first.get().at + delay {
+            if *first.key() + self.packet_threshold > newest && now < first.get().at + delay {
                 self.loss_at = Some(first.get().at + delay);
                 break;
             }
-            let p = first.remove();
+            let (number, p) = first.remove_entry();
             self.in_flight -= p.size;
             self.lost_packets += 1;
-            latest = Some(p.at);
-            out.lost.extend(p.content);
+            out.lost.extend(p.content.iter().cloned());
+            lost.push((number, p));
         }
-        if latest.is_some_and(|at| self.recovery.is_none_or(|start| at > start)) {
+        let Some((_, last)) = lost.last() else { return };
+        if self.event.as_ref().is_none_or(|e| last.at > e.start) {
+            let before = self.cubic.clone();
             self.cubic.on_loss();
-            self.recovery = Some(now);
+            self.start_event(Some(before), now);
+        }
+        if let Some(e) = &mut self.event {
+            e.missing += lost.len();
+        }
+        self.missing.extend(lost);
+        while self.missing.len() > MAX_MISSING {
+            // Its number in the event stays, so that the event is never undone.
+            self.missing.pop_first();
         }
     }
 
