@@ -13,17 +13,22 @@ use std::{env, fs, thread};
 
 use common::{Client, TOKEN, key, member};
 use plymesh_proto::RelayAddress;
-use plymesh_proto::carrier::{FrameDecoder, encode_frame};
+use plymesh_proto::carrier::{Decoder, Framing};
 use plymesh_proto::control::{Access, Document, Refusal, ToRelay};
 use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::membership::{NetworkKey, RevocationList};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::aws_lc_rs::default_provider;
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 use server::{ANY_PORT, Relay, TempDir, config};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
 enum Carrier {
     Udp(UdpSocket),
-    Tcp(TcpStream, FrameDecoder),
+    Tcp(TcpStream, Decoder),
 }
 
 struct Node {
@@ -54,7 +59,7 @@ impl Node {
         let stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
         stream.set_nodelay(true).unwrap();
-        Self::new(key, relay, Carrier::Tcp(stream, FrameDecoder::default()))
+        Self::new(key, relay, Carrier::Tcp(stream, Framing::Tcp.decoder()))
     }
 
     fn now(&self) -> Duration {
@@ -65,7 +70,7 @@ impl Node {
         for p in self.client.poll(self.now()) {
             match &mut self.carrier {
                 Carrier::Udp(s) => drop(s.send(&p)),
-                Carrier::Tcp(s, _) => drop(s.write_all(&encode_frame(&p).unwrap())),
+                Carrier::Tcp(s, _) => drop(s.write_all(&Framing::Tcp.encode([p]).unwrap())),
             }
         }
         let mut buf = [0; 65536];
@@ -78,7 +83,7 @@ impl Node {
             }
             Carrier::Tcp(s, decoder) => {
                 if let Ok(n) = s.read(&mut buf) {
-                    decoder.push(&buf[..n]);
+                    decoder.push(&buf[..n]).unwrap();
                     while let Some(p) = decoder.next_packet().unwrap() {
                         self.client.receive(&p, now);
                     }
@@ -232,6 +237,122 @@ fn unused_and_broken_connections_are_closed() {
     assert!(took > Duration::from_secs(8), "{took:?}");
 }
 
+/// A TLS connection of somebody who does not check the certificate.
+fn tls(addr: SocketAddr) -> StreamOwned<ClientConnection, TcpStream> {
+    #[derive(Debug)]
+    struct Any(WebPkiSupportedAlgorithms);
+    impl ServerCertVerifier for Any {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls12_signature(m, c, d, &self.0)
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls13_signature(m, c, d, &self.0)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.supported_schemes()
+        }
+    }
+    let provider = default_provider();
+    let any = Any(provider.signature_verification_algorithms);
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(any))
+        .with_no_client_auth();
+    let name = ServerName::try_from("relay.test").unwrap();
+    let stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    StreamOwned::new(ClientConnection::new(Arc::new(config), name).unwrap(), stream)
+}
+
+fn answer_to(addr: SocketAddr, request: &str) -> String {
+    let mut s = tls(addr);
+    s.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    // Fails if the connection stays open after the answer.
+    s.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+#[test]
+fn browsers_get_an_answer() {
+    let dir = TempDir::new();
+    let relay = Relay::start(&dir, "");
+    let answer = answer_to(relay.addr, "GET / HTTP/1.1\r\nHost: relay.test\r\n\r\n");
+    assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+    // Too long to be a request.
+    let mut s = tls(relay.addr);
+    let _ = s.write_all(&[b'a'; 10_000]);
+    assert!(!matches!(s.read(&mut [0; 1]), Ok(1..)));
+}
+
+#[test]
+fn the_certificate_can_be_replaced() {
+    let dir = TempDir::new();
+    let made = rcgen::generate_simple_self_signed(vec!["relay.test".into()]).unwrap();
+    let pem = |name: &str, bytes: &[u8]| {
+        let digits = base64(bytes);
+        format!("-----BEGIN {name}-----\n{digits}\n-----END {name}-----\n")
+    };
+    fs::write(dir.0.join("cert.pem"), pem("CERTIFICATE", made.cert.der())).unwrap();
+    fs::write(dir.0.join("key.pem"), pem("PRIVATE KEY", &made.signing_key.serialize_der()))
+        .unwrap();
+    let relay = Relay::start(&dir, "[tls]\ncertificate = 'cert.pem'\nkey = 'key.pem'");
+    let mut s = tls(relay.addr);
+    s.write_all(b"\r\n\r\n").unwrap();
+    let _ = s.read(&mut [0; 1]).unwrap();
+    assert_eq!(s.conn.peer_certificates().unwrap(), [made.cert.der().clone()]);
+}
+
+fn base64(bytes: &[u8]) -> String {
+    let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bits: Vec<_> = bytes.iter().flat_map(|b| (0..8).rev().map(move |i| b >> i & 1)).collect();
+    let six = |c: &[u8]| (0..6).fold(0, |n, i| n << 1 | c.get(i).copied().unwrap_or(0));
+    let mut out: String = bits.chunks(6).map(|c| digits[six(c) as usize] as char).collect();
+    while !out.len().is_multiple_of(4) {
+        out.push('=');
+    }
+    out
+}
+
+/// They cost processor time before the node has shown who it is.
+#[test]
+fn tls_connections_from_one_address_are_limited() {
+    let dir = TempDir::new();
+    let relay = Relay::start(&dir, "");
+    let works = |_: &usize| {
+        let mut s = tls(relay.addr);
+        s.write_all(b"\r\n\r\n").is_ok() && matches!(s.read(&mut [0; 1]), Ok(1))
+    };
+    let start = Instant::now();
+    let allowed = (0..200).filter(works).count();
+    let most = 64 + (start.elapsed().as_secs_f64() * 20.0) as usize + 1;
+    assert!((64..=most).contains(&allowed), "{allowed} of {most}");
+    // Others are not affected.
+    Node::tcp(key(), relay.id, relay.addr).token();
+}
+
 #[test]
 fn connections_from_one_address_are_limited() {
     let dir = TempDir::new();
@@ -316,7 +437,7 @@ fn the_log_contains_no_secrets() {
     a.relay(at_a, at_b, b"private payload");
     b.run("receiving", |c| !c.relayed.is_empty());
     let now = a.now();
-    a.client.send(&ToRelay::Ping { nonce: 1 }, now);
+    a.client.send(&ToRelay::Ping { nonce: 1, padding: 0 }, now);
     a.step();
     drop(child);
 
@@ -362,12 +483,16 @@ fn the_program_ends_in_order_when_asked_to() {
 fn mistakes_end_the_program_with_a_message() {
     let dir = TempDir::new();
     let missing = dir.0.join("missing.toml");
+    let other = TempDir::new();
+    let tls = "[tls]\ncertificate = 'none.pem'\nkey = 'none.pem'";
+    let no_certificate = config(&other.0, ANY_PORT, tls);
     let bad = config(&dir.0, ANY_PORT, "nonsense = 1");
     for (args, expected) in [
         (vec![], "Usage"),
         (vec!["run"], "Usage"),
         (vec!["run", missing.to_str().unwrap()], "missing.toml"),
         (vec!["run", &bad], "nonsense"),
+        (vec!["run", &no_certificate], "none.pem"),
     ] {
         let out = program(&args).output().unwrap();
         let shown = String::from_utf8(out.stderr).unwrap();

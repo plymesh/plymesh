@@ -14,7 +14,7 @@ use std::net::{IpAddr, SocketAddr};
 use crate::identity::NodeId;
 use crate::session::MAX_PAYLOAD;
 use crate::wire::{Reader, Writer};
-use crate::{Error, RelayAddress};
+use crate::{Error, MAX_PACKET, RelayAddress};
 
 /// Application protocol of sessions between nodes and relays.
 pub const RELAY_PROTOCOL: &[u8] = b"plymesh-relay/0";
@@ -48,7 +48,9 @@ pub enum ToRelay {
     /// Part of a document too long for one packet. See [`split`] and [`Assembler`].
     Upload { request: u32, document: Document, index: u8, count: u8, data: Vec<u8> },
     /// Asks for a [`FromRelay::Pong`]. Nodes send this regularly to stay connected.
-    Ping { nonce: u64 },
+    ///
+    /// The padding is only there to fill the packet, see [`padding_for`].
+    Ping { nonce: u64, padding: usize },
     /// Answers a [`FromRelay::Ping`].
     Pong { nonce: u64 },
 }
@@ -109,9 +111,11 @@ pub enum FromRelay {
         address: RelayAddress,
         reason: Refusal,
     },
-    /// Checks that the node receives packets at a new address.
+    /// Checks that the node receives packets at a new address. The packet is as large as
+    /// the one that came from there.
     Ping {
         nonce: u64,
+        padding: usize,
     },
     /// Answers a [`ToRelay::Ping`].
     Pong {
@@ -177,6 +181,20 @@ mod from_relay {
 
 const CANDIDATES: u8 = 1;
 
+/// Padding with which a ping fills a packet of the given size, as far as possible.
+pub fn padding_for(packet: usize) -> usize {
+    const EMPTY: usize = MAX_PACKET - MAX_PAYLOAD + 1 + 8;
+    packet.min(MAX_PACKET).saturating_sub(EMPTY)
+}
+
+fn read_padding(r: &mut Reader<'_>) -> Result<usize, Error> {
+    let padding = r.rest();
+    match padding.iter().all(|b| *b == 0) {
+        true => Ok(padding.len()),
+        false => Err(Error::Decode("trailing bytes")),
+    }
+}
+
 impl ToRelay {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         use to_relay::*;
@@ -198,7 +216,7 @@ impl ToRelay {
                 let w = w.u8(UPLOAD).u32(*request).u8(*document as u8);
                 w.u8(*index).u8(*count).fixed(data)
             }
-            ToRelay::Ping { nonce } => w.u8(PING).u64(*nonce),
+            ToRelay::Ping { nonce, padding } => w.u8(PING).u64(*nonce).fixed(&vec![0; *padding]),
             ToRelay::Pong { nonce } => w.u8(PONG).u64(*nonce),
         }
         .finish())
@@ -234,7 +252,7 @@ impl ToRelay {
                 };
                 ToRelay::Upload { request, document, index, count, data: data.to_vec() }
             }
-            PING => ToRelay::Ping { nonce: r.u64()? },
+            PING => ToRelay::Ping { nonce: r.u64()?, padding: read_padding(&mut r)? },
             PONG => ToRelay::Pong { nonce: r.u64()? },
             _ => return Ok(None),
         };
@@ -318,7 +336,7 @@ impl FromRelay {
             FromRelay::Removed { address, reason } => {
                 w.u8(REMOVED).u64(address.0).u8(reason.code())
             }
-            FromRelay::Ping { nonce } => w.u8(PING).u64(*nonce),
+            FromRelay::Ping { nonce, padding } => w.u8(PING).u64(*nonce).fixed(&vec![0; *padding]),
             FromRelay::Pong { nonce, observed } => observed.write(w.u8(PONG).u64(*nonce)),
         }
         .finish()
@@ -352,7 +370,7 @@ impl FromRelay {
                 address: RelayAddress(r.u64()?),
                 reason: Refusal::from_code(r.u8()?),
             },
-            PING => FromRelay::Ping { nonce: r.u64()? },
+            PING => FromRelay::Ping { nonce: r.u64()?, padding: read_padding(&mut r)? },
             PONG => FromRelay::Pong { nonce: r.u64()?, observed: read_observed(&mut r)? },
             _ => return Ok(None),
         };
@@ -475,8 +493,24 @@ mod tests {
         for len in 0..bytes.len() {
             assert!(decode(&bytes[..len]).is_err(), "length {len}");
         }
-        assert!(decode(&[bytes, &[0]].concat()).is_err());
+        assert!(decode(&[bytes, &[1]].concat()).is_err());
         assert_eq!(decode(&[&[99], bytes].concat()), Ok(None), "unknown kind");
+    }
+
+    #[test]
+    fn pings_can_have_the_size_of_any_packet() {
+        assert_eq!(padding_for(0), 0);
+        assert_eq!(padding_for(usize::MAX), MAX_PAYLOAD - 9);
+        for padding in [1, padding_for(MAX_PACKET)] {
+            let (to, from) =
+                (ToRelay::Ping { nonce: 1, padding }, FromRelay::Ping { nonce: 1, padding });
+            let (mut a, mut b) = (to.encode().unwrap(), from.encode());
+            assert_eq!((a.len(), b.len()), (9 + padding, 9 + padding));
+            assert_eq!(ToRelay::decode(&a), Ok(Some(to)));
+            assert_eq!(FromRelay::decode(&b), Ok(Some(from)));
+            (a[9], b[8 + padding]) = (1, 1);
+            assert!(ToRelay::decode(&a).is_err() && FromRelay::decode(&b).is_err());
+        }
     }
 
     #[test]
@@ -486,7 +520,7 @@ mod tests {
             ToRelay::Register { request: 1, access: Access::Listed },
             ToRelay::Register { request: 1, access: Access::Token(vec![1; MAX_TOKEN]) },
             ToRelay::Lookup { request: 2, from: address, node },
-            ToRelay::Ping { nonce: 3 },
+            ToRelay::Ping { nonce: 3, padding: 0 },
             ToRelay::Pong { nonce: 4 },
         ] {
             check(m.clone(), &m.encode().unwrap(), ToRelay::decode);
@@ -500,7 +534,7 @@ mod tests {
             FromRelay::Refused { request: 3, reason: Refusal::Other(200) },
             FromRelay::Accepted { request: 4 },
             FromRelay::Removed { address, reason: Refusal::Revoked },
-            FromRelay::Ping { nonce: 3 },
+            FromRelay::Ping { nonce: 3, padding: 0 },
             FromRelay::Pong { nonce: 4, observed },
         ] {
             check(m.clone(), &m.encode(), FromRelay::decode);

@@ -4,7 +4,11 @@ mod common;
 #[path = "common/server.rs"]
 mod server;
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest::{Context, SHA256};
@@ -15,7 +19,7 @@ use plymesh::{
 };
 use server::{Relay, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{sleep, timeout};
 
 const PROTOCOL: &[u8] = b"test/1";
@@ -44,19 +48,82 @@ async fn pair(relay: &RelayAddr) -> ([Endpoint; 2], [Connection; 2]) {
     (ends, [ab, ba])
 }
 
-/// A network that lets only TCP through. Returns the relay's address in it.
-async fn only_tcp(relay: &Relay) -> RelayAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (addr, target): (SocketAddr, _) = (listener.local_addr().unwrap(), relay.addr);
-    tokio::spawn(async move {
-        while let Ok((mut inside, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut outside = TcpStream::connect(target).await.unwrap();
-                let _ = copy_bidirectional(&mut inside, &mut outside).await;
-            });
-        }
-    });
-    RelayAddr::new(relay.id, addr.to_string())
+/// What a network lets through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Allowed {
+    Tcp,
+    /// Connections that start like TLS. Nothing arrives on others.
+    Tls,
+}
+
+/// A network between nodes and the relay.
+struct Network {
+    /// The relay's address in it.
+    relay: RelayAddr,
+    /// Whether it lets UDP through, too.
+    udp: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
+}
+
+impl Network {
+    async fn new(relay: &Relay, allowed: Allowed) -> Self {
+        let (listener, socket) = loop {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(s) = UdpSocket::bind(listener.local_addr().unwrap()).await {
+                break (listener, Arc::new(s));
+            }
+        };
+        let (addr, target): (SocketAddr, _) = (listener.local_addr().unwrap(), relay.addr);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut inside, _)) = listener.accept().await {
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let mut first = [0];
+                    inside.peek(&mut first).await.unwrap();
+                    if allowed == Allowed::Tls && first[0] != 22 {
+                        return sleep(LIMIT).await;
+                    }
+                    let mut outside = TcpStream::connect(target).await.unwrap();
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let _ = copy_bidirectional(&mut inside, &mut outside).await;
+                    count.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+        });
+        let udp = Arc::new(AtomicBool::new(false));
+        let open = udp.clone();
+        tokio::spawn(async move {
+            let mut outside: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+            let mut buf = [0; 2000];
+            loop {
+                let Ok((len, from)) = socket.recv_from(&mut buf).await else { continue };
+                if !open.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if let Entry::Vacant(e) = outside.entry(from) {
+                    let out = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    out.connect(target).await.unwrap();
+                    e.insert(out.clone());
+                    let inside = socket.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0; 2000];
+                        while let Ok(len) = out.recv(&mut buf).await {
+                            let _ = inside.send_to(&buf[..len], from).await;
+                        }
+                    });
+                }
+                let _ = outside[&from].send(&buf[..len]).await;
+            }
+        });
+        Self { relay: RelayAddr::new(relay.id, addr.to_string()), udp, connections }
+    }
+}
+
+/// The relay's address in networks that let through only TCP or only TLS.
+async fn without_udp(relay: &Relay) -> [RelayAddr; 2] {
+    [Network::new(relay, Allowed::Tcp).await.relay, Network::new(relay, Allowed::Tls).await.relay]
 }
 
 /// Sends pseudo-random data and compares checksums. Returns the time it took.
@@ -98,7 +165,8 @@ async fn transfer(from: &Connection, to: &Connection, size: usize) -> Duration {
 async fn data_arrives_through_the_relay() {
     let dir = TempDir::new();
     let relay = Relay::start(&dir, NO_LIMIT);
-    for addr in [relay_addr(&relay), only_tcp(&relay).await] {
+    let [tcp, tls] = without_udp(&relay).await;
+    for addr in [relay_addr(&relay), tcp, tls] {
         let (ends, [ab, ba]) = pair(&addr).await;
         for e in &ends {
             e.online().await.unwrap();
@@ -110,13 +178,54 @@ async fn data_arrives_through_the_relay() {
     }
 }
 
+/// One node uses UDP, one TCP and one WebSocket, and each reaches the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_kinds_of_connections_work_together() {
+    let dir = TempDir::new();
+    let relay = Relay::start(&dir, NO_LIMIT);
+    let [tcp, tls] = without_udp(&relay).await;
+    let ends = [relay_addr(&relay), tcp, tls].map(|addr| endpoint(addr, token()));
+    for e in &ends {
+        timeout(LIMIT, e.online()).await.unwrap().unwrap();
+    }
+    for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+        let ab = ends[a].connect(ends[b].node_id(), PROTOCOL);
+        let ab = timeout(LIMIT, ab).await.unwrap().unwrap();
+        let ba = ends[b].accept().await.unwrap();
+        tokio::join!(transfer(&ab, &ba, 5_000_000), transfer(&ba, &ab, 5_000_000));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_return_to_udp() {
+    let dir = TempDir::new();
+    let relay = Relay::start(&dir, "");
+    let test = async |allowed| {
+        let network = Network::new(&relay, allowed).await;
+        let (_ends, [ab, ba]) = pair(&network.relay).await;
+        let connections = || network.connections.load(Ordering::Relaxed);
+        assert_eq!(connections(), 2);
+        network.udp.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        // The next attempt comes soon after the start. The relay closes connections when
+        // nobody has used them for 10 seconds.
+        while connections() > 0 {
+            assert!(started.elapsed() < LIMIT, "{} connections", connections());
+            let took = transfer(&ab, &ba, 1_000_000).await;
+            assert!(took < Duration::from_secs(1), "interrupted for {took:?}");
+        }
+    };
+    tokio::join!(test(Allowed::Tcp), test(Allowed::Tls));
+}
+
 /// Run with `cargo test --release -- --ignored --nocapture large`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes long"]
 async fn large_files_arrive() {
     let dir = TempDir::new();
     let relay = Relay::start(&dir, NO_LIMIT);
-    for (name, addr) in [("UDP", relay_addr(&relay)), ("TCP", only_tcp(&relay).await)] {
+    let [tcp, tls] = without_udp(&relay).await;
+    for (name, addr) in [("UDP", relay_addr(&relay)), ("TCP", tcp), ("WebSocket", tls)] {
         let (_ends, [ab, ba]) = pair(&addr).await;
         let took = transfer(&ab, &ba, 1 << 30).await;
         let rate = 8.0 * 1.074 / took.as_secs_f64();
@@ -139,7 +248,8 @@ async fn the_limit_of_the_relay_is_used_well() {
 async fn connections_survive_a_restart_of_the_relay() {
     let dir = TempDir::new();
     let mut relay = Relay::start(&dir, "");
-    for addr in [relay_addr(&relay), only_tcp(&relay).await] {
+    let [tcp, tls] = without_udp(&relay).await;
+    for addr in [relay_addr(&relay), tcp, tls] {
         let (_ends, [ab, ba]) = pair(&addr).await;
         let transferring = tokio::spawn(async move {
             transfer(&ab, &ba, 30_000_000).await;

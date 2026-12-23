@@ -11,7 +11,7 @@ use common::{Client, NOW, TOKEN, certificate, key, member};
 use plymesh_proto::attempt::Attempt;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{
-    Access, Document, FromRelay, Refusal, ToRelay, Transport, close, split,
+    Access, Document, FromRelay, Refusal, ToRelay, Transport, close, padding_for, split,
 };
 use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
 use plymesh_proto::identity::{NodeId, SecretKey};
@@ -506,7 +506,7 @@ fn moving_to_another_network_address_keeps_the_session() {
     net.nodes[a].0 = udp(9);
     assert!(!net.passes((a, at_a), (b, at_b)), "not verified yet");
     let now = net.now;
-    net.node(a).send(&ToRelay::Ping { nonce: 1 }, now);
+    net.node(a).send(&ToRelay::Ping { nonce: 1, padding: 0 }, now);
     net.settle();
     assert!(net.passes((a, at_a), (b, at_b)) && net.passes((b, at_b), (a, at_a)));
     // Whoever gets the old address next cannot use the session.
@@ -522,7 +522,7 @@ fn a_new_address_needs_the_right_answer_from_there() {
     let (at_a, at_b) = (net.token(a), net.token(b));
     let now = net.now;
     // The relay asks at a false address.
-    let ping = net.node(a).seal(&ToRelay::Ping { nonce: 1 }, now);
+    let ping = net.node(a).seal(&ToRelay::Ping { nonce: 1, padding: 0 }, now);
     net.deliver(udp(66), &ping);
     let (to, asked) =
         std::iter::from_fn(|| net.relay.poll(now, NOW)).find(|(to, _)| *to == udp(66)).unwrap();
@@ -537,6 +537,38 @@ fn a_new_address_needs_the_right_answer_from_there() {
     net.settle();
     assert!(!net.relay.has_session(&udp(66)) && !net.relay.has_session(&udp(67)));
     assert!(net.passes((b, at_b), (a, at_a)));
+}
+
+/// So the node learns whether large packets get through before it leaves TCP.
+#[test]
+fn questions_to_new_addresses_are_as_large_as_what_came_from_there() {
+    let mut net = Net::new(settings());
+    let [a, b] = [net.connect(tcp(1, 1)), net.connect(udp(2))];
+    let (at_a, at_b) = (net.token(a), net.token(b));
+    for (i, size) in [0, 100, 500, MAX_PACKET].into_iter().enumerate() {
+        net.now += Duration::from_secs(1);
+        let now = net.now;
+        let ping = ToRelay::Ping { nonce: 7, padding: padding_for(size) };
+        let ping = net.node(a).seal(&ping, now);
+        assert!(ping.len() == size || size == 0);
+        net.deliver(udp(70 + i as u8), &ping);
+        let sent: Vec<_> = std::iter::from_fn(|| net.relay.poll(now, NOW)).collect();
+        // The answer to the ping itself goes to the known address.
+        assert_eq!(sent.iter().filter(|(to, _)| *to == tcp(1, 1)).count(), 1);
+        let (_, asked) = sent.iter().find(|(to, _)| *to == udp(70 + i as u8)).unwrap();
+        assert_eq!(asked.len(), ping.len());
+    }
+    // Without an answer from there, TCP stays in use.
+    assert!(net.passes((a, at_a), (b, at_b)) && net.passes((b, at_b), (a, at_a)));
+    // With one, the session moves, and the end of the connection does not matter.
+    net.now += Duration::from_secs(1);
+    net.nodes[a].0 = udp(1);
+    let now = net.now;
+    net.node(a).send(&ToRelay::Ping { nonce: 7, padding: padding_for(MAX_PACKET) }, now);
+    net.settle();
+    assert!(!net.relay.has_session(&tcp(1, 1)));
+    net.relay.on_disconnect(&tcp(1, 1), now);
+    assert!(net.passes((a, at_a), (b, at_b)) && net.passes((b, at_b), (a, at_a)));
 }
 
 #[test]
@@ -559,7 +591,7 @@ fn a_false_source_address_does_not_take_over_a_session() {
     let now = net.now;
     let mut spoofed = 0;
     for nonce in 0..50 {
-        let packet = net.node(a).seal(&ToRelay::Ping { nonce }, now);
+        let packet = net.node(a).seal(&ToRelay::Ping { nonce, padding: 0 }, now);
         spoofed += packet.len();
         net.deliver(udp(66), &packet);
         net.settle();
@@ -576,7 +608,8 @@ fn strangers_do_not_get_more_than_they_send() {
     let at_a = net.token(a);
     // The first packet of a handshake, for a session that does not exist, for a node.
     let first = Client::new(key(), net.relay_key.node_id(), net.now).poll(net.now).concat();
-    let mut data = net.node(a).seal(&ToRelay::Ping { nonce: 1 }, Duration::from_secs(1000));
+    let mut data =
+        net.node(a).seal(&ToRelay::Ping { nonce: 1, padding: 0 }, Duration::from_secs(1000));
     data[1] ^= 1;
     let relayed = Relayed { destination: at_a, source: at_a, packet: &[1; 1200] }.encode().unwrap();
     for packet in [first, data, relayed, vec![], vec![0; 1217]] {
@@ -586,7 +619,7 @@ fn strangers_do_not_get_more_than_they_send() {
         let sent: usize = net.sent.iter().filter(|(to, _)| *to == udp(66)).map(|s| s.1.len()).sum();
         assert!(sent <= 3 * packet.len(), "{sent} bytes for {}", packet.len());
         let now = net.now;
-        net.node(a).send(&ToRelay::Ping { nonce: 1 }, now);
+        net.node(a).send(&ToRelay::Ping { nonce: 1, padding: 0 }, now);
     }
 }
 
@@ -601,7 +634,7 @@ fn silent_nodes_are_forgotten() {
     for _ in 0..5 {
         net.wait(20 * SECOND);
         let now = net.now;
-        net.node(a).send(&ToRelay::Ping { nonce: 1 }, now);
+        net.node(a).send(&ToRelay::Ping { nonce: 1, padding: 0 }, now);
         net.settle();
     }
     assert!(REGISTER_TIMEOUT < IDLE_TIMEOUT);
@@ -650,11 +683,11 @@ fn messages_and_resets_are_limited() {
     let mut net = Net::new(settings());
     let a = net.connect(udp(1));
     let now = net.now;
-    (0..1000).for_each(|nonce| net.node(a).send(&ToRelay::Ping { nonce }, now));
+    (0..1000).for_each(|nonce| net.node(a).send(&ToRelay::Ping { nonce, padding: 0 }, now));
     net.settle();
     assert_eq!(net.node(a).messages.len(), 200);
 
-    let mut unknown = net.node(a).seal(&ToRelay::Ping { nonce: 1 }, now);
+    let mut unknown = net.node(a).seal(&ToRelay::Ping { nonce: 1, padding: 0 }, now);
     unknown[1] ^= 1;
     net.sent.clear();
     (0..3000).for_each(|_| net.deliver(udp(66), &unknown));
@@ -830,7 +863,7 @@ fn a_restarted_relay_is_noticed() {
     let before = net.token(a);
     net.relay = Core::new(net.relay_key.clone(), settings(), Limits::default(), net.now).unwrap();
     let now = net.now;
-    net.node(a).send(&ToRelay::Ping { nonce: 1 }, now);
+    net.node(a).send(&ToRelay::Ping { nonce: 1, padding: 0 }, now);
     net.settle();
     assert!(net.node(a).session.is_none(), "one round trip is enough");
     let key = net.nodes[a].1.key.clone();

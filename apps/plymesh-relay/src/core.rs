@@ -20,7 +20,7 @@ use aws_lc_rs::rand::fill;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{
     Access, Assembler, Candidate, Document, FromRelay, RELAY_PROTOCOL, Refusal, ToRelay, Transport,
-    close,
+    close, padding_for,
 };
 use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
 use plymesh_proto::identity::{NodeId, SecretKey};
@@ -318,13 +318,13 @@ impl Core {
             Event::Closed(_) => return self.remove(id, None, now),
             _ => {}
         }
-        self.check_address(id, remote, now);
+        self.check_address(id, remote, packet.len(), now);
         self.flush(id, now);
     }
 
     fn on_message(&mut self, id: u64, remote: Remote, msg: ToRelay, now: Time, unix: UnixTime) {
         match msg {
-            ToRelay::Ping { nonce } => {
+            ToRelay::Ping { nonce, .. } => {
                 let pong = FromRelay::Pong { nonce, observed: observed(&remote) };
                 self.send(id, &pong, now);
             }
@@ -554,7 +554,10 @@ impl Core {
 
     /// A valid packet came from `remote`. If that is new, ask there. Someone who
     /// merely copied the packet and sent it from elsewhere cannot answer.
-    fn check_address(&mut self, id: u64, remote: Remote, now: Time) {
+    ///
+    /// The question is as large as that packet. So the node knows which size gets through
+    /// in both directions, and nobody gets more than was sent.
+    fn check_address(&mut self, id: u64, remote: Remote, size: usize, now: Time) {
         let Some(c) = self.clients.get_mut(&id) else { return };
         let recent = c.check.as_ref().is_some_and(|k| now < k.started + CHECK_INTERVAL);
         if c.remote == remote || recent {
@@ -566,7 +569,7 @@ impl Core {
         }
         let nonce = u64::from_be_bytes(nonce);
         c.check = Some(Check { remote, nonce, started: now });
-        let ping = FromRelay::Ping { nonce }.encode();
+        let ping = FromRelay::Ping { nonce, padding: padding_for(size) }.encode();
         if let Ok(p) = c.session.seal(c.path, &ping, now) {
             self.outgoing.push_back((remote, p));
         }

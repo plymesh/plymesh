@@ -18,6 +18,7 @@ mod nics;
 mod relay;
 mod stream;
 mod transport;
+mod websocket;
 
 /// Compiles the examples of the guide.
 #[cfg(doctest)]

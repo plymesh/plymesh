@@ -1,7 +1,7 @@
 //! Connects the [`Core`] to sockets.
 //!
-//! One loop owns the core and the UDP sockets. Each TCP connection has a task that
-//! reads and one that writes. The loop never waits for either: if a connection does
+//! One loop owns the core and the UDP sockets. Each TCP connection has a task that opens
+//! it and then writes, and one that reads. The loop never waits for either: if a connection does
 //! not take its packets fast enough, they are dropped, as in any congested network.
 
 use std::collections::HashMap;
@@ -10,21 +10,21 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use plymesh_proto::carrier::{FrameDecoder, Remote, encode_frame};
+use plymesh_proto::carrier::{Framing, Remote};
 use plymesh_proto::listener::Limits;
 use plymesh_proto::{MAX_DATAGRAM, Time};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time::{interval, sleep, sleep_until, timeout};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, default_listen};
 use crate::core::{Core, UnixTime};
 use crate::state::StateDir;
+use crate::stream::Opener;
 
 /// Packets waiting for one TCP connection, about 150 kB.
 const WRITE_QUEUE: usize = 128;
@@ -50,16 +50,9 @@ enum Input {
 
 struct Connection {
     remote: Remote,
+    /// Once this is dropped, the connection is closed after sending what is queued.
     writer: mpsc::Sender<Vec<u8>>,
-    reader: AbortHandle,
     unused_since: Option<Time>,
-}
-
-impl Drop for Connection {
-    /// The writer finishes what is queued and then closes the connection.
-    fn drop(&mut self) {
-        self.reader.abort();
-    }
 }
 
 pub struct Server {
@@ -71,14 +64,15 @@ pub struct Server {
     per_source: HashMap<[u8; 8], usize>,
     max_connections: usize,
     next_connection: u64,
-    writers: JoinSet<()>,
+    opener: Opener,
+    /// One for each connection, which may live a little longer.
+    streams: JoinSet<()>,
     input: mpsc::Sender<Input>,
     inputs: mpsc::Receiver<Input>,
     start: Instant,
 }
 
-/// Binds the same port for UDP and TCP.
-/// Uses the same port for both. If the system chooses it, another program may have the port
+/// Uses the same port for UDP and TCP. If the system chooses it, another program may have the port
 /// for one of them.
 fn bind(addr: SocketAddr) -> io::Result<(UdpSocket, TcpListener)> {
     let more = if addr.port() == 0 { 9 } else { 0 };
@@ -166,7 +160,8 @@ impl Server {
             per_source: HashMap::new(),
             max_connections,
             next_connection: 0,
-            writers: JoinSet::new(),
+            opener: Opener::new(config.tls.as_ref())?,
+            streams: JoinSet::new(),
             input,
             inputs,
             start: Instant::now(),
@@ -203,7 +198,7 @@ impl Server {
                 }
                 () = readable(self.udp.first()) => self.receive(0).await,
                 () = readable(self.udp.get(1)) => self.receive(1).await,
-                Some(_) = self.writers.join_next() => {}
+                Some(_) = self.streams.join_next() => {}
                 _ = cleanup.tick() => self.close_unused(),
                 () = sleep_until(wakeup) => {}
             }
@@ -213,7 +208,9 @@ impl Server {
         self.core.shut_down(self.now());
         self.send_all();
         self.connections.clear();
-        let finish = async { while self.writers.join_next().await.is_some() {} };
+        // Nobody listens any more, and no connection should wait for that.
+        self.inputs.close();
+        let finish = async { while self.streams.join_next().await.is_some() {} };
         let _ = timeout(LINGER, finish).await;
     }
 
@@ -268,12 +265,14 @@ impl Server {
         }
         self.per_source.insert(remote.group(), count + 1);
         let _ = stream.set_nodelay(true);
-        let (read_half, write_half) = stream.into_split();
         let (writer, queue) = mpsc::channel(WRITE_QUEUE);
-        self.writers.spawn(write(id, write_half, queue, self.input.clone()));
-        let reader = tokio::spawn(read(id, read_half, self.input.clone())).abort_handle();
+        let (opener, input) = (self.opener.clone(), self.input.clone());
+        self.streams.spawn(async move {
+            serve(id, opener, stream, addr, queue, input.clone()).await;
+            let _ = input.send(Input::Disconnected(id)).await;
+        });
         let unused_since = Some(now);
-        self.connections.insert(id, Connection { remote, writer, reader, unused_since });
+        self.connections.insert(id, Connection { remote, writer, unused_since });
     }
 
     fn disconnect(&mut self, id: u64) -> Option<Connection> {
@@ -358,45 +357,68 @@ async fn accept(listener: TcpListener, input: mpsc::Sender<Input>) {
     }
 }
 
-async fn read(id: u64, mut stream: OwnedReadHalf, input: mpsc::Sender<Input>) {
-    let mut decoder = FrameDecoder::default();
-    let mut buf = [0; 16 * 1024];
-    while let Ok(len @ 1..) = stream.read(&mut buf).await {
-        decoder.push(&buf[..len]);
-        loop {
-            match decoder.next_packet() {
-                Ok(Some(packet)) => {
-                    if input.send(Input::Packet(id, packet)).await.is_err() {
-                        return;
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    let _ = input.send(Input::Disconnected(id)).await;
-                    return;
-                }
-            }
-        }
-    }
-    let _ = input.send(Input::Disconnected(id)).await;
-}
-
-async fn write(
+/// Runs a connection until it ends or its queue is closed.
+async fn serve(
     id: u64,
-    mut stream: OwnedWriteHalf,
+    opener: Opener,
+    stream: TcpStream,
+    addr: SocketAddr,
     mut queue: mpsc::Receiver<Vec<u8>>,
     input: mpsc::Sender<Input>,
 ) {
+    let opened = tokio::select! {
+        opened = opener.open(stream, addr) => opened,
+        // There can be no packets before it is open.
+        _ = queue.recv() => return,
+    };
+    let (mut writer, framing, reading) = match opened {
+        Ok(o) => (o.writer, o.framing, read(id, o.reader, o.framing, o.received, input)),
+        Err(error) => return debug!(%addr, %error, "opening a connection failed"),
+    };
+    let mut reading = tokio::spawn(reading);
     let mut packets = Vec::with_capacity(BATCH);
-    while queue.recv_many(&mut packets, BATCH).await > 0 {
-        let bytes: Vec<u8> =
-            packets.drain(..).filter_map(|p| encode_frame(&p).ok()).flatten().collect();
-        if !matches!(timeout(WRITE_TIMEOUT, stream.write_all(&bytes)).await, Ok(Ok(()))) {
-            // Nothing more can be sent. Without this, closing could take forever.
-            drop(queue);
-            let _ = input.send(Input::Disconnected(id)).await;
-            return;
+    loop {
+        tokio::select! {
+            count = queue.recv_many(&mut packets, BATCH) => if count == 0 { break },
+            _ = &mut reading => return,
+        }
+        let Ok(bytes) = framing.encode(packets.drain(..)) else { break };
+        let write = async {
+            writer.write_all(&bytes).await?;
+            writer.flush().await
+        };
+        if !matches!(timeout(WRITE_TIMEOUT, write).await, Ok(Ok(()))) {
+            // Nothing more can be sent. Closing in order could take forever.
+            return reading.abort();
         }
     }
-    let _ = stream.shutdown().await;
+    reading.abort();
+    let _ = timeout(WRITE_TIMEOUT, writer.shutdown()).await;
+}
+
+/// Reads packets until the connection ends.
+async fn read(
+    id: u64,
+    mut reader: impl AsyncRead + Unpin,
+    framing: Framing,
+    received: Vec<u8>,
+    input: mpsc::Sender<Input>,
+) {
+    let mut decoder = framing.decoder();
+    let mut buf = [0; 16 * 1024];
+    let mut result = decoder.push(&received);
+    loop {
+        while let Ok(Some(packet)) = decoder.next_packet() {
+            if input.send(Input::Packet(id, packet)).await.is_err() {
+                return;
+            }
+        }
+        if result.is_err() || decoder.next_packet().is_err() {
+            return;
+        }
+        match reader.read(&mut buf).await {
+            Ok(len @ 1..) => result = decoder.push(&buf[..len]),
+            _ => return,
+        }
+    }
 }

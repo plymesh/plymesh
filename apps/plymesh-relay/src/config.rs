@@ -18,12 +18,22 @@ const MIN_TOKEN: usize = 16;
 /// One megabit per second, in bytes.
 const MBIT: u64 = 125_000;
 
+/// A certificate with its private key, both in PEM format.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tls {
+    /// The certificate comes first, followed by those that lead to a known authority.
+    pub certificate: PathBuf,
+    pub key: PathBuf,
+}
+
 /// The file as it is written. Tokens must not get into error messages.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     state_dir: PathBuf,
     listen: Option<Vec<SocketAddr>>,
+    tls: Option<Tls>,
     #[serde(default)]
     access: Access,
     #[serde(default, rename = "network")]
@@ -103,6 +113,8 @@ pub struct Config {
     /// `None` listens on the default port, with IPv6 only if the system has it.
     pub listen: Option<Vec<SocketAddr>>,
     pub state_dir: PathBuf,
+    /// `None` generates a certificate, which is good enough for nodes.
+    pub tls: Option<Tls>,
     pub settings: Settings,
     pub log: Log,
 }
@@ -140,6 +152,10 @@ impl Config {
         // Relative to the file, wherever the program was started.
         if let Some(dir) = path.parent() {
             config.state_dir = dir.join(&config.state_dir);
+            if let Some(tls) = &mut config.tls {
+                tls.certificate = dir.join(&tls.certificate);
+                tls.key = dir.join(&tls.key);
+            }
         }
         Ok(config)
     }
@@ -192,6 +208,7 @@ impl Config {
         Ok(Self {
             listen: file.listen,
             state_dir: file.state_dir,
+            tls: file.tls,
             settings: Settings {
                 public: file.access.public,
                 nodes,
@@ -218,7 +235,7 @@ mod tests {
         let c = Config::parse("state_dir = 'x'").unwrap();
         let s = &c.settings;
         assert!(!s.public && s.nodes.is_empty() && s.tokens.is_empty() && s.networks.is_empty());
-        assert_eq!(c.listen, None);
+        assert_eq!((c.listen, c.tls), (None, None));
     }
 
     #[test]
@@ -228,6 +245,9 @@ mod tests {
         let c = Config::parse(&format!(
             "state_dir = 'x'
             listen = ['127.0.0.1:1', '[::1]:2']
+            [tls]
+            certificate = 'c.pem'
+            key = 'k.pem'
             [access]
             nodes = ['{node}']
             tokens = ['0123456789abcdef']
@@ -251,6 +271,7 @@ mod tests {
         assert_eq!(s.networks, HashMap::from([(network, GroupLimits { nodes: 5, rate: 0 })]));
         assert_eq!((s.sessions, s.node_rate), (7, 0));
         assert_eq!(c.log, Log { filter: "info".into(), json: true });
+        assert_eq!(c.tls, Some(Tls { certificate: "c.pem".into(), key: "k.pem".into() }));
     }
 
     #[test]

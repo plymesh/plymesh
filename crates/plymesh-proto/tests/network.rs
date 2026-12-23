@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use plymesh_proto::attempt::{Attempt, AttemptId, TIMEOUT};
-use plymesh_proto::carrier::{FrameDecoder, Remote, encode_frame};
+use plymesh_proto::carrier::{Decoder, Framing, Remote};
 use plymesh_proto::handshake::{Config, Decision, Established, Purpose};
 use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::listener::{Limits, Listener, reset};
@@ -471,11 +471,10 @@ fn works_over_udp_sockets() {
     thread.join().unwrap();
 }
 
-fn read_packets(stream: &mut TcpStream, decoder: &mut FrameDecoder) -> Vec<Vec<u8>> {
+fn read_packets(stream: &mut TcpStream, decoder: &mut Decoder) -> Vec<Vec<u8>> {
     let mut buf = [0; 700];
-    decoder.push(&buf[..0]);
     if let Ok(n) = stream.read(&mut buf) {
-        decoder.push(&buf[..n]);
+        decoder.push(&buf[..n]).unwrap();
     }
     std::iter::from_fn(|| decoder.next_packet().unwrap()).collect()
 }
@@ -490,19 +489,20 @@ fn works_over_tcp_sockets() {
         let mut reader = TcpStream::connect(addr).unwrap();
         reader.set_read_timeout(Some(10 * MS)).unwrap();
         let mut writer = reader.try_clone().unwrap();
-        let mut decoder = FrameDecoder::default();
-        let send = |p: &[u8]| writer.write_all(&encode_frame(p).unwrap()).unwrap();
+        let mut decoder = Framing::Tcp.decoder();
+        let send =
+            |p: &[u8]| writer.write_all(&Framing::Tcp.encode([p.to_vec()]).unwrap()).unwrap();
         client(target, start, send, || read_packets(&mut reader, &mut decoder));
     });
     let (mut stream, from) = server.accept().unwrap();
     stream.set_read_timeout(Some(10 * MS)).unwrap();
     let remote = Remote::Stream { addr: from, connection: 1 };
     let (mut listener, mut established) = (accept_all(server_key), None);
-    let mut decoder = FrameDecoder::default();
+    let mut decoder = Framing::Tcp.decoder();
     'done: loop {
         assert!(start.elapsed() < LIMIT);
         while let Some((_, p)) = listener.poll(start.elapsed()) {
-            stream.write_all(&encode_frame(&p).unwrap()).unwrap();
+            stream.write_all(&Framing::Tcp.encode([p]).unwrap()).unwrap();
         }
         for p in read_packets(&mut stream, &mut decoder) {
             if data(&mut established, &p, start.elapsed()) {

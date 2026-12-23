@@ -1,11 +1,12 @@
 //! Entry points for `fuzz/`, compiled only by `cargo fuzz`.
 
 use crate::auth::{self, Role};
-use crate::carrier::FrameDecoder;
+use crate::carrier::Framing;
 use crate::control::{Candidates, FromRelay, ToRelay};
 use crate::identity::{NodeId, SecretKey};
 use crate::membership::{Member, NetworkId, RevocationList, claimed_network};
 use crate::packet::{DataHeader, HandshakePacket, Relayed, Reset};
+use crate::websocket::{self, Request, Side};
 
 /// Feeds `data` to every parser. Whatever they accept must have exactly one encoding,
 /// unless the format allows for extensions.
@@ -53,11 +54,31 @@ pub fn parsers(data: &[u8]) {
             assert_eq!(*key.to_secret_string(), text);
         }
     }
-    let mut decoder = FrameDecoder::default();
-    for part in data.chunks(7) {
-        decoder.push(part);
-        while let Ok(Some(p)) = decoder.next_packet() {
-            assert!(!p.is_empty() && p.len() <= crate::MAX_DATAGRAM);
-        }
+    for framing in
+        [Framing::Tcp, Framing::WebSocket(Side::Client), Framing::WebSocket(Side::Server)]
+    {
+        // The result does not depend on how the bytes arrive.
+        let [once, in_parts] = [data.len().max(1), 7].map(|size| {
+            let (mut decoder, mut packets) = (framing.decoder(), Vec::new());
+            for part in data.chunks(size) {
+                let ended = decoder.push(part).is_err();
+                while let Ok(Some(p)) = decoder.next_packet() {
+                    assert!(!p.is_empty() && p.len() <= crate::MAX_DATAGRAM);
+                    packets.push(p);
+                }
+                if ended || decoder.next_packet().is_err() {
+                    break;
+                }
+            }
+            packets
+        });
+        assert_eq!(once, in_parts);
     }
+    if let Ok(Some(len)) = websocket::head_len(data) {
+        assert!(data[..len].ends_with(b"\r\n\r\n"));
+    }
+    let (Ok(answer) | Err(answer)) = websocket::respond(data);
+    let (request, _) = Request::new("relay.test:443").unwrap();
+    // The key is random, so nothing else can be the right answer.
+    assert!(request.check(data).is_err() && request.check(&answer).is_err());
 }

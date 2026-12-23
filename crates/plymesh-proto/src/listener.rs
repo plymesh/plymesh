@@ -145,8 +145,8 @@ impl Rate {
     }
 }
 
-/// Counts new handshakes from verified addresses.
-struct Rates {
+/// Counts something expensive that verified addresses can cause, such as new handshakes.
+pub struct Rates {
     total: Rate,
     per_source: Rate,
     used: Time,
@@ -159,7 +159,7 @@ struct Rates {
 impl Rates {
     const MIN_CLEANUP: usize = 64;
 
-    fn new(limits: &Limits) -> Self {
+    pub fn new(limits: &Limits) -> Self {
         let burst = limits.pending_per_source.try_into().unwrap_or(u32::MAX);
         Self {
             total: Rate::new(limits.rate, limits.rate),
@@ -168,6 +168,15 @@ impl Rates {
             sources: HashMap::new(),
             cleanup_at: Self::MIN_CLEANUP,
         }
+    }
+
+    /// Counts it if it is allowed.
+    pub fn take(&mut self, remote: &Remote, now: Time) -> bool {
+        let allowed = self.allow(remote, now);
+        if allowed {
+            self.count(remote, now);
+        }
+        allowed
     }
 
     fn allow(&self, remote: &Remote, now: Time) -> bool {

@@ -120,7 +120,7 @@ impl Client {
         match s.open(packet, now).map(|r| r.event) {
             Ok(Event::Data(data)) => {
                 let msg = FromRelay::decode(&data).unwrap().unwrap();
-                if let FromRelay::Ping { nonce } = msg {
+                if let FromRelay::Ping { nonce, .. } = msg {
                     self.send(&ToRelay::Pong { nonce }, now);
                 }
                 self.messages.push(msg);

@@ -1,8 +1,12 @@
 //! This node's connection to a relay, without I/O or a clock.
 //!
-//! UDP is tried first. If there is no answer, TCP is tried as well, and whichever works
-//! first is used. After an interruption everything starts again, and because the relay
-//! assigns the same addresses, connections to other nodes just continue.
+//! UDP is tried first. If there is no answer, TCP is tried as well and then WebSocket, and
+//! whichever works first is used. After an interruption everything starts again, and
+//! because the relay assigns the same addresses, connections to other nodes just continue.
+//!
+//! Without UDP, nodes cannot find direct paths, and a lost TCP packet holds up all others.
+//! So while the session uses something else, UDP is tried again and again, and the session
+//! moves there without an interruption.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -12,21 +16,26 @@ use std::time::Duration;
 use plymesh_proto::attempt::Attempt;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{
-    self, Candidate, Document, FromRelay, Refusal, ToRelay, Transport, close, split,
+    self, Candidate, Document, FromRelay, Refusal, ToRelay, Transport, close, padding_for, split,
 };
 use plymesh_proto::handshake::{Config, Purpose};
 use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::session::{Event, PathId, Session, destination};
-use plymesh_proto::{Error, RelayAddress, Time};
+use plymesh_proto::{Error, MAX_PACKET, RelayAddress, Time};
 
 use crate::addr::Access;
 use crate::nics::Nics;
 
-/// Time UDP has before TCP is tried, too.
-const UDP_HEAD_START: Duration = Duration::from_secs(1);
+/// Time UDP has before TCP is tried, too, and TCP before WebSocket.
+const HEAD_START: Duration = Duration::from_secs(1);
 /// Between trying several addresses of the same relay.
 const STAGGER: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The time for UDP if everything else has failed already.
+const UDP_TIMEOUT: Duration = Duration::from_secs(4);
+/// The same for an answer on a connection that was made. Some networks let them be made,
+/// but nothing arrives.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ADDRESSES: usize = 4;
 /// Requests are repeated until they are answered.
 const RESEND: Duration = Duration::from_millis(500);
@@ -41,6 +50,11 @@ const PING_AGAIN: Duration = Duration::from_secs(1);
 const MAX_PINGS: u32 = 4;
 /// After this many, other network interfaces are tried, too.
 const PINGS_BEFORE_MOVING: u32 = 2;
+/// Between attempts to return to UDP, once several have failed.
+const UDP_INTERVAL: Duration = Duration::from_secs(60);
+/// Before the first attempt if UDP has just failed, doubled each time.
+const MIN_UDP_PAUSE: Duration = Duration::from_secs(30);
+const MAX_UDP_PAUSE: Duration = Duration::from_secs(600);
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
 
@@ -50,6 +64,7 @@ pub enum Task {
     /// Find the IP addresses of the relay's host names.
     Resolve,
     ConnectTcp(SocketAddr),
+    ConnectWebSocket(SocketAddr),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +92,9 @@ struct Registration {
     refused: Option<Refusal>,
 }
 
-/// A way to the relay over a network interface that is not in use. The relay tells which
-/// address it sees there, and the session can move there if necessary.
+/// A way to the relay over UDP that is not in use, because the session uses another network
+/// interface or no UDP at all. The relay tells which address it sees there, and the session
+/// can move there.
 struct Other {
     remote: Remote,
     observed: Option<Candidate>,
@@ -90,8 +106,13 @@ struct Other {
 struct Online {
     remote: Remote,
     others: Vec<Other>,
-    /// The session has moved to another interface, and the relay did not confirm it yet.
+    /// The session has moved to another way, and the relay did not confirm it yet.
     moving: bool,
+    /// A TCP connection that is no longer in use. The relay closes it when everything it
+    /// has sent there was delivered.
+    leaving: Option<Remote>,
+    /// Since when the session uses UDP or not.
+    since: Time,
     session: Session,
     path: PathId,
     /// Requests for each registered address, and when to repeat them.
@@ -113,13 +134,14 @@ enum State {
     },
     Connecting {
         started: Time,
+        /// When to give up.
+        until: Time,
         /// Not tried yet.
         ways: VecDeque<Remote>,
         next_way: Time,
         addrs: Vec<SocketAddr>,
-        /// Of these, how many were tried over TCP.
-        tcp: usize,
-        next_tcp: Time,
+        /// Connections to make, in order.
+        streams: VecDeque<(Time, Task)>,
     },
     Online(Box<Online>),
 }
@@ -134,6 +156,14 @@ pub struct Relay {
     /// Nodes to find.
     wanted: Vec<NodeId>,
     failures: u32,
+    /// TCP and WebSocket connections that are being made.
+    opening: usize,
+    /// When the newest of them was made.
+    opened: Time,
+    /// The last session needed something other than UDP, so do not wait for UDP next time.
+    without_udp: bool,
+    /// How long to leave UDP alone, if it did not work for long the last time.
+    udp_pause: Duration,
     next_request: u32,
     tasks: VecDeque<Task>,
     changes: VecDeque<Change>,
@@ -166,6 +196,10 @@ impl Relay {
             attempts: Vec::new(),
             wanted: Vec::new(),
             failures: 0,
+            opening: 0,
+            opened: Time::ZERO,
+            without_udp: false,
+            udp_pause: Duration::ZERO,
             next_request: 0,
             tasks: VecDeque::new(),
             changes: VecDeque::new(),
@@ -208,8 +242,10 @@ impl Relay {
 
     pub fn owns(&self, remote: &Remote) -> bool {
         let attempt = || self.attempts.iter().any(|(r, _)| r == remote);
-        let online =
-            |o: &Online| o.remote == *remote || o.others.iter().any(|w| w.remote == *remote);
+        let online = |o: &Online| {
+            let mut all = o.others.iter().map(|w| w.remote).chain(o.leaving);
+            o.remote == *remote || all.any(|r| r == *remote)
+        };
         matches!(&self.state, State::Online(o) if online(o)) || attempt()
     }
 
@@ -236,15 +272,58 @@ impl Relay {
             return self.fail(now);
         }
         let ways = self.nics.all_ways(addrs.iter().copied()).into();
-        let next_tcp = now + UDP_HEAD_START;
-        self.state =
-            State::Connecting { started: now, ways, next_way: now, addrs, tcp: 0, next_tcp };
+        let head_start = if self.without_udp { Duration::ZERO } else { HEAD_START };
+        let streams = addrs.iter().zip(0..).flat_map(|(a, i)| {
+            let at = now + head_start + STAGGER * i;
+            [(at, Task::ConnectTcp(*a)), (at + head_start, Task::ConnectWebSocket(*a))]
+        });
+        let mut streams: Vec<_> = streams.collect();
+        streams.sort_by_key(|(at, _)| *at);
+        let streams = streams.into();
+        let until = now + CONNECT_TIMEOUT;
+        self.state = State::Connecting { started: now, until, ways, next_way: now, addrs, streams };
     }
 
+    /// A TCP or WebSocket connection was made.
     pub fn on_tcp_connected(&mut self, remote: Remote, now: Time) {
+        self.opening -= 1;
         match self.state {
-            State::Connecting { .. } => self.start_attempt(remote, now),
+            State::Connecting { .. } => {
+                self.opened = now;
+                self.start_attempt(remote, now);
+                self.check_attempts(now);
+            }
             _ => self.unused.push(remote),
+        }
+    }
+
+    /// A TCP or WebSocket connection could not be made.
+    pub fn on_tcp_failed(&mut self, now: Time) {
+        self.opening -= 1;
+        self.check_attempts(now);
+    }
+
+    /// Starts all over soon if there is little left to wait for. Often the relay is just
+    /// restarting.
+    fn check_attempts(&mut self, now: Time) {
+        let State::Connecting { started, until, streams, .. } = &mut self.state else { return };
+        if !streams.is_empty() || self.opening > 0 {
+            return;
+        }
+        // Perhaps the network is just slow.
+        let more = 1 + self.failures.min(2);
+        let udp = if self.without_udp { now } else { *started + UDP_TIMEOUT * more };
+        let waiting = self.attempts.iter().any(|(r, _)| !r.is_udp());
+        let stream = if waiting { self.opened + STREAM_TIMEOUT * more } else { now };
+        *until = udp.max(stream).max(now);
+    }
+
+    fn end_attempts(&mut self, which: impl Fn(&Remote, &Attempt) -> bool, now: Time) {
+        let ended = self.attempts.extract_if(.., |(r, a)| which(r, a)).map(|(r, _)| r);
+        let before = self.unused.len();
+        self.unused.extend(ended.filter(|r| !r.is_udp()));
+        if self.unused.len() > before {
+            self.check_attempts(now);
         }
     }
 
@@ -257,10 +336,14 @@ impl Relay {
     /// A TCP connection ended.
     pub fn on_disconnected(&mut self, remote: &Remote, now: Time) {
         self.attempts.retain(|(r, _)| r != remote);
-        if matches!(&self.state, State::Online(o) if o.remote == *remote) {
-            self.fail(now);
+        if let State::Online(o) = &mut self.state {
+            o.leaving.take_if(|r| r == remote);
+            if o.remote == *remote {
+                self.fail(now);
+            }
         }
         self.unused.retain(|r| r != remote);
+        self.check_attempts(now);
     }
 
     /// Sets the network interfaces to use. The session moves if the one in use is gone.
@@ -277,8 +360,7 @@ impl Relay {
                 }
             }
             State::Online(o) => {
-                let ways = o.remote.addr().filter(|_| o.remote.is_udp());
-                let ways = ways.map_or(Vec::new(), |a| self.nics.ways(a));
+                let ways = o.remote.addr().map_or(Vec::new(), |a| self.nics.ways(a));
                 o.others.retain(|w| ways.contains(&w.remote));
                 for remote in ways {
                     if remote != o.remote && !o.others.iter().any(|w| w.remote == remote) {
@@ -297,15 +379,28 @@ impl Relay {
         }
     }
 
-    /// Continues the session over another interface. The relay notices this when it gets
-    /// packets from there, and then asks whether they are genuine.
+    /// The computer has other addresses than before, so UDP may work now.
+    pub fn on_new_network(&mut self, now: Time) {
+        self.udp_pause = Duration::ZERO;
+        if let State::Online(o) = &mut self.state
+            && !o.remote.is_udp()
+        {
+            o.others.iter_mut().for_each(|w| (w.pings, w.next_ping) = (0, now));
+        }
+        self.check(now);
+    }
+
+    /// Continues the session on another way. The relay notices this when it gets packets
+    /// from there, and then asks whether they are genuine.
     fn use_way(&mut self, to: Remote, now: Time) {
         let State::Online(o) = &mut self.state else { return };
         let Some(i) = o.others.iter().position(|w| w.remote == to) else { return };
         let new = o.others.swap_remove(i);
         let old = std::mem::replace(&mut o.remote, new.remote);
         let observed = std::mem::replace(&mut o.observed, new.observed);
-        if self.nics.has_socket_of(&old) {
+        if !old.is_udp() {
+            (o.leaving, o.since) = (Some(old), now);
+        } else if self.nics.has_socket_of(&old) {
             let next_ping = now + PING_INTERVAL;
             o.others.push(Other { remote: old, observed, next_ping, pings: 0 });
         }
@@ -324,9 +419,8 @@ impl Relay {
         let attempts = std::mem::take(&mut self.attempts).into_iter().map(|(r, _)| r);
         self.unused.extend(attempts.filter(|r| matches!(r, Remote::Stream { .. })));
         if let State::Online(o) = std::mem::replace(&mut self.state, State::Waiting { until }) {
-            if matches!(o.remote, Remote::Stream { .. }) {
-                self.unused.push(o.remote);
-            }
+            let streams = [Some(o.remote), o.leaving].into_iter().flatten();
+            self.unused.extend(streams.filter(|r| matches!(r, Remote::Stream { .. })));
             if o.announced {
                 self.changes.push_back(Change::Offline);
             }
@@ -342,15 +436,17 @@ impl Relay {
             self.next_request += 1;
             (r.request, r.due, r.refused) = (self.next_request, Some(now), None);
         }
-        let ways = remote.addr().filter(|_| remote.is_udp());
-        let ways = ways.map_or(Vec::new(), |a| self.nics.ways(a));
+        self.without_udp = !remote.is_udp();
+        let next_ping = if remote.is_udp() { now } else { now + self.udp_pause };
+        let ways = remote.addr().map_or(Vec::new(), |a| self.nics.ways(a));
         let others = ways.into_iter().filter(|r| *r != remote);
-        let others =
-            others.map(|remote| Other { remote, observed: None, next_ping: now, pings: 0 });
+        let others = others.map(|remote| Other { remote, observed: None, next_ping, pings: 0 });
         self.state = State::Online(Box::new(Online {
             remote,
             others: others.collect(),
             moving: false,
+            leaving: None,
+            since: now,
             session,
             path,
             lookups: HashMap::new(),
@@ -413,9 +509,7 @@ impl Relay {
                 self.on_connected(remote, e.session, now);
             }
             Ok(None) => {}
-            Err(_) => {
-                self.attempts.retain(|(r, _)| *r != remote);
-            }
+            Err(_) => self.end_attempts(|r, _| *r == remote, now),
         }
     }
 
@@ -428,12 +522,18 @@ impl Relay {
             return;
         };
         if from != o.remote {
-            // Something works there, unlike here. What the relay sends is only a question
-            // whether to move the session.
-            if o.pings < PINGS_BEFORE_MOVING || !o.others.iter().any(|w| w.remote == from) {
+            // What the relay sends on another way is only a question whether to move the
+            // session. Do so if nothing arrives here, or if that way is UDP at last and lets
+            // the largest packets through.
+            let is_better = !o.remote.is_udp() && packet.len() >= MAX_PACKET;
+            if o.others.iter().any(|w| w.remote == from) {
+                if !is_better && o.pings < PINGS_BEFORE_MOVING {
+                    return;
+                }
+                self.use_way(from, now);
+            } else if o.leaving != Some(from) {
                 return;
             }
-            self.use_way(from, now);
         } else if o.pings > 0 && !o.moving {
             o.pings = 0;
             o.next_ping = now + PING_INTERVAL;
@@ -497,12 +597,12 @@ impl Relay {
                     self.changes.push_back(Change::Refused);
                 }
             }
-            FromRelay::Ping { nonce } => {
+            FromRelay::Ping { nonce, .. } => {
                 let moving = o.moving;
                 self.send(&ToRelay::Pong { nonce }, now);
                 if moving {
                     // The answer to this tells that the relay has accepted it.
-                    self.send(&ToRelay::Ping { nonce: nonce_of(None) }, now);
+                    self.send(&ToRelay::Ping { nonce: nonce_of(None), padding: 0 }, now);
                 }
             }
             FromRelay::Pong { nonce, observed } => {
@@ -594,14 +694,15 @@ impl Relay {
     }
 
     fn on_timers(&mut self, now: Time) {
+        self.end_attempts(|_, a| a.is_expired(now), now);
         match &mut self.state {
             State::Waiting { until } if now >= *until => {
                 self.state = State::Resolving { until: now + CONNECT_TIMEOUT };
                 self.tasks.push_back(Task::Resolve);
             }
             State::Resolving { until } if now >= *until => self.fail(now),
-            State::Connecting { started, ways, addrs, tcp, next_way, next_tcp } => {
-                if now >= *started + CONNECT_TIMEOUT {
+            State::Connecting { until, ways, next_way, streams, .. } => {
+                if now >= *until {
                     return self.fail(now);
                 }
                 let mut start = Vec::new();
@@ -611,12 +712,9 @@ impl Relay {
                     start.push(r);
                     *next_way = now + STAGGER;
                 }
-                while now >= *next_tcp
-                    && let Some(a) = addrs.get(*tcp).copied()
-                {
-                    self.tasks.push_back(Task::ConnectTcp(a));
-                    *tcp += 1;
-                    *next_tcp = now + STAGGER;
+                while let Some((_, task)) = streams.pop_front_if(|(at, _)| now >= *at) {
+                    self.tasks.push_back(task);
+                    self.opening += 1;
                 }
                 start.into_iter().for_each(|r| self.start_attempt(r, now));
             }
@@ -655,20 +753,30 @@ impl Relay {
         }
         if now >= o.next_ping {
             if o.pings == MAX_PINGS {
+                if o.remote.is_udp() {
+                    let long = now >= o.since + MAX_UDP_PAUSE;
+                    let pause = if long { Duration::ZERO } else { self.udp_pause * 2 };
+                    self.udp_pause = pause.clamp(MIN_UDP_PAUSE, MAX_UDP_PAUSE);
+                }
                 // It may be reachable in another way.
                 return self.retry_at(now);
             }
             o.pings += 1;
             o.next_ping = now + PING_AGAIN;
-            messages.push(ToRelay::Ping { nonce: nonce_of(None) });
+            messages.push(ToRelay::Ping { nonce: nonce_of(None), padding: 0 });
             if o.pings == PINGS_BEFORE_MOVING {
                 o.others.iter_mut().for_each(|w| w.next_ping = now);
             }
         }
+        // Only UDP that lets the largest packets through is worth leaving TCP for.
+        let (interval, padding) = match o.remote.is_udp() {
+            true => (PING_INTERVAL, 0),
+            false => (UDP_INTERVAL, padding_for(MAX_PACKET)),
+        };
         let mut pings = Vec::new();
         for w in o.others.iter_mut().filter(|w| now >= w.next_ping) {
             // Soon again if it was just lost, but this way may also lead nowhere.
-            w.next_ping = now + (PING_AGAIN * (1 << w.pings.min(4))).min(PING_INTERVAL);
+            w.next_ping = now + (PING_AGAIN * (1 << w.pings.min(6))).min(interval);
             w.pings += 1;
             if w.pings > MAX_PINGS && w.observed.take().is_some() {
                 self.changes.push_back(Change::Observed);
@@ -677,7 +785,8 @@ impl Relay {
         }
         messages.iter().for_each(|m| self.send(m, now));
         for to in pings {
-            self.send_to(to, &ToRelay::Ping { nonce: nonce_of(Some(&to)) }, now);
+            let nonce = nonce_of(Some(&to));
+            self.send_to(to, &ToRelay::Ping { nonce, padding }, now);
         }
     }
 
@@ -688,10 +797,10 @@ impl Relay {
         let attempts = self.attempts.iter().map(|(_, a)| a.next_wakeup()).min();
         let state = match &self.state {
             State::Waiting { until } | State::Resolving { until } => Some(*until),
-            State::Connecting { started, ways, addrs, tcp, next_way, next_tcp } => {
+            State::Connecting { until, ways, next_way, streams, .. } => {
                 let way = (!ways.is_empty()).then_some(*next_way);
-                let tcp = (*tcp < addrs.len()).then_some(*next_tcp);
-                [Some(*started + CONNECT_TIMEOUT), way, tcp].into_iter().flatten().min()
+                let stream = streams.front().map(|(at, _)| *at);
+                [Some(*until), way, stream].into_iter().flatten().min()
             }
             State::Online(o) => {
                 let registrations = self.registrations.iter().filter_map(|r| r.due);

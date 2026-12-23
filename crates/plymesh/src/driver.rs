@@ -1,7 +1,7 @@
 //! Connects the [`Engine`] to sockets.
 //!
-//! One task owns the UDP sockets. Each TCP connection has a task that reads and one that
-//! writes.
+//! One task owns the UDP sockets. Each TCP or WebSocket connection has a task that reads
+//! and one that writes.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use plymesh_proto::carrier::{FrameDecoder, Remote, encode_frame};
+use plymesh_proto::carrier::{Framing, Remote};
 use plymesh_proto::control::{Candidate, Transport};
+use plymesh_proto::websocket::Side;
 use plymesh_proto::{MAX_DATAGRAM, Time};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket, lookup_host};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -27,6 +27,7 @@ use crate::interfaces::{
     Interface, changes, choose, default_source, interfaces, restrict, source_of,
 };
 use crate::nics::{Nic, Nics};
+use crate::websocket;
 
 /// Packets handled before looking at other sockets.
 const BATCH: usize = 32;
@@ -75,11 +76,18 @@ impl Shared {
 }
 
 enum Event {
-    Resolved(u64, Vec<SocketAddr>),
-    Connected(Owner, TcpStream, SocketAddr),
+    Resolved(u64, Vec<(SocketAddr, String)>),
+    Connected(Owner, Stream, SocketAddr),
+    NotConnected(Owner),
     Accepted(TcpStream, SocketAddr),
     Packet(u64, Vec<u8>),
     Disconnected(u64),
+}
+
+enum Stream {
+    Tcp(TcpStream),
+    /// With bytes that were already received.
+    WebSocket(Box<websocket::Stream>, Vec<u8>),
 }
 
 struct Link {
@@ -196,6 +204,8 @@ pub struct Driver {
     last_scan: Instant,
     next_scan: Instant,
     network: Option<watch::Receiver<()>>,
+    /// How the users call the relays at these addresses.
+    hosts: HashMap<SocketAddr, String>,
     links: HashMap<u64, Link>,
     next_link: u64,
     tasks: JoinSet<()>,
@@ -261,6 +271,7 @@ impl Driver {
             last_scan: start,
             next_scan: start,
             network: changes(),
+            hosts: HashMap::new(),
             links: HashMap::new(),
             next_link: 0,
             tasks,
@@ -520,7 +531,8 @@ impl Driver {
                     let mut addrs = Vec::new();
                     for host in &hosts {
                         if let Ok(Ok(found)) = timeout(TASK_TIMEOUT, lookup_host(host)).await {
-                            addrs.extend(found.filter(|a| families.contains(&a.is_ipv4())));
+                            let usable = found.filter(|a| families.contains(&a.is_ipv4()));
+                            addrs.extend(usable.map(|a| (a, host.clone())));
                         }
                     }
                     let _ = sender.send(Event::Resolved(relay, addrs)).await;
@@ -530,16 +542,39 @@ impl Driver {
                 let local = self.tcp_local.iter().find(|l| l.is_ipv4() == addr.is_ipv4());
                 let local = local.copied();
                 self.tasks.spawn(async move {
-                    if let Ok(Ok(stream)) = timeout(TASK_TIMEOUT, connect_tcp(addr, local)).await {
-                        let _ = sender.send(Event::Connected(owner, stream, addr)).await;
-                    }
+                    let event = match timeout(TASK_TIMEOUT, connect_tcp(addr, local)).await {
+                        Ok(Ok(stream)) => Event::Connected(owner, Stream::Tcp(stream), addr),
+                        _ => Event::NotConnected(owner),
+                    };
+                    let _ = sender.send(event).await;
+                });
+            }
+            Task::ConnectWebSocket(owner, addr) => {
+                // From another port than for TCP, because that may be in use for this address.
+                let local = self.tcp_local.iter().find(|l| l.is_ipv4() == addr.is_ipv4());
+                let local = local.map(|l| SocketAddr::new(l.ip(), 0));
+                let host = self.hosts.get(&addr).cloned().unwrap_or_else(|| addr.to_string());
+                self.tasks.spawn(async move {
+                    let open = async {
+                        let stream = connect_tcp(addr, local).await?;
+                        stream.set_nodelay(true)?;
+                        websocket::open(stream, &host).await
+                    };
+                    let event = match timeout(TASK_TIMEOUT, open).await {
+                        Ok(Ok((stream, received))) => {
+                            let stream = Stream::WebSocket(Box::new(stream), received);
+                            Event::Connected(owner, stream, addr)
+                        }
+                        _ => Event::NotConnected(owner),
+                    };
+                    let _ = sender.send(event).await;
                 });
             }
         }
     }
 
-    /// Starts using a TCP connection. `None` means that it was made by somebody else.
-    fn add_link(&mut self, owner: Option<Owner>, stream: TcpStream, addr: SocketAddr) {
+    /// Starts using a connection. Without an owner, somebody else has made it.
+    fn add_link(&mut self, owner: Option<Owner>, stream: Stream, addr: SocketAddr) {
         let now = self.shared.now();
         let id = self.next_link;
         self.next_link += 1;
@@ -551,22 +586,55 @@ impl Driver {
         if !wanted {
             return;
         }
-        let _ = stream.set_nodelay(true);
-        let local = stream.local_addr().ok().map(|a| a.ip().to_canonical());
-        let (read_half, write_half) = stream.into_split();
+        let tcp = match &stream {
+            Stream::Tcp(s) => s,
+            Stream::WebSocket(s, _) => s.get_ref().0,
+        };
+        let _ = tcp.set_nodelay(true);
+        let local = tcp.local_addr().ok().map(|a| a.ip().to_canonical());
         let (writer, queue) = mpsc::channel(WRITE_QUEUE);
-        let space = self.space.clone();
-        self.writers.spawn(write(id, write_half, queue, space, self.sender.clone()));
-        let reader = tokio::spawn(read(id, read_half, self.sender.clone())).abort_handle();
+        let reader = match stream {
+            Stream::Tcp(s) => {
+                let (r, w) = s.into_split();
+                self.start_link(id, r, w, Framing::Tcp, Vec::new(), queue)
+            }
+            Stream::WebSocket(s, received) => {
+                let (r, w) = split(*s);
+                self.start_link(id, r, w, Framing::WebSocket(Side::Client), received, queue)
+            }
+        };
         self.links.insert(id, Link { remote, local, writer, reader });
+    }
+
+    fn start_link(
+        &mut self,
+        id: u64,
+        reader: impl AsyncRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+        framing: Framing,
+        received: Vec<u8>,
+        queue: mpsc::Receiver<Vec<u8>>,
+    ) -> AbortHandle {
+        let (space, events) = (self.space.clone(), self.sender.clone());
+        self.writers.spawn(write(id, writer, framing, queue, space, events.clone()));
+        tokio::spawn(async move {
+            read(id, reader, framing, received, &events).await;
+            let _ = events.send(Event::Disconnected(id)).await;
+        })
+        .abort_handle()
     }
 
     fn on_event(&mut self, event: Event) {
         let now = self.shared.now();
         match event {
-            Event::Resolved(relay, addrs) => self.shared.lock().on_resolved(relay, addrs, now),
+            Event::Resolved(relay, found) => {
+                let addrs = found.iter().map(|(a, _)| *a).collect();
+                self.hosts.extend(found);
+                self.shared.lock().on_resolved(relay, addrs, now);
+            }
             Event::Connected(owner, stream, addr) => self.add_link(Some(owner), stream, addr),
-            Event::Accepted(stream, addr) => self.add_link(None, stream, addr),
+            Event::NotConnected(owner) => self.shared.lock().on_tcp_failed(owner, now),
+            Event::Accepted(stream, addr) => self.add_link(None, Stream::Tcp(stream), addr),
             Event::Packet(id, packet) => {
                 // It may have been closed with packets still waiting here.
                 if let Some(l) = self.links.get(&id) {
@@ -650,29 +718,37 @@ async fn connect_tcp(addr: SocketAddr, local: Option<SocketAddr>) -> io::Result<
     socket.connect(addr).await
 }
 
-async fn read(id: u64, mut stream: OwnedReadHalf, events: mpsc::Sender<Event>) {
-    let mut decoder = FrameDecoder::default();
+/// Reads packets until the connection ends.
+async fn read(
+    id: u64,
+    mut reader: impl AsyncRead + Unpin,
+    framing: Framing,
+    received: Vec<u8>,
+    events: &mpsc::Sender<Event>,
+) {
+    let mut decoder = framing.decoder();
     let mut buf = vec![0; 64 * 1024];
-    while let Ok(len @ 1..) = stream.read(&mut buf).await {
-        decoder.push(&buf[..len]);
-        loop {
-            match decoder.next_packet() {
-                Ok(Some(packet)) => {
-                    if events.send(Event::Packet(id, packet)).await.is_err() {
-                        return;
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => return drop(events.send(Event::Disconnected(id)).await),
+    let mut result = decoder.push(&received);
+    loop {
+        while let Ok(Some(packet)) = decoder.next_packet() {
+            if events.send(Event::Packet(id, packet)).await.is_err() {
+                return;
             }
         }
+        if result.is_err() || decoder.next_packet().is_err() {
+            return;
+        }
+        match reader.read(&mut buf).await {
+            Ok(len @ 1..) => result = decoder.push(&buf[..len]),
+            _ => return,
+        }
     }
-    let _ = events.send(Event::Disconnected(id)).await;
 }
 
 async fn write(
     id: u64,
-    mut stream: OwnedWriteHalf,
+    mut writer: impl AsyncWrite + Unpin,
+    framing: Framing,
     mut queue: mpsc::Receiver<Vec<u8>>,
     space: Arc<Notify>,
     events: mpsc::Sender<Event>,
@@ -680,16 +756,19 @@ async fn write(
     let mut packets = Vec::with_capacity(BATCH);
     while queue.recv_many(&mut packets, BATCH).await > 0 {
         space.notify_one();
-        let bytes: Vec<u8> =
-            packets.drain(..).filter_map(|p| encode_frame(&p).ok()).flatten().collect();
-        if !matches!(timeout(WRITE_TIMEOUT, stream.write_all(&bytes)).await, Ok(Ok(()))) {
+        let Ok(bytes) = framing.encode(packets.drain(..)) else { break };
+        let write = async {
+            writer.write_all(&bytes).await?;
+            writer.flush().await
+        };
+        if !matches!(timeout(WRITE_TIMEOUT, write).await, Ok(Ok(()))) {
             // Nothing more can be sent. Without this, closing could take forever.
             drop(queue);
             let _ = events.send(Event::Disconnected(id)).await;
             return;
         }
     }
-    let _ = stream.shutdown().await;
+    let _ = timeout(WRITE_TIMEOUT, writer.shutdown()).await;
 }
 
 #[cfg(test)]
@@ -794,7 +873,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         for _ in 0..2 {
             let stream = TcpStream::connect(addr).await.unwrap();
-            d.add_link(None, stream, addr);
+            d.add_link(None, Stream::Tcp(stream), addr);
         }
         d.scan();
         assert_eq!(d.links.len(), 2);

@@ -166,10 +166,11 @@ impl FakeRelay {
                         self.clients.insert(from, client);
                     }
                     msg => {
+                        let padding = control::padding_for(packet.len());
                         self.on_message(home, from, msg, now);
                         if home != from {
                             let c = self.clients.get_mut(&home).unwrap();
-                            let check = FromRelay::Ping { nonce: id }.encode();
+                            let check = FromRelay::Ping { nonce: id, padding }.encode();
                             self.outgoing.push_back((from, c.0.seal(c.1, &check, now).unwrap()));
                         }
                     }
@@ -212,7 +213,7 @@ impl FakeRelay {
                 let address = self.registered(address).map(|_| address);
                 FromRelay::Found { request, address }
             }
-            ToRelay::Ping { nonce } => FromRelay::Pong { nonce, observed },
+            ToRelay::Ping { nonce, .. } => FromRelay::Pong { nonce, observed },
             _ => return,
         };
         let c = self.clients.get_mut(&from).unwrap();
@@ -251,6 +252,16 @@ struct World {
     /// Percent of datagrams.
     loss: u64,
     udp_to_relay: bool,
+    /// Larger datagrams to and from the relay are lost.
+    max_to_relay: usize,
+    /// Without it, only WebSocket connections reach the relay.
+    tcp_to_relay: bool,
+    /// Such connections can be made, but nothing arrives.
+    tcp_is_silent: bool,
+    silent: HashSet<u64>,
+    websockets: usize,
+    /// TCP connections with the relay that have no session, and since when.
+    idle: BTreeMap<u64, Time>,
     udp_direct: bool,
     resolvable: bool,
     resolved: usize,
@@ -313,6 +324,12 @@ impl World {
             sequence: 0,
             loss: 0,
             udp_to_relay: true,
+            max_to_relay: usize::MAX,
+            tcp_to_relay: true,
+            tcp_is_silent: false,
+            silent: HashSet::new(),
+            websockets: 0,
+            idle: BTreeMap::new(),
             udp_direct: true,
             resolvable: true,
             resolved: 0,
@@ -409,10 +426,13 @@ impl World {
 
     fn connect_tcp(&mut self, node: usize, owner: Owner, to: SocketAddr) {
         let peer = (0..=RELAY).find(|n| tcp_addr(*n) == to || *n == RELAY && addr(*n) == to);
-        let Some(peer) = peer else { return };
-        if peer == RELAY && !self.relay_up || peer != RELAY && !self.tcp_direct {
-            return;
-        }
+        let blocked = |peer| match peer {
+            RELAY => !self.relay_up,
+            _ => !self.tcp_direct,
+        };
+        let Some(peer) = peer.filter(|p| !blocked(*p)) else {
+            return self.nodes[node].on_tcp_failed(owner, self.now);
+        };
         self.connections += 1;
         let connection = self.connections;
         let remote = Remote::Stream { addr: to, connection };
@@ -434,6 +454,22 @@ impl World {
             if n != RELAY && Some(n) != closed_by {
                 let remote = Remote::Stream { addr: other, connection };
                 self.nodes[n].on_disconnected(&remote, self.now);
+            }
+        }
+    }
+
+    /// As the real relay does.
+    fn close_idle_tcp(&mut self) {
+        let to_relay = self.tcp.iter().filter(|(_, (_, b))| *b == RELAY);
+        let idle = to_relay.filter(|(connection, (a, _))| {
+            let remote = Remote::Stream { addr: addr(*a), connection: **connection };
+            !self.relay.clients.contains_key(&remote)
+        });
+        let idle: Vec<_> = idle.map(|(c, _)| *c).collect();
+        self.idle.retain(|c, _| idle.contains(c));
+        for c in idle {
+            if self.now >= *self.idle.entry(c).or_insert(self.now) + 10 * SECOND {
+                self.end_tcp(c, None);
             }
         }
     }
@@ -460,9 +496,8 @@ impl World {
                 let Some((to, source)) = route else { return };
                 let relayed = from == RELAY || to == RELAY;
                 let open = if relayed { self.udp_to_relay } else { self.udp_direct };
-                let open = open
-                    && !self.broken.contains(&(from, to))
-                    && (relayed || packet.len() <= self.max_direct);
+                let max = if relayed { self.max_to_relay } else { self.max_direct };
+                let open = open && !self.broken.contains(&(from, to)) && packet.len() <= max;
                 if !open || self.rng.below(100) < self.loss {
                     return;
                 }
@@ -470,6 +505,9 @@ impl World {
             }
             Remote::Stream { connection, .. } => {
                 let Some((a, b)) = self.tcp.get(&connection).copied() else { return };
+                if self.silent.contains(&connection) {
+                    return;
+                }
                 let to = if from == a { b } else { a };
                 // The side that made the connection knows the port of the other.
                 let source = if from == b && b != RELAY { tcp_addr(b) } else { addr(from) };
@@ -490,6 +528,7 @@ impl World {
 
     /// Everything that happens now, then waits for the next event.
     fn step(&mut self) {
+        self.close_idle_tcp();
         for n in 0..self.nodes.len() {
             while let Some(task) = self.nodes[n].next_task() {
                 match task {
@@ -499,7 +538,19 @@ impl World {
                         let found = if self.resolvable { vec![addr(RELAY)] } else { vec![] };
                         self.nodes[n].on_resolved(relay, found, self.now);
                     }
-                    Task::ConnectTcp(owner, a) => self.connect_tcp(n, owner, a),
+                    Task::ConnectTcp(owner, a) => {
+                        if a == addr(RELAY) && self.tcp_is_silent {
+                            self.silent.insert(self.connections + 1);
+                        }
+                        match a != addr(RELAY) || self.tcp_to_relay {
+                            true => self.connect_tcp(n, owner, a),
+                            false => self.nodes[n].on_tcp_failed(owner, self.now),
+                        }
+                    }
+                    Task::ConnectWebSocket(owner, a) => {
+                        self.websockets += 1;
+                        self.connect_tcp(n, owner, a);
+                    }
                 }
             }
             let (busy, link) = (self.busy, self.busy_link);
@@ -1238,7 +1289,7 @@ fn only_one_link_to_a_relay_stays() {
         w.tcp_delay = 400 * MS;
         w.run(MS * delay);
         w.udp_to_relay = true;
-        w.run(8 * SECOND);
+        w.run(20 * SECOND);
         let link = w.nodes[0].relays.values().next().unwrap().relay.link().unwrap();
         let udp = matches!(link, Remote::Udp(_));
         raced += usize::from(udp && w.connections > 0);
@@ -1637,7 +1688,7 @@ fn connections_survive_any_change_of_the_network() {
                         return;
                     }
                     next = w.now + MS * (20 + w.rng.below(4000) as u32);
-                    let event = w.rng.below(10);
+                    let event = w.rng.below(if seed % 2 == 0 { 12 } else { 10 });
                     events.push((w.now, event));
                     match event {
                         0 | 1 => w.udp_direct = !w.udp_direct,
@@ -1648,6 +1699,8 @@ fn connections_survive_any_change_of_the_network() {
                         6 => w.loss = w.rng.below(4) * 3,
                         7 => drop(w.broken.insert((nodes[sender], nodes[1 - sender]))),
                         8 => w.broken.clear(),
+                        10 => w.tcp_to_relay = !w.tcp_to_relay,
+                        11 => w.max_to_relay ^= usize::MAX ^ 1000,
                         _ => {
                             for nat in &mut w.nats {
                                 // Continues with other ports.
@@ -1671,6 +1724,7 @@ fn connections_survive_any_change_of_the_network() {
             w.release(end);
         }
         (w.loss, w.relay_up, w.udp_to_relay) = (0, true, true);
+        w.max_to_relay = usize::MAX;
         w.run(40 * SECOND);
         w.assert_clean();
     }
@@ -1752,3 +1806,4 @@ fn relays_are_checked_when_the_network_changes() {
 }
 
 mod interfaces;
+mod relays;

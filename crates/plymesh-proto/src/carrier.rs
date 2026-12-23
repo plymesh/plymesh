@@ -6,11 +6,12 @@
 //!
 //! - **Datagram** carriers (UDP) transport each packet as it is.
 //! - **Stream** carriers (TCP, WebSocket) prefix each packet with its length as a
-//!   `u16`. Use [`encode_frame`] and [`FrameDecoder`].
+//!   `u16`. Use [`Framing`].
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
+use crate::websocket::{self, Side};
 use crate::{Error, MAX_DATAGRAM, RelayAddress};
 
 /// Where a packet came from or goes to.
@@ -92,32 +93,61 @@ impl Remote {
     }
 }
 
-/// Prepares a packet for a stream carrier.
-pub fn encode_frame(packet: &[u8]) -> Result<Vec<u8>, Error> {
-    if packet.is_empty() || packet.len() > MAX_DATAGRAM {
-        return Err(Error::TooLarge);
+/// How packets are written to a stream carrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    Tcp,
+    /// Inside a [`websocket`] connection, once it is open.
+    WebSocket(Side),
+}
+
+impl Framing {
+    /// Prepares packets for sending. Those with an impossible size are left out.
+    pub fn encode(self, packets: impl IntoIterator<Item = Vec<u8>>) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        for p in packets.into_iter().filter(|p| (1..=MAX_DATAGRAM).contains(&p.len())) {
+            out.extend_from_slice(&(p.len() as u16).to_be_bytes());
+            out.extend_from_slice(&p);
+        }
+        match self {
+            Framing::Tcp => Ok(out),
+            Framing::WebSocket(side) => websocket::encode(side, &out),
+        }
     }
-    let mut out = Vec::with_capacity(2 + packet.len());
-    out.extend_from_slice(&(packet.len() as u16).to_be_bytes());
-    out.extend_from_slice(packet);
-    Ok(out)
+
+    pub fn decoder(self) -> Decoder {
+        let websocket = match self {
+            Framing::Tcp => None,
+            Framing::WebSocket(side) => Some(websocket::Decoder::new(side)),
+        };
+        Decoder { buf: Vec::new(), start: 0, websocket }
+    }
 }
 
 /// Splits the bytes of a stream carrier back into packets.
 ///
 /// Holds at most one incomplete packet between calls, plus whatever was passed to
 /// [`push`](Self::push) and not yet taken out.
-#[derive(Debug, Default)]
-pub struct FrameDecoder {
+#[derive(Debug)]
+pub struct Decoder {
     buf: Vec<u8>,
     start: usize,
+    websocket: Option<websocket::Decoder>,
 }
 
-impl FrameDecoder {
-    pub fn push(&mut self, bytes: &[u8]) {
+impl Decoder {
+    /// After an error the connection is unusable, but packets that arrived before it can
+    /// be taken out.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.buf.drain(..self.start);
         self.start = 0;
-        self.buf.extend_from_slice(bytes);
+        match &mut self.websocket {
+            Some(w) => w.decode(bytes, &mut self.buf),
+            None => {
+                self.buf.extend_from_slice(bytes);
+                Ok(())
+            }
+        }
     }
 
     /// The next complete packet. After an error the connection is unusable.
@@ -141,30 +171,48 @@ impl FrameDecoder {
 mod tests {
     use super::*;
 
+    const ALL: [(Framing, Framing); 3] = [
+        (Framing::Tcp, Framing::Tcp),
+        (Framing::WebSocket(Side::Client), Framing::WebSocket(Side::Server)),
+        (Framing::WebSocket(Side::Server), Framing::WebSocket(Side::Client)),
+    ];
+
     #[test]
-    fn frames_survive_any_split() {
+    fn packets_survive_any_split() {
         let packets = [vec![1], vec![2; MAX_DATAGRAM], vec![3; 7]];
-        let stream: Vec<u8> = packets.iter().flat_map(|p| encode_frame(p).unwrap()).collect();
-        for size in [1, 2, 3, 100, stream.len()] {
-            let mut decoder = FrameDecoder::default();
-            let mut out = Vec::new();
-            for chunk in stream.chunks(size) {
-                decoder.push(chunk);
-                while let Some(p) = decoder.next_packet().unwrap() {
-                    out.push(p);
+        for (from, to) in ALL {
+            let mut stream = from.encode(packets.clone()).unwrap();
+            stream.extend(from.encode(packets.clone()).unwrap());
+            for size in [1, 2, 3, 100, stream.len()] {
+                let mut decoder = to.decoder();
+                let mut out = Vec::new();
+                for chunk in stream.chunks(size) {
+                    decoder.push(chunk).unwrap();
+                    while let Some(p) = decoder.next_packet().unwrap() {
+                        out.push(p);
+                    }
                 }
+                assert_eq!(out, [&packets[..], &packets].concat());
             }
-            assert_eq!(out, packets);
         }
     }
 
     #[test]
+    fn packets_before_the_end_arrive() {
+        let mut stream = Framing::WebSocket(Side::Server).encode([vec![1]]).unwrap();
+        stream.extend([0x88, 0]);
+        let mut decoder = Framing::WebSocket(Side::Client).decoder();
+        assert_eq!(decoder.push(&stream), Err(Error::Closed));
+        assert_eq!(decoder.next_packet(), Ok(Some(vec![1])));
+    }
+
+    #[test]
     fn bad_lengths_are_rejected() {
-        assert_eq!(encode_frame(&[]), Err(Error::TooLarge));
-        assert_eq!(encode_frame(&[0; MAX_DATAGRAM + 1]), Err(Error::TooLarge));
+        let packets = [vec![], vec![7], vec![0; MAX_DATAGRAM + 1]];
+        assert_eq!(Framing::Tcp.encode(packets), Ok(vec![0, 1, 7]));
         for len in [0, MAX_DATAGRAM as u16 + 1, u16::MAX] {
-            let mut decoder = FrameDecoder::default();
-            decoder.push(&len.to_be_bytes());
+            let mut decoder = Framing::Tcp.decoder();
+            decoder.push(&len.to_be_bytes()).unwrap();
             assert!(decoder.next_packet().is_err());
         }
     }

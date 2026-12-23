@@ -165,6 +165,8 @@ pub enum Task {
     /// Find the IP addresses of a relay's host names.
     Resolve(u64),
     ConnectTcp(Owner, SocketAddr),
+    /// The result is treated like a TCP connection.
+    ConnectWebSocket(Owner, SocketAddr),
 }
 
 /// What a TCP connection is for.
@@ -364,6 +366,7 @@ impl Engine {
                 Some(match h.relay.next_task()? {
                     relay::Task::Resolve => Task::Resolve(*i),
                     relay::Task::ConnectTcp(a) => Task::ConnectTcp(Owner::Relay(*i), a),
+                    relay::Task::ConnectWebSocket(a) => Task::ConnectWebSocket(Owner::Relay(*i), a),
                 })
             })
         })
@@ -390,6 +393,16 @@ impl Engine {
             self.links.insert(remote, now);
         }
         used
+    }
+
+    /// A connection could not be made.
+    pub fn on_tcp_failed(&mut self, owner: Owner, now: Time) {
+        // The others do not need to know, they try again in any case.
+        if let Owner::Relay(relay) = owner
+            && let Some(h) = self.relays.get_mut(&relay)
+        {
+            h.relay.on_tcp_failed(now);
+        }
     }
 
     /// Somebody has made a TCP connection to this node. Returns whether to keep it.
@@ -451,7 +464,7 @@ impl Engine {
         if local != self.local {
             self.local = local;
             // The way to the relays may have changed, too.
-            self.relays.values_mut().for_each(|h| h.relay.check(now));
+            self.relays.values_mut().for_each(|h| h.relay.on_new_network(now));
             self.update_candidates(now);
         }
     }

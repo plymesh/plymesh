@@ -15,6 +15,7 @@
 //! | [`simultaneous`] | Settles on one session when both sides connect at once |
 //! | [`membership`] | Networks, certificates of their members and revocation |
 //! | [`carrier`] | Packet framing for stream carriers |
+//! | [`websocket`] | A stream carrier that looks like HTTPS |
 //! | [`control`] | Messages to and from relays, and candidate addresses |
 //!
 //! The protocol has not been independently audited.
@@ -38,6 +39,7 @@ mod replay;
 pub mod session;
 pub mod simultaneous;
 mod tls;
+pub mod websocket;
 mod wire;
 
 pub use error::Error;
