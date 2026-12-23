@@ -1,1 +1,43 @@
-//! Wire format and protocol types shared by Plymesh endpoints and relays.
+//! Wire format, handshake and session cryptography shared by Plymesh endpoints
+//! and relays.
+//!
+//! Nothing in this crate performs I/O or reads the clock. Callers pass packets
+//! and the current [`Time`] in, and take packets out, so the same code runs over
+//! any [`carrier`] and under a simulated network.
+//!
+//! | Module | Purpose |
+//! |---|---|
+//! | [`identity`] | Node keys and [`identity::NodeId`] |
+//! | [`handshake`] | Post-quantum key exchange and mutual authentication |
+//! | [`attempt`] | Carries one handshake over a lossy packet path |
+//! | [`listener`] | Accepts handshakes, with limits against abuse |
+//! | [`session`] | Encrypted packets, replay protection and key updates |
+//! | [`simultaneous`] | Settles on one session when both sides connect at once |
+//! | [`carrier`] | Packet framing for stream carriers |
+//!
+//! The protocol has not been independently audited.
+
+#![forbid(unsafe_code)]
+
+pub mod attempt;
+mod auth;
+pub mod carrier;
+mod error;
+pub mod handshake;
+pub mod identity;
+pub mod listener;
+mod packet;
+mod replay;
+pub mod session;
+pub mod simultaneous;
+mod tls;
+mod wire;
+
+pub use error::Error;
+pub use packet::MAX_PACKET;
+
+/// Monotonic time since an arbitrary origin chosen by the caller.
+pub type Time = std::time::Duration;
+
+#[cfg(test)]
+mod tests;
