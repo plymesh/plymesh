@@ -82,6 +82,9 @@ impl Builder {
 
     /// Decides who may connect with which protocol. The node ID was verified. By default
     /// everyone may.
+    ///
+    /// The endpoint waits for the answer, so this must be quick, and it must not use the
+    /// endpoint or its connections.
     pub fn filter(mut self, f: impl Fn(&NodeId, &[u8]) -> bool + Send + Sync + 'static) -> Self {
         self.filter = Arc::new(f);
         self

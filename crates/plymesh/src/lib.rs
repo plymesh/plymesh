@@ -17,6 +17,11 @@ mod relay;
 mod stream;
 mod transport;
 
+/// Compiles the examples of the guide.
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/sdk/getting-started.md")]
+struct Guide;
+
 pub use addr::{Access, InvalidAddr, NodeAddr, RelayAddr};
 pub use endpoint::{Builder, Connection, DatagramError, Endpoint};
 pub use engine::{ConnectError, Route};

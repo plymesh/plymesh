@@ -1,0 +1,162 @@
+# 使用 SDK
+
+`plymesh` 让两个程序凭公钥互相连接，不需要知道对方的网络地址，也不需要管理员权限。运行在 [Tokio](https://tokio.rs) 之上。
+
+> 尚未发布到 crates.io，接口和协议都可能不兼容地修改，协议也未经过独立的安全评审。
+
+```toml
+[dependencies]
+plymesh = { git = "https://github.com/plymesh/plymesh" }
+tokio = { version = "1", features = ["full"] }
+```
+
+## 概念
+
+- **节点**：每个 `Endpoint` 是一个节点，用 `SecretKey` 证明身份，用 `NodeId` 称呼。
+- **中继**：节点之间不能直接通信时，由中继转发加密的数据。自建方法见[自建中继](../app/relay.md)。
+- **`NodeAddr`**：连接一个节点所需的全部信息，即 `NodeId`、它所在的中继和可直接访问的地址。可以转成文本发给别人。
+- **应用协议**：一个字节串，例如 `b"my-app/1"`。双方相同才能连接，不兼容的版本请使用不同的名称。
+
+目前只有两种途径能连通：经过中继，或对方有可直接访问的 UDP 地址。自动打洞尚未实现。
+
+## 等待连接
+
+```rust,no_run
+use plymesh::{Access, Endpoint, SecretKey};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let endpoint = Endpoint::builder()
+    .key(SecretKey::generate()?)
+    .protocol(b"my-app/1")
+    .relay("pm1…@relay.example.com:9749".parse()?, Access::Token("…".into()))
+    .start()?;
+
+endpoint.online().await?;                 // 等到连上中继
+println!("{}", endpoint.addr());          // 把它交给对方
+
+while let Some(connection) = endpoint.accept().await {
+    tokio::spawn(async move {
+        println!("{} 已连接", connection.peer());
+        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            let mut request = Vec::new();
+            recv.read_to_end(&mut request).await?;
+            send.write_all(b"ok").await?;
+            send.finish()?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+}
+# Ok(())
+# }
+```
+
+`SecretKey` 决定 `NodeId`，应保存下来（`to_string()` 和 `parse()`），并像密码一样保密。不设置 `key` 时每次都使用新的身份，只适合主动连接的一方。
+
+## 发起连接
+
+```rust,no_run
+use plymesh::{Endpoint, NodeAddr};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+# async fn run(text: &str) -> Result<(), Box<dyn std::error::Error>> {
+let endpoint = Endpoint::builder().start()?;
+let addr: NodeAddr = text.parse()?;
+let connection = endpoint.connect(addr, b"my-app/1").await?;
+
+let (mut send, mut recv) = connection.open_bi().await?;
+send.write_all(b"hello").await?;
+send.finish()?;                           // 之后对方才能读到结尾
+
+let mut answer = Vec::new();
+recv.read_to_end(&mut answer).await?;
+endpoint.close().await;
+# Ok(())
+# }
+```
+
+连接建立后，对方的 `NodeId` 已经过验证。`connect` 最多等待 15 秒；对方不在线、不支持该协议和拒绝连接都表现为 `TimedOut`。
+
+对方所在的中继如果需要令牌或成员证明，本节点也要用 `relay(...)` 配置同一个中继。
+
+每对节点在每个应用协议上只有一个连接。双方同时发起时会合并成一个；已经连接时，`connect` 返回现有的连接。
+
+## 流和数据报
+
+| | 流 | 数据报 |
+|---|---|---|
+| 接口 | `open_bi`、`accept_bi` | `send_datagram`、`read_datagram` |
+| 到达 | 完整、有序 | 可能丢失或乱序 |
+| 大小 | 不限 | 不超过 `MAX_DATAGRAM` |
+| 适合 | 文件、请求和回应 | 语音、画面、游戏状态 |
+
+- 流是双向的，两个方向各自结束。打开流几乎没有成本，建议每个请求使用一个流，互不阻塞。
+- 对方在收到第一个字节后才知道有新的流。先打开流、却等待对方先发数据，会一直等下去。
+- 写完后调用 `finish()`（或 `shutdown()`）。没有结束就丢弃 `SendStream` 等于放弃这个流，对方会读到错误，并可能丢失尚未读取的数据。
+- `finish()` 只表示不再写入。`delivered()` 等到对方的 `Endpoint` 全部收到为止，但对方的程序未必已经处理。需要确认处理结果时，请让对方回应一条消息。
+- 接收方不读取时，发送方最终会停下等待，不会无限占用内存。不再需要数据时丢弃 `RecvStream`，或用 `stop(code)` 告诉对方原因。
+- 发送数据报从不等待。积压超过 1024 个时丢弃最旧的，接收一侧同样如此。
+
+## 关闭
+
+- 丢弃 `Connection` 的全部副本和它的流后，连接自动关闭；已经 `finish()` 的流会先送达，最多等 30 秒。
+- `Connection::close(code)` 立即关闭，未送达的数据丢失。`0xff00` 及以上的代码保留给传输层。
+- 程序退出前请调用 `Endpoint::close().await`，否则对方要等到超时（默认 60 秒）才知道连接已断开。
+
+短暂断网或中继重启不会断开连接，恢复后继续传输，只要没有超过超时时间。
+
+## 中继的接入方式
+
+| `Access` | 用于 |
+|---|---|
+| `Listed` | 公开的中继，或本节点在其白名单中 |
+| `Token(…)` | 中继管理员发放的令牌 |
+| `Certificate(…)` | 网络管理员签发的成员证明，只能与同一网络的节点互通 |
+
+对同一个中继可以多次调用 `relay`，同时使用几种方式；也可以配置多个中继。UDP 不通时自动改用 TCP。
+
+中继拒绝时，`online()` 返回 `RelayRefused`，同时继续在后台重试。
+
+## 限制谁能连接
+
+默认接受任何知道地址的节点。请用 `filter` 限制，或在 `accept` 之后检查 `peer()`：
+
+```rust
+use plymesh::{Endpoint, NodeId};
+
+fn only(friend: NodeId) -> plymesh::Builder {
+    Endpoint::builder().protocol(b"my-app/1").filter(move |node, _protocol| *node == friend)
+}
+```
+
+`filter` 必须很快返回，也**不能调用同一个 `Endpoint` 或其连接的方法**，否则会死锁。
+
+## 只凭 `NodeId` 连接
+
+`connect` 也接受 `NodeId`。此时先通过 `lookup` 查询地址；没有配置或查不到时，在自己的中继上寻找对方。`Lookup` 可以自行实现，例如查询数据库或读取配置文件：
+
+```rust
+use std::collections::HashMap;
+use plymesh::{Lookup, LookupFuture, NodeAddr, NodeId};
+
+struct Known(HashMap<NodeId, NodeAddr>);
+
+impl Lookup for Known {
+    fn lookup(&self, node: NodeId) -> LookupFuture<'_> {
+        Box::pin(async move { self.0.get(&node).cloned() })
+    }
+}
+```
+
+查询结果不必可信：错误的地址最多导致连接失败，不会连到别的节点。
+
+## 调整限额
+
+`settings` 可以修改缓冲区和超时。每个连接默认最多缓存 16 MiB 未读取的数据和 8 MiB 未确认的数据，每个流最多 4 MiB 未读取的数据。内存紧张时调小；延迟和带宽都很高时调大，单个流的速度不会超过 `stream_window ÷ 往返时间`。
+
+`Connection::stats()` 返回往返时间、丢包等数据，`route()` 返回当前经过的中继或地址。
+
+## 示例
+
+- [`examples/echo`](../../examples/echo/src/main.rs)：逐行回显。
+- [`examples/file`](../../examples/file/src/main.rs)：传输文件，用法见文件开头。
