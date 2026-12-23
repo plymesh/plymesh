@@ -44,7 +44,7 @@ async fn data_arrives() {
     let ([a, b], [ab, ba]) = pair().await;
     assert_eq!((ab.peer(), ba.peer()), (b.node_id(), a.node_id()));
     assert_eq!((ab.protocol(), ba.protocol()), (PROTOCOL, PROTOCOL));
-    assert_eq!(ab.route(), Some(Route::Direct(b.local_addrs()[0])));
+    assert_eq!(ab.route(), Route::Direct(b.local_addrs()[0]));
 
     // Sends back everything.
     let echo = tokio::spawn(async move {

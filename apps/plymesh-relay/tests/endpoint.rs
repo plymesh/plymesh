@@ -39,7 +39,7 @@ async fn pair(relay: &RelayAddr) -> ([Endpoint; 2], [Connection; 2]) {
     // Without waiting for the other one to be online.
     let ab = timeout(LIMIT, ends[0].connect(ends[1].node_id(), PROTOCOL)).await.unwrap().unwrap();
     let ba = ends[1].accept().await.unwrap();
-    assert_eq!(ab.route(), Some(Route::Relay(relay.node)));
+    assert_eq!(ab.route(), Route::Relay(relay.node));
     (ends, [ab, ba])
 }
 

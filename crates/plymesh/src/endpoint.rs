@@ -390,8 +390,9 @@ impl Connection {
     }
 
     /// How packets currently reach the peer.
-    pub fn route(&self) -> Option<Route> {
-        self.0.endpoint.shared.lock().route(self.0.id)
+    pub fn route(&self) -> Route {
+        let route = self.0.endpoint.shared.lock().route(self.0.id);
+        route.expect("connections stay while they are in use")
     }
 }
 

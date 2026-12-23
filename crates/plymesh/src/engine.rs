@@ -884,9 +884,10 @@ impl Engine {
         Some(out)
     }
 
-    /// How packets currently reach the peer.
+    /// How packets of a connection that is in use currently reach the peer.
     pub fn route(&self, id: ConnectionId) -> Option<Route> {
         Some(match self.connections.get(&id)?.conn.remote() {
+            // Relays stay while there are connections through them.
             Remote::Relayed { relay, .. } => Route::Relay(self.relays.get(&relay)?.addr.node),
             Remote::Udp(addr) | Remote::Stream { addr, .. } => Route::Direct(addr),
         })

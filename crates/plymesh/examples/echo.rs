@@ -1,0 +1,78 @@
+//! Sends lines of text to another node, which sends them back.
+//!
+//! ```sh
+//! cargo run --example echo -- listen [<relay> [<token>]]
+//! cargo run --example echo -- connect <address printed by the other one>
+//! ```
+//!
+//! A relay is given as `<node ID>@<host>:<port>`. Without one, both nodes must be on this
+//! computer.
+
+use std::error::Error;
+
+use plymesh::{Access, Connection, Endpoint, NodeAddr, RelayAddr};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, copy, stdin};
+
+const PROTOCOL: &[u8] = b"plymesh-example-echo/1";
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["listen"] => listen(None, Access::Listed).await,
+        ["listen", relay] => listen(Some(relay.parse()?), Access::Listed).await,
+        ["listen", relay, token] => {
+            listen(Some(relay.parse()?), Access::Token(token.to_string())).await
+        }
+        ["connect", addr] => connect(addr.parse()?).await,
+        _ => Err("usage: echo listen [<relay> [<token>]] | echo connect <address>".into()),
+    }
+}
+
+async fn listen(relay: Option<RelayAddr>, access: Access) -> Result<(), Box<dyn Error>> {
+    let mut builder = Endpoint::builder().protocol(PROTOCOL);
+    builder = match relay {
+        Some(relay) => builder.relay(relay, access),
+        None => builder.bind("127.0.0.1:0".parse()?),
+    };
+    let endpoint = builder.start()?;
+    endpoint.online().await?;
+    println!("{}", endpoint.addr());
+    while let Some(connection) = endpoint.accept().await {
+        tokio::spawn(async move {
+            eprintln!("{} connected", connection.peer());
+            let reason = answer(&connection).await;
+            eprintln!("{} left: {reason}", connection.peer());
+        });
+    }
+    Ok(())
+}
+
+async fn answer(connection: &Connection) -> Box<dyn Error + Send + Sync> {
+    loop {
+        let (mut send, mut recv) = match connection.accept_bi().await {
+            Ok(streams) => streams,
+            Err(e) => return e.into(),
+        };
+        tokio::spawn(async move {
+            copy(&mut recv, &mut send).await?;
+            send.shutdown().await
+        });
+    }
+}
+
+async fn connect(addr: NodeAddr) -> Result<(), Box<dyn Error>> {
+    let endpoint = Endpoint::builder().start()?;
+    let connection = endpoint.connect(addr, PROTOCOL).await?;
+    eprintln!("connected, {:?}", connection.route());
+    let (mut send, recv) = connection.open_bi().await?;
+    let (mut input, mut answers) = (BufReader::new(stdin()).lines(), BufReader::new(recv).lines());
+    while let Some(line) = input.next_line().await? {
+        send.write_all(format!("{line}\n").as_bytes()).await?;
+        println!("{}", answers.next_line().await?.ok_or("the other side ended the stream")?);
+    }
+    drop((send, answers, connection));
+    endpoint.close().await;
+    Ok(())
+}
