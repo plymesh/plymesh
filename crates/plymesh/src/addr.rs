@@ -14,7 +14,8 @@ use plymesh_proto::identity::NodeId;
 pub struct RelayAddr {
     /// Proves that this is the right relay.
     pub node: NodeId,
-    /// Host names or IP addresses, each with a port. UDP and TCP use the same port.
+    /// Host names or IP addresses, each with a port. UDP, TCP and WebSocket use the
+    /// same port.
     pub hosts: Vec<String>,
 }
 

@@ -24,3 +24,30 @@ jobs:
       - name: Check dependency layers
         if: runner.os == 'Linux'
         run: ./scripts/check-layers.sh
+
+  # Starts the relay in both ways that docs/app/relay.md describes, at a port that needs a permission.
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sed -i 's/9749/443/; s/^# public = false/public = true/' deploy/plymesh-relay.toml
+      - name: Container
+        run: |
+          sudo chown root deploy/plymesh-relay.toml && sudo chmod 600 deploy/plymesh-relay.toml
+          docker compose -f deploy/compose.yaml up --build --detach
+          sleep 3
+          docker compose -f deploy/compose.yaml logs
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1/)" = 404
+          docker cp "$(docker compose -f deploy/compose.yaml ps -q relay)":/usr/local/bin/plymesh-relay .
+          docker compose -f deploy/compose.yaml down
+      - name: systemd
+        run: |
+          sudo install plymesh-relay /usr/local/bin/
+          sudo install -m 600 deploy/plymesh-relay.toml /etc/
+          sudo install -m 644 deploy/plymesh-relay.service /etc/systemd/system/
+          sudo systemctl start plymesh-relay
+          sleep 3
+          journalctl -u plymesh-relay --no-pager
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1/)" = 404
+          sudo systemctl stop plymesh-relay
+          test "$(systemctl is-failed plymesh-relay)" = inactive

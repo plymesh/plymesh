@@ -134,6 +134,8 @@ struct Client {
     path: PathId,
     node: NodeId,
     remote: Remote,
+    /// The connection it used before. Packets may still arrive there.
+    previous: Option<Remote>,
     check: Option<Check>,
     last_seen: Time,
     /// Since when it has no registration.
@@ -158,7 +160,7 @@ pub struct Core {
     listener: Listener,
     /// By the session ID that the node's packets carry.
     clients: HashMap<u64, Client>,
-    /// There is one session per network address.
+    /// There is one session per network address. Includes previous connections.
     remotes: HashMap<Remote, u64>,
     unregistered: BTreeSet<(Time, u64)>,
     registrations: HashMap<RelayAddress, Registration>,
@@ -217,7 +219,8 @@ impl Core {
     }
 
     pub fn has_session(&self, remote: &Remote) -> bool {
-        self.remotes.contains_key(remote)
+        let client = self.remotes.get(remote).and_then(|id| self.clients.get(id));
+        client.is_some_and(|c| c.remote == *remote)
     }
 
     pub fn sessions(&self) -> usize {
@@ -279,6 +282,7 @@ impl Core {
             path,
             node,
             remote,
+            previous: None,
             check: None,
             last_seen: now,
             unregistered: Some(now),
@@ -545,8 +549,10 @@ impl Core {
         if let Some(since) = c.unregistered {
             self.unregistered.remove(&(since, id));
         }
-        if self.remotes.get(&c.remote) == Some(&id) {
-            self.remotes.remove(&c.remote);
+        for remote in [Some(c.remote), c.previous].into_iter().flatten() {
+            if self.remotes.get(&remote) == Some(&id) {
+                self.remotes.remove(&remote);
+            }
         }
     }
 
@@ -582,10 +588,16 @@ impl Core {
         }
         let old = std::mem::replace(&mut c.remote, remote);
         debug!(node = %c.node, from = %old, to = %remote, "address changed");
-        if self.remotes.get(&old) == Some(&id) {
-            self.remotes.remove(&old);
+        // Nobody else can have the same connection, unlike an address.
+        let (gone, previous) = match old {
+            Remote::Stream { .. } => (c.previous, Some(old)),
+            _ => (Some(old), c.previous),
+        };
+        c.previous = previous.filter(|r| *r != remote);
+        if let Some(gone) = gone.filter(|r| self.remotes.get(r) == Some(&id)) {
+            self.remotes.remove(&gone);
         }
-        if let Some(other) = self.remotes.insert(remote, id) {
+        if let Some(other) = self.remotes.insert(remote, id).filter(|o| *o != id) {
             self.remove(other, None, now);
             self.remotes.insert(remote, id);
         }
@@ -593,8 +605,13 @@ impl Core {
 
     /// A stream connection ended.
     pub fn on_disconnect(&mut self, remote: &Remote, now: Time) {
-        if let Some(id) = self.remotes.get(remote).copied() {
-            self.remove(id, None, now);
+        let Some(id) = self.remotes.get(remote).copied() else { return };
+        match self.clients.get_mut(&id).filter(|c| c.previous == Some(*remote)) {
+            Some(c) => {
+                c.previous = None;
+                self.remotes.remove(remote);
+            }
+            None => self.remove(id, None, now),
         }
     }
 

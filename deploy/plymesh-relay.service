@@ -6,6 +6,9 @@ After=network-online.target
 [Service]
 # 配置含有令牌，只需 root 可读。需要 systemd 250 或更新的版本。
 LoadCredential=config.toml:/etc/plymesh-relay.toml
+# 使用自己的 TLS 证书时，[tls] 中只写文件名。更换证书后需要重启。
+# LoadCredential=cert.pem:/etc/letsencrypt/live/relay.example.com/fullchain.pem
+# LoadCredential=key.pem:/etc/letsencrypt/live/relay.example.com/privkey.pem
 ExecStart=/usr/local/bin/plymesh-relay run %d/config.toml
 DynamicUser=yes
 StateDirectory=plymesh-relay
@@ -13,6 +16,9 @@ StateDirectoryMode=0700
 Restart=on-failure
 RestartSec=2
 LimitNOFILE=65536
+# 允许使用 443 等小于 1024 的端口。
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

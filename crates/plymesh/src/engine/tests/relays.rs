@@ -63,6 +63,8 @@ fn sessions_return_to_udp_without_an_interruption() {
         assert!(!uses_udp(&w, 0) && !uses_udp(&w, 1));
         w.run(40 * SECOND);
         let handshakes = w.relay.handshakes;
+        let lost = |w: &mut World| w.nodes[0].with(a, |c| c.stats().lost_packets).unwrap();
+        let lost_before = lost(&mut w);
         let (mut last, mut longest, mut moved) = ((w.now, 0), Duration::ZERO, None);
         w.transfer((0, a), (1, b), 16 << 20, |w, received| {
             if received != last.1 {
@@ -81,6 +83,10 @@ fn sessions_return_to_udp_without_an_interruption() {
         });
         assert!(moved.is_some_and(|at| at < 8 << 20), "{moved:?}");
         assert!(longest < 200 * MS, "{longest:?}");
+        // Packets that are still on their way arrive, but some seem lost because others
+        // overtake them.
+        let lost = lost(&mut w) - lost_before;
+        assert!(lost < 1000, "{lost} packets lost");
         // Neither side had to connect again, and TCP ends.
         assert_eq!(w.relay.handshakes, handshakes);
         w.run(12 * SECOND);
@@ -120,11 +126,10 @@ fn trying_udp_costs_little() {
     let mut w = World::new(1, 76);
     w.udp_to_relay = false;
     w.run(100 * SECOND);
-    let mut sent = 0;
+    let (mut sent, datagrams) = (0, w.datagrams);
     for _ in 0..60_000 {
         let before = w.sequence;
         w.step();
-        // Lost packets are not in the queue, so count what the node tries.
         sent += w.sequence - before;
         if w.now > START + 700 * SECOND {
             break;
@@ -132,6 +137,8 @@ fn trying_udp_costs_little() {
     }
     // Pings over TCP every 15 seconds and their answers.
     assert!((70..100).contains(&sent), "{sent}");
+    let datagrams = w.datagrams - datagrams;
+    assert!((8..12).contains(&datagrams), "{datagrams}");
 }
 
 /// Otherwise everything but small packets would be lost.
@@ -155,7 +162,7 @@ fn unreliable_udp_is_left_alone() {
     let mut w = World::new(1, 78);
     let (mut changes, mut was_udp) = (0, true);
     // It works for 20 seconds and then fails for 20 seconds, again and again.
-    for second in 0..1200 {
+    for second in 0..6000 {
         w.udp_to_relay = second / 20 % 2 == 0;
         w.run(SECOND);
         if link(&w, 0).is_some() && uses_udp(&w, 0) != was_udp {
@@ -163,7 +170,7 @@ fn unreliable_udp_is_left_alone() {
             changes += 1;
         }
     }
-    assert!((4..14).contains(&changes), "{changes} changes");
+    assert!((20..30).contains(&changes), "{changes} changes");
     assert!(!uses_udp(&w, 0));
     // If it works for a long time, the next failure counts as the first one.
     w.udp_to_relay = true;
@@ -174,6 +181,23 @@ fn unreliable_udp_is_left_alone() {
     w.udp_to_relay = true;
     let took = wait_for_udp(&mut w, 0, 40 * SECOND);
     assert!(took > 20 * SECOND, "{took:?}");
+}
+
+/// What happened in the old network does not matter in the new one.
+#[test]
+fn a_new_network_gets_a_new_chance() {
+    let mut w = World::new(1, 89);
+    w.run(5 * SECOND);
+    w.udp_to_relay = false;
+    w.wait(30 * SECOND, |w| (!w.tcp.is_empty()).then_some(()));
+    // While the session is still being made.
+    assert!(link(&w, 0).is_none());
+    let local = Candidate { transport: Transport::Udp, addr: ([10, 9, 9, 9], 1).into() };
+    w.nodes[0].set_local(vec![local], w.now);
+    w.wait(SECOND, |w| link(w, 0).map(drop));
+    assert!(!uses_udp(&w, 0));
+    w.udp_to_relay = true;
+    wait_for_udp(&mut w, 0, 3 * SECOND);
 }
 
 #[test]
@@ -196,21 +220,23 @@ fn nobody_waits_for_udp_if_it_did_not_work_before() {
 /// The relay refuses connections while it starts.
 #[test]
 fn a_relay_that_returns_is_found_soon() {
-    for (down, silent) in (1..12).flat_map(|down| [(down, false), (down, true)]) {
+    for (down, kind) in (1..12).flat_map(|down| [(down, 0), (down, 1), (down, 2)]) {
         let mut w = World::new(1, 82);
+        let silent = kind == 1;
         (w.udp_to_relay, w.tcp_is_silent) = (false, silent);
         w.run(5 * SECOND);
         w.restart_relay();
-        w.relay_up = false;
+        // Something in front of it may still accept connections.
+        (w.relay_up, w.hangs_up) = (kind == 2, kind == 2);
         w.run(MS * 250 * down);
-        w.relay_up = true;
+        (w.relay_up, w.hangs_up) = (true, false);
         let up = w.now;
         let took = w.wait(12 * SECOND, |w| {
             (!w.relay.clients.is_empty() && link(w, 0).is_some()).then_some(w.now - up)
         });
         // The pause grows with the outage.
         let limit = SECOND.max(MS * 500 * down) + if silent { 6 * SECOND } else { Duration::ZERO };
-        assert!(took < limit, "{took:?} after {down} {silent}");
+        assert!(took < limit, "{took:?} after {down} {kind}");
     }
 }
 
@@ -224,6 +250,46 @@ fn slow_networks_get_more_time() {
     w.relay_delay = 2500 * MS;
     w.tcp_is_silent = true;
     w.wait(60 * SECOND, |w| link(w, 0).map(drop));
+    // Until the connection is made, there is nothing to give up.
+    let mut w = World::new(1, 86);
+    w.udp_to_relay = false;
+    w.tcp_setup = 6 * SECOND;
+    w.wait(8 * SECOND, |w| link(w, 0).map(drop));
+    assert_eq!(w.resolved, 1);
+    // Not even if UDP gets no time and TCP has failed.
+    (w.tcp_to_relay, w.tcp_setup) = (false, 500 * MS);
+    w.restart_relay();
+    w.wait(2 * SECOND, |w| (!w.relay.clients.is_empty()).then_some(()));
+    assert_eq!(w.resolved, 2);
+}
+
+#[test]
+fn all_addresses_of_a_relay_are_tried() {
+    let mut w = World::new(1, 87);
+    w.udp_to_relay = false;
+    w.relay_addrs = vec![nowhere(), nowhere(), nowhere(), addr(RELAY)];
+    let start = w.now;
+    let mut took = || w.wait(9 * SECOND, |w| link(w, 0).map(|_| w.now - start));
+    assert!((1750 * MS..1900 * MS).contains(&took()), "{:?}", took());
+    // Also if UDP gets no time, and the first ones refuse connections.
+    w.restart_relay();
+    w.wait(SECOND, |w| link(w, 0).is_none().then_some(()));
+    w.wait(2 * SECOND, |w| link(w, 0).map(drop));
+    assert_eq!(w.resolved, 2);
+}
+
+#[test]
+fn nothing_is_left_of_the_old_connection() {
+    let mut w = World::new(1, 88);
+    w.udp_to_relay = false;
+    w.run(5 * SECOND);
+    w.udp_to_relay = true;
+    wait_for_udp(&mut w, 0, 20 * SECOND);
+    assert_eq!(w.tcp.len(), 1);
+    let now = w.now;
+    w.nodes[0].leave_relays(now);
+    w.run(100 * MS);
+    assert!(w.tcp.is_empty());
 }
 
 /// Nobody answers over UDP, and all else is refused at once.

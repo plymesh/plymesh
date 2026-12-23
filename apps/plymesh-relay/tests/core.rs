@@ -567,8 +567,55 @@ fn questions_to_new_addresses_are_as_large_as_what_came_from_there() {
     net.node(a).send(&ToRelay::Ping { nonce: 7, padding: padding_for(MAX_PACKET) }, now);
     net.settle();
     assert!(!net.relay.has_session(&tcp(1, 1)));
+    // What was sent before still arrives, until the connection ends.
+    let late = Relayed { destination: at_b, source: at_a, packet: b"late" }.encode().unwrap();
+    for arrives in [true, false] {
+        net.relay.receive(tcp(1, 1), &late, now, NOW);
+        assert_eq!(net.relay.poll(now, NOW), arrives.then(|| (udp(2), late.clone())));
+        net.relay.on_disconnect(&tcp(1, 1), now);
+        assert!(net.passes((a, at_a), (b, at_b)) && net.passes((b, at_b), (a, at_a)));
+    }
+}
+
+/// Also if it changes its mind, and whatever ends first.
+#[test]
+fn sessions_can_move_between_connections() {
+    let mut net = Net::new(settings());
+    let [a, b] = [net.connect(tcp(1, 1)), net.connect(udp(2))];
+    let (at_a, at_b) = (net.token(a), net.token(b));
+    for to in [udp(1), tcp(1, 1), udp(1), tcp(1, 2), udp(3), udp(4)] {
+        net.now += SECOND;
+        net.nodes[a].0 = to;
+        let now = net.now;
+        net.node(a).send(&ToRelay::Ping { nonce: 1, padding: 0 }, now);
+        net.settle();
+        assert!(net.relay.has_session(&to), "{to}");
+        assert!(net.passes((a, at_a), (b, at_b)) && net.passes((b, at_b), (a, at_a)));
+    }
+    let now = net.now;
     net.relay.on_disconnect(&tcp(1, 1), now);
-    assert!(net.passes((a, at_a), (b, at_b)) && net.passes((b, at_b), (a, at_a)));
+    assert_eq!(net.relay.sessions(), 2);
+    net.node(a).session.as_mut().unwrap().0.close(0);
+    net.settle();
+    assert_eq!((net.relay.sessions(), net.relay.registrations()), (1, 1));
+    let late = Relayed { destination: at_b, source: at_a, packet: b"late" }.encode().unwrap();
+    net.relay.receive(tcp(1, 2), &late, now, NOW);
+    assert_eq!(net.relay.poll(now, NOW), None);
+
+    // The end of the connection in use ends the session, even if it was left before.
+    let c = net.connect(tcp(5, 5));
+    net.token(c);
+    for to in [udp(5), tcp(5, 5)] {
+        net.now += SECOND;
+        net.nodes[c].0 = to;
+        let now = net.now;
+        net.node(c).send(&ToRelay::Ping { nonce: 1, padding: 0 }, now);
+        net.settle();
+    }
+    assert_eq!(net.relay.sessions(), 2);
+    let now = net.now;
+    net.relay.on_disconnect(&tcp(5, 5), now);
+    assert_eq!(net.relay.sessions(), 1);
 }
 
 #[test]

@@ -105,6 +105,8 @@ struct FakeRelay {
     key: Arc<SecretKey>,
     listener: Listener,
     clients: HashMap<Remote, Client>,
+    /// Which nodes had these connections before.
+    previous: HashMap<Remote, RelayAddress>,
     outgoing: VecDeque<(Remote, Vec<u8>)>,
     refuse: bool,
     /// Packets for other nodes arrive there.
@@ -126,6 +128,7 @@ impl FakeRelay {
             key,
             listener,
             clients: HashMap::new(),
+            previous: HashMap::new(),
             outgoing: VecDeque::new(),
             refuse: false,
             passes_on: true,
@@ -141,9 +144,9 @@ impl FakeRelay {
 
     fn receive(&mut self, from: Remote, packet: &[u8], now: Time) {
         if let Ok(r) = Relayed::decode(packet) {
-            let sender = self.clients.get(&from);
+            let sender = self.clients.get(&from).filter(|c| c.3).map(|c| relay_address(&c.2));
             if self.passes_on
-                && sender.is_some_and(|c| c.3 && relay_address(&c.2) == r.source)
+                && sender.or(self.previous.get(&from).copied()) == Some(r.source)
                 && let Some(to) = self.registered(r.destination)
             {
                 self.outgoing.push_back((to, packet.to_vec()));
@@ -163,6 +166,9 @@ impl FakeRelay {
                     ToRelay::Pong { nonce } if home != from && nonce == id => {
                         // The node has moved.
                         let client = self.clients.remove(&home).unwrap();
+                        if !home.is_udp() {
+                            self.previous.insert(home, relay_address(&client.2));
+                        }
                         self.clients.insert(from, client);
                     }
                     msg => {
@@ -259,7 +265,15 @@ struct World {
     /// Such connections can be made, but nothing arrives.
     tcp_is_silent: bool,
     silent: HashSet<u64>,
+    /// How long it takes to make one to the relay.
+    tcp_setup: Duration,
+    opening: Vec<(Time, usize, Owner, SocketAddr)>,
+    /// The relay accepts connections and ends them at once.
+    hangs_up: bool,
     websockets: usize,
+    /// Datagrams sent to the relay, whether they arrive or not.
+    datagrams: usize,
+    relay_addrs: Vec<SocketAddr>,
     /// TCP connections with the relay that have no session, and since when.
     idle: BTreeMap<u64, Time>,
     udp_direct: bool,
@@ -328,7 +342,12 @@ impl World {
             tcp_to_relay: true,
             tcp_is_silent: false,
             silent: HashSet::new(),
+            tcp_setup: Duration::ZERO,
+            opening: Vec::new(),
+            hangs_up: false,
             websockets: 0,
+            datagrams: 0,
+            relay_addrs: vec![addr(RELAY)],
             idle: BTreeMap::new(),
             udp_direct: true,
             resolvable: true,
@@ -425,6 +444,13 @@ impl World {
     }
 
     fn connect_tcp(&mut self, node: usize, owner: Owner, to: SocketAddr) {
+        if !self.tcp_setup.is_zero() && to == addr(RELAY) {
+            return self.opening.push((self.now + self.tcp_setup, node, owner, to));
+        }
+        self.finish_tcp(node, owner, to);
+    }
+
+    fn finish_tcp(&mut self, node: usize, owner: Owner, to: SocketAddr) {
         let peer = (0..=RELAY).find(|n| tcp_addr(*n) == to || *n == RELAY && addr(*n) == to);
         let blocked = |peer| match peer {
             RELAY => !self.relay_up,
@@ -441,6 +467,9 @@ impl World {
             return;
         }
         self.tcp.insert(connection, (node, peer));
+        if peer == RELAY && self.hangs_up {
+            self.end_tcp(connection, None);
+        }
         if peer != RELAY {
             let from = Remote::Stream { addr: addr(node), connection };
             assert!(self.nodes[peer].on_tcp_accepted(from, self.now));
@@ -489,6 +518,7 @@ impl World {
                 if from != RELAY && a != addr(RELAY) {
                     self.revealed.insert(from);
                 }
+                self.datagrams += usize::from(a == addr(RELAY));
                 let route = match self.cards.is_empty() {
                     true => self.route(from, a).map(|(to, source)| (to, Remote::Udp(source))),
                     false => self.route_between_cards(from, to.socket(), a, &mut delay),
@@ -529,13 +559,18 @@ impl World {
     /// Everything that happens now, then waits for the next event.
     fn step(&mut self) {
         self.close_idle_tcp();
+        let now = self.now;
+        for (_, node, owner, to) in self.opening.extract_if(.., |o| now >= o.0).collect::<Vec<_>>()
+        {
+            self.finish_tcp(node, owner, to);
+        }
         for n in 0..self.nodes.len() {
             while let Some(task) = self.nodes[n].next_task() {
                 match task {
                     Task::Resolve(relay) => {
                         assert_eq!(self.nodes[n].relay_hosts(relay), ["relay.test:1"]);
                         self.resolved += 1;
-                        let found = if self.resolvable { vec![addr(RELAY)] } else { vec![] };
+                        let found = if self.resolvable { self.relay_addrs.clone() } else { vec![] };
                         self.nodes[n].on_resolved(relay, found, self.now);
                     }
                     Task::ConnectTcp(owner, a) => {
@@ -1668,6 +1703,9 @@ fn connections_survive_any_change_of_the_network() {
     for seed in (0..60).chain([1173]) {
         let mut w = World::new(0, seed);
         w.udp_direct = true;
+        if seed % 4 == 0 {
+            w.max_to_relay = 1000;
+        }
         let kinds = [NatKind::Open, NatKind::Address, NatKind::Port, NatKind::Symmetric];
         let nodes: [usize; 2] = std::array::from_fn(|_| match w.rng.below(5) as usize {
             4 => {
@@ -1700,7 +1738,7 @@ fn connections_survive_any_change_of_the_network() {
                         7 => drop(w.broken.insert((nodes[sender], nodes[1 - sender]))),
                         8 => w.broken.clear(),
                         10 => w.tcp_to_relay = !w.tcp_to_relay,
-                        11 => w.max_to_relay ^= usize::MAX ^ 1000,
+                        11 => w.max_to_relay = usize::MAX,
                         _ => {
                             for nat in &mut w.nats {
                                 // Continues with other ports.

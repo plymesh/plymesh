@@ -279,16 +279,16 @@ mod tests {
         let text = include_str!("../../../deploy/plymesh-relay.toml");
         let c = Config::parse(text).unwrap();
         assert!(c.settings.tokens.is_empty() && !c.settings.public);
-        assert_eq!(c.listen.unwrap(), default_listen());
+        assert_eq!((c.listen.unwrap(), c.tls), (default_listen().to_vec(), None));
 
-        // Everything that is commented out shows the default.
+        // Everything that is commented out shows the default, except for TLS and access.
         let network = NetworkKey::generate().unwrap().id();
         let node = SecretKey::generate().unwrap().node_id();
         let all: String = text
             .lines()
             .map(|l| {
                 l.strip_prefix("# ")
-                    .filter(|l| l.contains(" = ") || *l == "[[network]]")
+                    .filter(|l| l.contains(" = ") || l.starts_with('['))
                     .unwrap_or(l)
             })
             .map(|l| l.replace("pn1…", &network.to_string()).replace("pm1…", &node.to_string()))
@@ -296,6 +296,9 @@ mod tests {
             .collect();
         let expected = format!(
             "state_dir = 'x'
+            [tls]
+            certificate = 'cert.pem'
+            key = 'key.pem'
             [access]
             tokens = ['0123456789abcdef']
             nodes = ['{node}']
@@ -303,7 +306,8 @@ mod tests {
             id = '{network}'"
         );
         let (all, expected) = (Config::parse(&all).unwrap(), Config::parse(&expected).unwrap());
-        assert_eq!((all.settings, all.log), (expected.settings, expected.log));
+        assert_eq!(all.settings, expected.settings);
+        assert_eq!((all.tls, all.log), (expected.tls, expected.log));
     }
 
     #[test]

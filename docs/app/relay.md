@@ -8,7 +8,7 @@
 
 ## 安装和运行
 
-需要一台节点都能访问的机器，并在防火墙中放行同一端口的 UDP 和 TCP（默认 9749）。
+需要一台节点都能访问的机器，并在防火墙中放行同一端口的 UDP 和 TCP（默认 9749）。端口的选择见[接入方式](#接入方式)。
 
 ```sh
 cargo build --release -p plymesh-relay
@@ -24,7 +24,39 @@ plymesh-relay run config.toml     # 运行，日志写到标准错误
 
 节点连接时需要中继的地址和 `NodeId`。`NodeId` 用于确认连到的是你的中继，请通过可靠的途径告诉使用者。
 
+### systemd
+
 在 Linux 上可以使用 [`deploy/plymesh-relay.service`](../../deploy/plymesh-relay.service)：把程序放到 `/usr/local/bin/`，配置放到 `/etc/plymesh-relay.toml` 并设为仅 root 可读（`chmod 600`），然后运行 `systemctl enable --now plymesh-relay`。中继的 `NodeId` 显示在日志的 `identity` 一行：`journalctl -u plymesh-relay`。
+
+### Docker
+
+需要 Linux 主机。目前没有现成的镜像，请在仓库中构建：
+
+```sh
+cd deploy                                 # 编辑其中的 plymesh-relay.toml
+sudo chown root plymesh-relay.toml && sudo chmod 600 plymesh-relay.toml
+docker compose up -d --build
+docker compose logs                       # identity 一行是中继的 NodeId
+docker compose run --rm relay token       # 生成访问令牌
+```
+
+私钥保存在卷 `state` 中，`docker compose down -v` 会删除它。[`compose.yaml`](../../deploy/compose.yaml) 使用主机网络：用端口映射时，中继可能看不到节点的真实地址，节点就无法打洞直连，按来源的限额也会失效。
+
+## 接入方式
+
+同一端口接受三种连接，不需要分别配置：
+
+| 方式 | 何时使用 |
+|---|---|
+| UDP | 首选，开销最低。只有它能帮助节点打洞直连 |
+| TCP | UDP 1 秒内没有回应时 |
+| WebSocket（TLS） | TCP 也没有回应时，用于只放行 HTTPS 的网络 |
+
+节点自动选择，使用后两种时会定期尝试 UDP，可用后切换回去，连接不中断。使用不同方式的节点可以互通。
+
+- **端口**：只放行 HTTPS 的网络往往也只放行 443 端口。机器上没有网站时，建议把 `listen` 的端口改为 443。
+- **证书**：默认每次启动时自动生成，不需要设置。节点靠 `NodeId` 确认中继，不检查证书；数据本身另有端到端加密，不依赖这层 TLS。只有节点所在的网络会检查证书时，才需要在 `[tls]` 中指定自己的证书，并让节点用域名连接。更新证书后需要重启。
+- **反向代理**：不建议放在 nginx 等代理之后。代理只能转发 WebSocket，节点因此无法直连；中继看到的来源都是代理的地址，按来源的限额会由所有节点共用。
 
 ## 谁可以使用
 
@@ -51,9 +83,9 @@ plymesh-relay run config.toml     # 运行，日志写到标准错误
 - 修改配置后需要重启。节点会收到通知，重新连接后中继地址不变。
 - 系统时间必须大致准确，成员证明只允许 5 分钟误差。
 - 机器有多个 IP 时，请在 `listen` 中写明具体地址，否则 UDP 回复可能从另一个地址发出。
-- 每个 IPv4 地址（或 IPv6 /64 网段）最多 64 个 TCP 连接。
+- 每个 IPv4 地址（或 IPv6 /64 网段）最多 64 个 TCP 和 WebSocket 连接。
 - TCP 节点接收过慢时，多出的数据会被丢弃，不影响其他节点。
-- 每个 IPv4 地址（或 IPv6 /64 网段）每秒最多发起 20 次新连接，可以一次性用掉 64 次；整个中继每秒最多 500 次。超出的连接会稍后重试，不影响已连接的节点。同一出口 IP 后的节点超过 64 个时，中继重启后每多 20 个大约要多等 1 秒。
+- 每个 IPv4 地址（或 IPv6 /64 网段）每秒最多发起 20 次新连接，可以一次性用掉 64 次；整个中继每秒最多 500 次。WebSocket 的 TLS 连接另外计数，限额相同。超出的连接会稍后重试，不影响已连接的节点。同一出口 IP 后的节点超过 64 个时，中继重启后每多 20 个大约要多等 1 秒。
 - 来自大量地址的攻击可能用完每秒 500 次的总额度，此时新节点难以接入，但已连接的节点仍能正常转发。
 
 ## 日志

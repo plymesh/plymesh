@@ -1,0 +1,21 @@
+# 用法见 docs/app/relay.md。
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: plymesh-relay
+    # 端口映射可能让中继看不到节点的真实地址，也会降低转发速度。
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    # 只需要使用小于 1024 的端口的权限。
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./plymesh-relay.toml:/etc/plymesh-relay.toml:ro
+      - state:/var/lib/plymesh-relay
+
+volumes:
+  state:
