@@ -68,19 +68,19 @@ pub fn connection(data: &[u8]) {
             5 => victim.stop(id, 1),
             6 => drop(victim.read(id, &mut vec![0; usize::from(*n) * 40], w)),
             7 => victim.release(id),
-            8 => victim.on_interrupted(now),
+            8 => victim.on_interrupted(|_| true, now),
             9 => now += Duration::from_millis(1 << (n % 12)),
             _ => {
                 let content;
                 (content, rest) = rest.split_at(rest.len().min((*n).into()));
                 let packet = peer.seal(path, content, now).unwrap();
-                victim.receive(&packet, now);
+                victim.receive(remote, &packet, now);
             }
         }
         // It must come to an end, and wait for something.
-        let sent = (0..100).take_while(|_| victim.poll(now).is_some()).count();
+        let sent = (0..100).take_while(|_| victim.poll(now, &|_| true).is_some()).count();
         assert!(sent < 100);
-        assert!(victim.next_wakeup().is_none_or(|at| at > now));
+        assert!(victim.next_wakeup(now).is_none_or(|at| at > now));
     }
 }
 

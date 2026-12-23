@@ -27,7 +27,7 @@ impl RelayAddr {
 /// Everything needed to connect to a node.
 ///
 /// The text form is the node ID, followed by `?` and parameters separated by `&`:
-/// `relay=` with a [`RelayAddr`] and `addr=` with an IP address and port.
+/// `relay=` with a [`RelayAddr`], and `addr=` for UDP or `tcp=` with an IP address and port.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeAddr {
     pub node: NodeId,
@@ -35,11 +35,13 @@ pub struct NodeAddr {
     pub relays: BTreeSet<RelayAddr>,
     /// UDP addresses at which the node can be reached directly.
     pub direct: BTreeSet<SocketAddr>,
+    /// The same for TCP.
+    pub tcp: BTreeSet<SocketAddr>,
 }
 
 impl NodeAddr {
     pub fn new(node: NodeId) -> Self {
-        Self { node, relays: BTreeSet::new(), direct: BTreeSet::new() }
+        Self { node, relays: BTreeSet::new(), direct: BTreeSet::new(), tcp: BTreeSet::new() }
     }
 
     pub fn with_relay(mut self, relay: RelayAddr) -> Self {
@@ -49,6 +51,11 @@ impl NodeAddr {
 
     pub fn with_direct(mut self, addr: SocketAddr) -> Self {
         self.direct.insert(addr);
+        self
+    }
+
+    pub fn with_tcp(mut self, addr: SocketAddr) -> Self {
+        self.tcp.insert(addr);
         self
     }
 }
@@ -102,7 +109,8 @@ impl fmt::Display for NodeAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.node.fmt(f)?;
         let relays = self.relays.iter().map(|r| format!("relay={r}"));
-        let params = relays.chain(self.direct.iter().map(|a| format!("addr={a}")));
+        let direct = self.direct.iter().map(|a| format!("addr={a}"));
+        let params = relays.chain(direct).chain(self.tcp.iter().map(|a| format!("tcp={a}")));
         for (i, p) in params.enumerate() {
             write!(f, "{}{p}", if i == 0 { '?' } else { '&' })?;
         }
@@ -119,9 +127,10 @@ impl FromStr for NodeAddr {
         for p in params.split('&').filter(|p| !p.is_empty()) {
             match p.split_once('=') {
                 Some(("relay", v)) => drop(out.relays.insert(v.parse()?)),
-                Some(("addr", v)) => {
+                Some((kind @ ("addr" | "tcp"), v)) => {
                     let addr = v.parse().map_err(|_| InvalidAddr("not an IP address and port"))?;
-                    out.direct.insert(addr);
+                    let set = if kind == "tcp" { &mut out.tcp } else { &mut out.direct };
+                    set.insert(addr);
                 }
                 // From a later version, and only one of several ways.
                 Some(_) => {}

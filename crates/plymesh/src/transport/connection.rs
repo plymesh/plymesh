@@ -7,7 +7,7 @@ use std::task::Waker;
 use std::time::Duration;
 
 use plymesh_proto::carrier::Remote;
-use plymesh_proto::session::{Event, MAX_PAYLOAD, Session, Signal};
+use plymesh_proto::session::{Event, MAX_PAYLOAD, PathId, Session, Signal};
 use plymesh_proto::{Error, Time};
 
 use super::buffer::{RecvBuffer, SendBuffer};
@@ -16,6 +16,10 @@ use super::frame::{
     stream_overhead,
 };
 use super::path::{Content, Control, Outcome, Path, Receiving};
+use super::probe::Prober;
+use paths::TcpTarget;
+
+mod paths;
 
 /// Largest datagram.
 pub const MAX_DATAGRAM: usize = MAX_PAYLOAD - 3;
@@ -253,8 +257,26 @@ pub struct Connection {
     session: Session,
     settings: Settings,
     error: Option<ConnectionError>,
+    /// The one in use.
     path: Path,
+    /// Paths to fall back to, and those with packets still on their way.
+    spare: Vec<Path>,
     receiving: BTreeMap<u32, Receiving>,
+
+    prober: Prober,
+    /// For packets that must not be sent on a path, because it is not known to work.
+    probe_path: Option<PathId>,
+    answers: VecDeque<(Remote, u64)>,
+    tcp: Vec<TcpTarget>,
+    /// This side's addresses for the peer, encoded.
+    candidates: Vec<u8>,
+    peer_revision: Option<u32>,
+    /// Where data of the peer came from last.
+    peer_uses: Option<Remote>,
+    /// When the path in use was chosen.
+    chosen_at: Time,
+    /// The link cannot take packets now.
+    blocked: bool,
 
     /// 0 or 1, the lowest bit of the streams this side opens.
     side: u64,
@@ -307,12 +329,24 @@ impl Connection {
     ) -> Result<Self, Error> {
         let params = Params::decode(params).map_err(|v| Error::Decode(v.0))?;
         let path = Path::new(session.open_path()?, remote, now);
+        let mut prober = Prober::default();
+        prober.add_working(remote, now);
         Ok(Self {
             session,
             settings,
             error: None,
             path,
+            spare: Vec::new(),
             receiving: BTreeMap::new(),
+            prober,
+            probe_path: None,
+            answers: VecDeque::new(),
+            tcp: Vec::new(),
+            candidates: Vec::new(),
+            peer_revision: None,
+            peer_uses: None,
+            chosen_at: now,
+            blocked: false,
             side: side.into(),
             streams: HashMap::new(),
             opened: 0,
@@ -354,8 +388,14 @@ impl Connection {
         self.streams.len()
     }
 
+    /// Where data is sent now.
     pub fn remote(&self) -> Remote {
         self.path.remote
+    }
+
+    /// Everything that is or could be used.
+    pub fn remotes(&self) -> impl Iterator<Item = Remote> {
+        [self.path.remote].into_iter().chain(self.spare.iter().map(|p| p.remote))
     }
 
     /// Why the connection ended, if it did.
@@ -375,7 +415,9 @@ impl Connection {
         Stats {
             round_trip_time: self.path.rtt.get(),
             congestion_window: self.path.window(),
-            lost_packets: self.path.lost_packets,
+            lost_packets: self.stats.lost_packets
+                + self.path.lost_packets
+                + self.spare.iter().map(|p| p.lost_packets).sum::<u64>(),
             ..self.stats
         }
     }
@@ -412,6 +454,7 @@ impl Connection {
         }
         // The other end of the buffers is gone.
         self.datagrams_out.clear();
+        self.answers.clear();
         self.ready.clear();
         self.controls.clear();
         for w in [
@@ -682,7 +725,7 @@ impl Connection {
 
     /// Processes a packet for this session. Returns a signal for the
     /// [`Resolver`](plymesh_proto::simultaneous::Resolver).
-    pub fn receive(&mut self, packet: &[u8], now: Time) -> Option<Signal> {
+    pub fn receive(&mut self, from: Remote, packet: &[u8], now: Time) -> Option<Signal> {
         let received = match self.session.open(packet, now) {
             Ok(r) => r,
             Err(Error::Expired) => {
@@ -696,7 +739,7 @@ impl Connection {
         self.stats.received_bytes += packet.len() as u64;
         let (mut eliciting, mut signal) = (false, None);
         match received.event {
-            Event::Data(data) if self.error.is_none() => match self.on_frames(&data, now) {
+            Event::Data(data) if self.error.is_none() => match self.on_frames(from, &data, now) {
                 Ok(e) => eliciting = e,
                 Err(Violation(what)) => {
                     self.end(ConnectionError::Protocol(what), Some(VIOLATION));
@@ -712,21 +755,39 @@ impl Connection {
             oldest.map(|p| self.receiving.remove(&p));
         }
         let r = self.receiving.entry(received.path).or_default();
-        r.on_packet(received.number, eliciting, now);
+        r.on_packet(from, received.number, eliciting, now);
         r.trim();
-        self.path.on_received(now);
+        if eliciting
+            && self.peer_uses.replace(from) == Some(self.path.remote)
+            && from != self.path.remote
+            && self.error.is_none()
+        {
+            // The peer has changed its path, maybe because the one in use here is broken.
+            self.controls.insert(Control::Ping);
+        }
+        self.on_arrival(from, now);
         signal
     }
 
     /// Returns whether there was anything that needs an acknowledgement.
-    fn on_frames(&mut self, data: &[u8], now: Time) -> Result<bool, Violation> {
+    fn on_frames(&mut self, from: Remote, data: &[u8], now: Time) -> Result<bool, Violation> {
         let mut r = frame::Reader(data);
         let mut eliciting = false;
         while !r.0.is_empty() {
             let frame = Frame::decode(&mut r)?;
-            eliciting |= !matches!(frame, Frame::Ack(_));
+            eliciting |=
+                !matches!(frame, Frame::Ack(_) | Frame::Challenge { .. } | Frame::Answer(_));
             match frame {
                 Frame::Ping => {}
+                Frame::Candidates(data) => self.on_candidates(data, now)?,
+                Frame::Challenge { token, .. } => {
+                    self.on_challenge(from, token);
+                }
+                Frame::Answer(token) => {
+                    if let Some(rtt) = self.prober.on_answer(from, token, now) {
+                        self.on_path_works(from, rtt, now);
+                    }
+                }
                 Frame::Ack(ack) => self.on_ack(&ack, now)?,
                 Frame::Stream { id, offset, data, fin } => {
                     self.on_stream_data(id, offset, data, fin)?;
@@ -848,14 +909,15 @@ impl Connection {
     }
 
     fn on_ack(&mut self, ack: &Ack, now: Time) -> Result<(), Violation> {
-        // Acknowledgements for earlier paths no longer matter.
-        if ack.path != u64::from(self.path.id.get()) {
+        let is_meant = |p: &&mut Path| ack.path == u64::from(p.id.get());
+        let Some(path) = [&mut self.path].into_iter().chain(&mut self.spare).find(is_meant) else {
+            // Acknowledgements for earlier paths no longer matter.
             return Ok(());
-        }
-        if self.session.next_number(self.path.id).is_none_or(|next| ack.ranges[0].end > next) {
+        };
+        if self.session.next_number(path.id).is_none_or(|next| ack.ranges[0].end > next) {
             return Err(Violation("acknowledged a packet that was never sent"));
         }
-        let outcome = self.path.on_ack(ack, now);
+        let outcome = path.on_ack(ack, now);
         self.process(outcome);
         Ok(())
     }
@@ -918,28 +980,62 @@ impl Connection {
 
     // Sending
 
-    /// Packets sent before now are lost, because the connection to the relay or peer
-    /// was interrupted. Sends them again without delay.
-    pub fn on_interrupted(&mut self, now: Time) {
-        let outcome = self.path.on_interrupted(now);
-        self.process(outcome);
-        self.controls.insert(Control::Ping);
+    /// Packets sent to some remotes before now are lost, because the connection to the
+    /// relay or peer was interrupted. Sends them again without delay.
+    pub fn on_interrupted(&mut self, affected: impl Fn(&Remote) -> bool, now: Time) {
+        if affected(&self.path.remote) {
+            let outcome = self.path.on_interrupted(now);
+            self.process(outcome);
+            self.controls.insert(Control::Ping);
+        }
+        for i in 0..self.spare.len() {
+            if affected(&self.spare[i].remote) {
+                let outcome = self.spare[i].on_interrupted(now);
+                self.process(outcome);
+            }
+        }
     }
 
-    /// Next packet to send. Call until it returns `None`, after every change and at
-    /// [`next_wakeup`](Self::next_wakeup).
-    pub fn poll(&mut self, now: Time) -> Option<Vec<u8>> {
+    /// Next packet to send, and where to. Call until it returns `None`, after every change
+    /// and at [`next_wakeup`](Self::next_wakeup). `is_free` tells whether a link can take
+    /// packets.
+    pub fn poll(
+        &mut self,
+        now: Time,
+        is_free: &dyn Fn(&Remote) -> bool,
+    ) -> Option<(Remote, Vec<u8>)> {
         self.paced_until = None;
+        self.blocked = !is_free(&self.path.remote);
         if self.error.is_none() {
             self.on_timers(now);
+            self.blocked = !is_free(&self.path.remote);
+            if let Some((to, payload)) = self.next_probe(now) {
+                return self.seal_probe(to, &payload, now);
+            }
         }
+        if self.blocked {
+            return None;
+        }
+        let (to, packet) = self.next_packet(now)?;
+        Some((to, self.count(packet)))
+    }
+
+    /// Whether [`poll`](Self::poll) should be called again when links are free.
+    pub fn is_blocked(&self) -> bool {
+        self.blocked
+    }
+
+    fn next_packet(&mut self, now: Time) -> Option<(Remote, Vec<u8>)> {
         match self.session.poll(self.path.id, now) {
-            Ok(Some(packet)) => return Some(self.count(packet)),
+            Ok(Some(packet)) => return Some((self.path.remote, packet)),
             Ok(None) => {}
             Err(_) => self.end(ConnectionError::Expired, None),
         }
         if self.error.is_some() {
             return None;
+        }
+        if let Some((path, to, payload)) = self.next_ack_elsewhere(now) {
+            return self.session.seal(path, &payload, now).ok().map(|p| (to, p));
         }
         let (payload, content) = self.next_payload(now)?;
         let number = self.session.next_number(self.path.id)?;
@@ -954,7 +1050,7 @@ impl Connection {
             self.path.on_sent(number, packet.len(), content, now);
             self.last_activity = now;
         }
-        Some(self.count(packet))
+        Some((self.path.remote, packet))
     }
 
     fn count(&mut self, packet: Vec<u8>) -> Vec<u8> {
@@ -974,9 +1070,10 @@ impl Connection {
             self.last_activity = now;
             self.controls.insert(Control::Ping);
         }
-        let outcome = self.path.on_timeout(now);
-        self.process(outcome);
+        self.on_path_timers(now);
     }
+
+    // Packets
 
     /// Builds the content of a packet, and what to remember about it if it needs an
     /// acknowledgement.
@@ -1025,6 +1122,13 @@ impl Connection {
             && let Some(c) = self.controls.pop_first()
         {
             let frame = match c {
+                Control::Candidates => {
+                    if out.len() + 3 + self.candidates.len() > MAX_PAYLOAD {
+                        self.controls.insert(c);
+                        return;
+                    }
+                    Frame::Candidates(&self.candidates)
+                }
                 Control::Ping => Frame::Ping,
                 Control::MaxData => {
                     self.max_data_received = self.data_consumed + self.settings.connection_window;
@@ -1121,10 +1225,24 @@ impl Connection {
     }
 
     /// When to call [`poll`](Self::poll) next.
-    pub fn next_wakeup(&self) -> Option<Time> {
+    pub fn next_wakeup(&self, now: Time) -> Option<Time> {
         let session = self.session.next_wakeup();
         if self.error.is_some() {
             return session;
+        }
+        let probes = match self.answers.is_empty() {
+            true => self.prober.next_wakeup(|r| self.is_wanted(r, now)),
+            false => Some(Time::ZERO),
+        };
+        let tcp = self.tcp.iter().map(|t| t.next).min().filter(|_| self.wants_tcp());
+        let always = (self.spare.iter().filter_map(Path::next_timeout))
+            .chain(probes)
+            .chain(tcp)
+            .chain([self.last_received + self.idle_timeout])
+            .chain([self.last_activity + self.settings.keep_alive]);
+        let timeout = self.path.next_timeout();
+        if self.blocked {
+            return always.chain(timeout.filter(|_| self.fallback(now).is_some())).min();
         }
         let wants =
             !self.controls.is_empty() || !self.datagrams_out.is_empty() || !self.ready.is_empty();
@@ -1133,11 +1251,10 @@ impl Connection {
             .values()
             .filter_map(Receiving::ack_at)
             .chain(session)
-            .chain(self.path.next_timeout())
+            .chain(timeout)
             .chain(self.paced_until)
             .chain(send_now.then_some(Time::ZERO))
-            .chain([self.last_received + self.idle_timeout])
-            .chain([self.last_activity + self.settings.keep_alive])
+            .chain(always)
             .min()
     }
 }

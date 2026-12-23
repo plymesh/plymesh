@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use plymesh_proto::attempt::Attempt;
 use plymesh_proto::carrier::Remote;
-use plymesh_proto::control::{self, Document, FromRelay, Refusal, ToRelay, close, split};
+use plymesh_proto::control::{
+    self, Candidate, Document, FromRelay, Refusal, ToRelay, Transport, close, split,
+};
 use plymesh_proto::handshake::{Config, Purpose};
 use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::session::{Event, PathId, Session, destination};
@@ -52,6 +54,8 @@ pub enum Change {
     /// Registered. Connections through this relay can continue.
     Online,
     Offline,
+    /// The relay sees this node at another address than before.
+    Observed,
     Refused,
     /// A node that was looked up is connected to the relay.
     Found {
@@ -80,6 +84,8 @@ struct Online {
     /// Without an answer.
     pings: u32,
     announced: bool,
+    /// This node's address as the relay sees it.
+    observed: Option<Candidate>,
 }
 
 enum State {
@@ -142,6 +148,13 @@ impl Relay {
             State::Online(o) if o.announced => Some(o.remote),
             _ => None,
         }
+    }
+
+    /// Where packets from this node's UDP socket seem to come from.
+    pub fn observed(&self) -> Option<SocketAddr> {
+        let State::Online(o) = &self.state else { return None };
+        let udp = |c: &Candidate| c.transport == Transport::Udp && o.remote.is_udp();
+        o.observed.filter(udp).map(|c| c.addr)
     }
 
     pub fn is_online(&self) -> bool {
@@ -249,6 +262,7 @@ impl Relay {
             next_ping: now + PING_INTERVAL,
             pings: 0,
             announced: false,
+            observed: None,
         }));
     }
 
@@ -343,11 +357,12 @@ impl Relay {
     fn on_message(&mut self, msg: FromRelay, now: Time) {
         let State::Online(o) = &mut self.state else { return };
         match msg {
-            FromRelay::Registered { request, address, .. } => {
+            FromRelay::Registered { request, address, observed, .. } => {
                 let waiting = |r: &&mut Registration| r.request == request && r.due.is_some();
                 let Some(r) = self.registrations.iter_mut().find(waiting) else { return };
                 (r.due, r.address, r.refused) = (None, Some(address), None);
                 self.failures = 0;
+                o.observed = Some(observed);
                 if !o.announced {
                     o.announced = true;
                     self.changes.push_back(Change::Online);
@@ -383,7 +398,12 @@ impl Relay {
                 }
             }
             FromRelay::Ping { nonce } => self.send(&ToRelay::Pong { nonce }, now),
-            FromRelay::Accepted { .. } | FromRelay::Pong { .. } => {}
+            FromRelay::Pong { observed, .. } => {
+                if o.announced && o.observed.replace(observed) != Some(observed) {
+                    self.changes.push_back(Change::Observed);
+                }
+            }
+            FromRelay::Accepted { .. } => {}
         }
     }
 

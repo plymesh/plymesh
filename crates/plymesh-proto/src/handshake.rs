@@ -375,8 +375,8 @@ impl Handshake {
     }
 }
 
-/// Never zero, which some fields reserve for "unknown".
-pub(crate) fn random_u64() -> Result<u64, Error> {
+/// A number nobody can predict. Never zero, which some fields reserve for "unknown".
+pub fn random_u64() -> Result<u64, Error> {
     let mut b = [0; 8];
     fill(&mut b)?;
     Ok(u64::from_be_bytes(b).max(1))

@@ -12,6 +12,7 @@ mod engine;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing;
+mod interfaces;
 mod lookup;
 mod relay;
 mod stream;

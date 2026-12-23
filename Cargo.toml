@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 aws-lc-rs = "1.20"
+if-addrs = "0.16"
 plymesh = { path = "crates/plymesh", version = "0.0.0" }
 plymesh-proto = { path = "crates/plymesh-proto", version = "0.0.0" }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }

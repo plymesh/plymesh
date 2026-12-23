@@ -281,3 +281,43 @@ async fn bad_settings_are_reported() {
     let used = endpoint();
     assert!(Endpoint::builder().bind(used.local_addrs()[0]).start().is_err());
 }
+
+#[tokio::test]
+async fn tcp_works_without_udp() {
+    let listening =
+        Endpoint::builder().protocol(PROTOCOL).listen_tcp("127.0.0.1:0".parse().unwrap());
+    let b = listening.start().unwrap();
+    let [tcp] = b.addr().tcp.into_iter().collect::<Vec<_>>()[..] else { panic!("no address") };
+    let a = endpoint();
+    let ab = a.connect(NodeAddr::new(b.node_id()).with_tcp(tcp), PROTOCOL).await.unwrap();
+    assert_eq!(ab.route(), Route::DirectTcp(tcp));
+    let ba = b.accept().await.unwrap();
+    let sending = tokio::spawn(async move {
+        let (mut send, _recv) = ab.open_bi().await.unwrap();
+        send.write_all(&vec![5; 20_000_000]).await.unwrap();
+        send.finish().unwrap();
+        send.delivered().await.unwrap();
+    });
+    let (_send, mut recv) = ba.accept_bi().await.unwrap();
+    let mut data = Vec::new();
+    timeout(LIMIT, recv.read_to_end(&mut data)).await.unwrap().unwrap();
+    assert!(data == vec![5; 20_000_000]);
+    sending.await.unwrap();
+}
+
+/// By default nodes know their addresses in the local network.
+#[tokio::test]
+async fn addresses_are_found() {
+    let b = Endpoint::builder().protocol(PROTOCOL).start().unwrap();
+    let addr = b.addr();
+    if addr.direct.is_empty() {
+        // This computer has no network.
+        return;
+    }
+    let port = b.local_addrs()[0].port();
+    assert!(addr.direct.iter().all(|a| !a.ip().is_unspecified() && !a.ip().is_loopback()));
+    assert!(addr.direct.iter().any(|a| a.port() == port));
+    assert_eq!(addr.to_string().parse(), Ok(addr.clone()));
+    let a = Endpoint::builder().start().unwrap();
+    timeout(LIMIT, a.connect(addr, PROTOCOL)).await.unwrap().unwrap();
+}

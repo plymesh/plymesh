@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
 
-use plymesh_proto::attempt::{self, Attempt, AttemptId};
+use plymesh_proto::attempt::{self, AttemptId};
 use plymesh_proto::carrier::Remote;
-use plymesh_proto::control::Refusal;
+use plymesh_proto::control::{Candidate, Candidates, Refusal, Transport};
 use plymesh_proto::handshake::{self, Decision, Established, Purpose};
 use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::listener::{Limits, Listener, reset};
@@ -18,14 +18,14 @@ use plymesh_proto::simultaneous::{Action, Actions, GRACE, Resolver};
 use plymesh_proto::{Error, Relayed, Time};
 
 use crate::addr::{Access, NodeAddr, RelayAddr};
-use crate::relay::{Change, Relay, Task};
+use crate::relay::{self, Change, Relay};
 use crate::transport::{Connection, Settings, Wakers};
+use dial::Dial;
+
+mod dial;
 
 /// How long to try connecting to a node.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Time for each way of reaching a node before the next one is tried. It gets longer
-/// with every try, for slow connections.
-const ROUTE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Closed connections stay for this long, to repeat the notice if it got lost.
 const LINGER: Duration = Duration::from_secs(3);
 /// Connections that are no longer used stay for at most this long to deliver what was
@@ -33,6 +33,12 @@ const LINGER: Duration = Duration::from_secs(3);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections that wait for [`Engine::accept`].
 const MAX_INCOMING: usize = 256;
+/// TCP connections with other nodes.
+const MAX_LINKS: usize = 1024;
+const MAX_LINKS_PER_SOURCE: usize = 32;
+/// Time for making use of one.
+const LINK_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_CANDIDATES: usize = 32;
 /// Relays of other nodes are left if they were not needed for between one and two of
 /// these.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -88,7 +94,10 @@ impl std::error::Error for ConnectError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Route {
+    /// Over UDP to this address.
     Direct(SocketAddr),
+    /// Over TCP.
+    DirectTcp(SocketAddr),
     /// Through the relay with this ID.
     Relay(NodeId),
 }
@@ -102,6 +111,8 @@ pub struct Options {
     pub protocols: Vec<Vec<u8>>,
     pub filter: Filter,
     pub relays: Vec<(RelayAddr, Vec<Access>)>,
+    /// Never use or reveal addresses of nodes.
+    pub relay_only: bool,
     pub settings: Settings,
 }
 
@@ -121,42 +132,30 @@ struct Entry {
     /// Waits in the queue for sending.
     queued: bool,
     timer: Option<Time>,
+    /// Relays where the peer may be found, for the case that the direct path fails.
+    seeking: Vec<u64>,
 }
 
-/// Connecting to a node on behalf of the application.
-struct Dial {
-    addr: NodeAddr,
-    relays: Vec<u64>,
-    deadline: Time,
-    current: Option<Current>,
-    tries: u32,
-    /// Found by asking the relays.
-    routes: VecDeque<Remote>,
-    direct: VecDeque<SocketAddr>,
-    /// Do not start an attempt before, and none to a direct address.
-    not_before: Time,
-    direct_at: Time,
-    waiting: Wakers,
-}
-
-struct Current {
-    remote: Remote,
-    attempt: Attempt,
-    /// When to try another way if there is one.
-    until: Time,
-}
-
-impl Dial {
-    fn next_wakeup(&self) -> Time {
-        let direct = (!self.direct.is_empty()).then_some(self.direct_at);
-        let next = if self.routes.is_empty() { direct } else { Some(self.not_before) };
-        let next = next.map(|at| at.max(self.not_before));
-        let at = match &self.current {
-            Some(c) => c.attempt.next_wakeup().min(next.map_or(Time::MAX, |at| at.max(c.until))),
-            None => next.unwrap_or(Time::MAX),
-        };
-        at.min(self.deadline)
+impl Entry {
+    fn seeks_relay(&self) -> bool {
+        !self.seeking.is_empty() && self.conn.error().is_none()
     }
+}
+
+/// Something only the I/O layer can do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Task {
+    /// Find the IP addresses of a relay's host names.
+    Resolve(u64),
+    ConnectTcp(Owner, SocketAddr),
+}
+
+/// What a TCP connection is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    Relay(u64),
+    Dial(Key),
+    Connection(ConnectionId),
 }
 
 #[derive(Default)]
@@ -193,6 +192,7 @@ type Resolvers = Arc<Mutex<HashMap<Key, Resolver>>>;
 pub struct Engine {
     key: Arc<SecretKey>,
     settings: Settings,
+    relay_only: bool,
     listener: Option<Listener>,
     resolvers: Resolvers,
     relays: BTreeMap<u64, Home>,
@@ -211,6 +211,13 @@ pub struct Engine {
     accepting: Wakers,
     watching_relays: Wakers,
     outgoing: VecDeque<(Remote, Vec<u8>)>,
+    tasks: VecDeque<Task>,
+    /// TCP connections with other nodes, and when they were made.
+    links: HashMap<Remote, Time>,
+    unused: Vec<Remote>,
+    /// Addresses of this node, without and with those that relays see.
+    local: Vec<Candidate>,
+    candidates: Candidates,
     /// Start of the current second, and notices sent in it.
     resets: (Time, u32),
     closed: bool,
@@ -246,6 +253,7 @@ impl Engine {
         let mut engine = Self {
             key,
             settings: options.settings,
+            relay_only: options.relay_only,
             listener,
             resolvers,
             relays: BTreeMap::new(),
@@ -262,6 +270,11 @@ impl Engine {
             accepting: Wakers::default(),
             watching_relays: Wakers::default(),
             outgoing: VecDeque::new(),
+            tasks: VecDeque::new(),
+            links: HashMap::new(),
+            unused: Vec::new(),
+            local: Vec::new(),
+            candidates: Candidates { revision: 0, list: Vec::new() },
             resets: (now, 0),
             closed: false,
         };
@@ -325,8 +338,15 @@ impl Engine {
         self.watching_relays.add(waker);
     }
 
-    pub fn next_task(&mut self) -> Option<(u64, Task)> {
-        self.relays.iter_mut().find_map(|(i, h)| Some((*i, h.relay.next_task()?)))
+    pub fn next_task(&mut self) -> Option<Task> {
+        self.tasks.pop_front().or_else(|| {
+            self.relays.iter_mut().find_map(|(i, h)| {
+                Some(match h.relay.next_task()? {
+                    relay::Task::Resolve => Task::Resolve(*i),
+                    relay::Task::ConnectTcp(a) => Task::ConnectTcp(Owner::Relay(*i), a),
+                })
+            })
+        })
     }
 
     pub fn on_resolved(&mut self, relay: u64, addrs: Vec<SocketAddr>, now: Time) {
@@ -336,20 +356,119 @@ impl Engine {
     }
 
     /// Returns whether the connection is still needed.
-    pub fn on_tcp_connected(&mut self, relay: u64, remote: Remote, now: Time) -> bool {
-        let Some(h) = self.relays.get_mut(&relay) else { return false };
-        h.relay.on_tcp_connected(remote, now);
-        true
+    pub fn on_tcp_connected(&mut self, owner: Owner, remote: Remote, now: Time) -> bool {
+        let used = match owner {
+            Owner::Relay(relay) => {
+                let Some(h) = self.relays.get_mut(&relay) else { return false };
+                h.relay.on_tcp_connected(remote, now);
+                return true;
+            }
+            Owner::Dial(key) => self.on_dial_connected(&key, remote, now),
+            Owner::Connection(id) => self.with(id, |c| c.add_remote(remote, now)).is_some(),
+        };
+        if used {
+            self.links.insert(remote, now);
+        }
+        used
+    }
+
+    /// Somebody has made a TCP connection to this node. Returns whether to keep it.
+    pub fn on_tcp_accepted(&mut self, remote: Remote, now: Time) -> bool {
+        let same = self.links.keys().filter(|r| r.group() == remote.group()).count();
+        let accept = !self.closed && self.links.len() < MAX_LINKS && same < MAX_LINKS_PER_SOURCE;
+        if accept {
+            self.links.insert(remote, now);
+        }
+        accept
+    }
+
+    fn connect_tcp(&mut self, owner: Owner, addr: SocketAddr) {
+        self.tasks.push_back(Task::ConnectTcp(owner, addr));
     }
 
     pub fn on_disconnected(&mut self, remote: &Remote, now: Time) {
+        if self.links.remove(remote).is_some() {
+            self.unused.retain(|r| r != remote);
+            self.on_dial_disconnected(remote, now);
+            for id in self.connections.keys().copied().collect::<Vec<_>>() {
+                self.with(id, |c| c.on_disconnected(remote, now));
+            }
+            return;
+        }
         self.relays.values_mut().for_each(|h| h.relay.on_disconnected(remote, now));
         self.on_relay_changes(now);
     }
 
     /// TCP connections to close.
     pub fn take_unused(&mut self) -> Vec<Remote> {
-        self.relays.values_mut().flat_map(|h| h.relay.take_unused()).collect()
+        let relays = self.relays.values_mut().flat_map(|h| h.relay.take_unused());
+        relays.chain(self.unused.drain(..)).collect()
+    }
+
+    /// Closes TCP connections with other nodes that serve no purpose.
+    fn drop_unused_links(&mut self, now: Time) {
+        let mut old: HashSet<_> = self
+            .links
+            .iter()
+            .filter(|(_, at)| now >= **at + LINK_TIMEOUT)
+            .map(|(r, _)| *r)
+            .collect();
+        let connections = self.connections.values().filter(|e| e.conn.error().is_none());
+        for r in connections.flat_map(|e| e.conn.remotes()) {
+            old.remove(&r);
+        }
+        for r in old {
+            self.links.remove(&r);
+            self.unused.push(r);
+            self.on_dial_disconnected(&r, now);
+        }
+    }
+
+    // Addresses
+
+    /// Sets the addresses at which this node might be reachable without help.
+    pub fn set_local(&mut self, local: Vec<Candidate>, now: Time) {
+        if local != self.local {
+            self.local = local;
+            // The way to the relays may have changed, too.
+            self.relays.values_mut().for_each(|h| h.relay.check(now));
+            self.update_candidates(now);
+        }
+    }
+
+    /// Tells all peers if the addresses of this node have changed.
+    fn update_candidates(&mut self, now: Time) {
+        let observed = self.relays.values().filter_map(|h| h.relay.observed());
+        let observed = observed.map(|addr| Candidate { transport: Transport::Udp, addr });
+        let mut list = Vec::new();
+        for c in self.local.iter().copied().chain(observed) {
+            if !list.contains(&c) && list.len() < MAX_CANDIDATES {
+                list.push(c);
+            }
+        }
+        if list != self.candidates.list && !self.relay_only {
+            self.candidates.list = list;
+            self.candidates.revision += 1;
+            let Ok(encoded) = self.candidates.encode() else { return };
+            let active = self.connections.iter().filter(|(_, e)| e.active).map(|(id, _)| *id);
+            for id in active.collect::<Vec<_>>() {
+                self.with(id, |c| c.set_candidates(&encoded, now));
+            }
+        }
+    }
+
+    /// Everything others need to reach this node now.
+    pub fn addr(&self) -> NodeAddr {
+        let mut addr = NodeAddr::new(self.node_id());
+        addr.relays.extend(self.online_relays());
+        for c in &self.candidates.list {
+            match c.transport {
+                Transport::Udp => addr.direct.insert(c.addr),
+                Transport::Tcp => addr.tcp.insert(c.addr),
+                _ => false,
+            };
+        }
+        addr
     }
 
     fn on_relay_changes(&mut self, now: Time) {
@@ -363,25 +482,35 @@ impl Engine {
             match change {
                 Change::Online => {
                     // Whatever was on its way through this relay is lost.
-                    let through = |e: &Entry| relay_of(&e.conn.remote()) == Some(relay);
-                    let affected = self.connections.iter_mut().filter(|(_, e)| through(e));
-                    let affected: Vec<_> = affected
-                        .map(|(id, e)| {
-                            e.conn.on_interrupted(now);
-                            *id
-                        })
-                        .collect();
-                    affected.into_iter().for_each(|id| self.touch(id));
+                    let through = |r: &Remote| relay_of(r) == Some(relay);
+                    for id in self.connections.keys().copied().collect::<Vec<_>>() {
+                        self.with(id, |c| c.on_interrupted(through, now));
+                    }
+                    self.update_candidates(now);
                 }
                 Change::Offline => {}
+                Change::Observed => self.update_candidates(now),
                 Change::Refused => self.end_refused(now),
                 Change::Found { node, local, peer } => {
                     let route = Remote::Relayed { relay, local, peer };
                     for (key, p) in &mut self.peers {
                         if let Some(d) = p.dial.as_mut().filter(|_| key.0 == node) {
-                            d.routes.push_back(route);
+                            d.add_route(route, now);
                             self.peers_due = Some(Time::ZERO);
                         }
+                    }
+                    let seeking = |e: &Entry| e.key.0 == node && e.seeking.contains(&relay);
+                    let ids: Vec<_> = self
+                        .connections
+                        .iter()
+                        .filter(|(_, e)| seeking(e))
+                        .map(|(i, _)| *i)
+                        .collect();
+                    for id in ids {
+                        if let Some(e) = self.connections.get_mut(&id) {
+                            e.seeking.clear();
+                        }
+                        self.with(id, |c| c.add_remote(route, now));
                     }
                 }
             }
@@ -391,28 +520,16 @@ impl Engine {
         }
     }
 
-    /// Does not wait for nodes that can only be reached through relays that refuse access.
-    fn end_refused(&mut self, now: Time) {
-        let mut refused = Vec::new();
-        for (key, p) in &mut self.peers {
-            let Some(d) = p.dial.as_ref().filter(|d| d.addr.direct.is_empty()) else { continue };
-            let mut all = d.relays.iter().map(|i| self.relays.get(i)?.relay.refusal());
-            if let Some(Some(first)) = all.next()
-                && all.all(|r| r.is_some())
-            {
-                p.error = Some(ConnectError::RelayRefused(first));
-                refused.push(key.clone());
-            }
-        }
-        refused.iter().for_each(|key| self.end_dial(key, now));
-    }
-
     /// Forgets what is no longer needed.
     fn sweep(&mut self, now: Time) {
         self.next_sweep = now + SWEEP_INTERVAL;
+        self.drop_unused_links(now);
         for e in self.connections.values() {
-            if let Some(h) = relay_of(&e.conn.remote()).and_then(|i| self.relays.get_mut(&i)) {
-                h.used = true;
+            let seeking = e.seeking.iter().filter(|_| e.seeks_relay()).copied();
+            for i in e.conn.remotes().filter_map(|r| relay_of(&r)).chain(seeking) {
+                if let Some(h) = self.relays.get_mut(&i) {
+                    h.used = true;
+                }
             }
         }
         for i in self.peers.values().filter_map(|p| p.dial.as_ref()).flat_map(|d| &d.relays) {
@@ -435,71 +552,6 @@ impl Engine {
     }
 
     // Connecting
-
-    /// Starts connecting unless a connection exists or is being made. Then call
-    /// [`poll_connect`](Self::poll_connect), and [`cancel_connect`](Self::cancel_connect)
-    /// if the result is no longer needed.
-    pub fn connect(
-        &mut self,
-        mut addr: NodeAddr,
-        protocol: &[u8],
-        now: Time,
-    ) -> Result<(), ConnectError> {
-        if self.closed {
-            return Err(ConnectError::Closed);
-        }
-        if addr.node == self.node_id() {
-            return Err(ConnectError::OwnAddress);
-        }
-        if protocol.is_empty() || protocol.len() > 255 {
-            return Err(ConnectError::InvalidProtocol);
-        }
-        let key = (addr.node, protocol.to_vec());
-        self.drop_ended(&key);
-        if let Some(id) = self.active(&key)
-            && let Some(e) = self.connections.get_mut(&id)
-        {
-            // It was about to be closed.
-            e.released = None;
-        }
-        if self.active(&key).is_some() || self.peers.get(&key).is_some_and(|p| p.dial.is_some()) {
-            self.peers.entry(key).or_default().connecting += 1;
-            return Ok(());
-        }
-        if addr.relays.is_empty() && addr.direct.is_empty() {
-            // Others use the same relays, as a rule.
-            addr.relays.extend(self.relays.values().filter(|h| h.own).map(|h| h.addr.clone()));
-        }
-        if addr.relays.is_empty() && addr.direct.is_empty() {
-            return Err(ConnectError::NoAddress);
-        }
-        let mut relays = Vec::new();
-        for r in addr.relays.clone() {
-            if let Ok(i) = self.add_relay(r, vec![Access::Listed], false, now) {
-                self.find(i, addr.node, now);
-                relays.push(i);
-            }
-        }
-        let dial = Dial {
-            direct: addr.direct.iter().copied().collect(),
-            direct_at: if relays.is_empty() { now } else { now + ROUTE_TIMEOUT },
-            addr,
-            relays,
-            deadline: now + CONNECT_TIMEOUT,
-            current: None,
-            tries: 0,
-            routes: VecDeque::new(),
-            not_before: now,
-            waiting: Wakers::default(),
-        };
-        let p = self.peers.entry(key.clone()).or_default();
-        p.dial = Some(dial);
-        p.error = None;
-        p.connecting += 1;
-        self.watch_peer(key);
-        self.end_refused(now);
-        Ok(())
-    }
 
     /// A connection that just ended does not prevent a new one.
     fn drop_ended(&mut self, key: &Key) {
@@ -561,45 +613,6 @@ impl Engine {
         }
     }
 
-    /// The application gave up waiting.
-    pub fn cancel_connect(&mut self, node: NodeId, protocol: &[u8], now: Time) {
-        let key = (node, protocol.to_vec());
-        self.on_connect_done(&key);
-        if self.peers.get(&key).is_none_or(|p| p.connecting > 0) {
-            return;
-        }
-        self.end_dial(&key, now);
-        if let Some(id) = self.active(&key)
-            && !self.incoming.contains(&id)
-            && self.connections.get(&id).is_some_and(|e| e.handles == 0)
-        {
-            // It was made just now, and nobody will ever use it.
-            self.with(id, |c| c.close(UNUSED));
-        }
-        self.forget_if_unused(&key);
-    }
-
-    fn end_dial(&mut self, key: &Key, now: Time) {
-        let Some(mut d) = self.peers.get_mut(key).and_then(|p| p.dial.take()) else { return };
-        self.stop_search(&d.relays, key);
-        if let Some(c) = d.current {
-            self.resolve(key, |r| r.on_failed(c.attempt.id()), now);
-        }
-        d.waiting.wake();
-    }
-
-    /// Other protocols may still be searching for the same node.
-    fn stop_search(&mut self, relays: &[u64], key: &Key) {
-        if self.peers.iter().any(|(k, p)| k.0 == key.0 && p.dial.is_some()) {
-            return;
-        }
-        for i in relays {
-            if let Some(h) = self.relays.get_mut(i) {
-                h.relay.forget(&key.0);
-            }
-        }
-    }
-
     /// The next connection that a peer started.
     pub fn accept(&mut self, waker: &Waker) -> Option<Result<ConnectionId, ConnectError>> {
         while let Some(id) = self.incoming.pop_front() {
@@ -638,6 +651,7 @@ impl Engine {
             quiet_at: None,
             queued: false,
             timer: None,
+            seeking: Vec::new(),
         };
         self.connections.insert(id, entry);
         self.peers.entry(key).or_default().connections.insert(attempt, id);
@@ -666,22 +680,27 @@ impl Engine {
             }
             self.touch(id);
         }
-        self.on_resolved_peer(key);
+        self.on_resolved_peer(key, now);
     }
 
     /// Tells the application if there is now a connection to use.
-    fn on_resolved_peer(&mut self, key: &Key) {
+    fn on_resolved_peer(&mut self, key: &Key, now: Time) {
         let Some(id) = self.active(key) else { return };
         let Some(e) = self.connections.get_mut(&id) else { return };
         if std::mem::replace(&mut e.active, true) {
             return;
         }
+        if self.candidates.revision > 0
+            && let Ok(encoded) = self.candidates.encode()
+        {
+            e.conn.set_candidates(&encoded, now);
+            self.touch(id);
+        }
         if let Some(mut d) = self.peers.get_mut(key).and_then(|p| p.dial.take()) {
             d.waiting.wake();
             self.stop_search(&d.relays, key);
         } else if self.incoming.len() >= MAX_INCOMING {
-            e.conn.close(TOO_MANY);
-            self.touch(id);
+            self.with(id, |c| c.close(TOO_MANY));
         } else {
             self.incoming.push_back(id);
             self.accepting.wake();
@@ -708,66 +727,6 @@ impl Engine {
         }
         let peers = self.peer_timers.iter().filter_map(|key| self.peers.get(key));
         self.peers_due = peers.filter_map(Peer::next_wakeup).min();
-    }
-
-    fn on_dial_timers(&mut self, key: &Key, now: Time) {
-        let Some(d) = self.peers.get_mut(key).and_then(|p| p.dial.as_mut()) else { return };
-        if now >= d.deadline {
-            return self.end_dial(key, now);
-        }
-        let others = !d.routes.is_empty() || !d.direct.is_empty() && now >= d.direct_at;
-        let failed = d.current.take_if(|c| c.attempt.is_expired(now) || others && now >= c.until);
-        if let Some(c) = failed {
-            self.on_attempt_failed(key, c.attempt.id(), now);
-        }
-        self.start_attempt(key, now);
-        let Some(d) = self.peers.get_mut(key).and_then(|p| p.dial.as_mut()) else { return };
-        if let Some(c) = &mut d.current {
-            while let Some(p) = c.attempt.poll(now) {
-                self.outgoing.push_back((c.remote, p));
-            }
-        }
-    }
-
-    fn on_attempt_failed(&mut self, key: &Key, id: AttemptId, now: Time) {
-        self.resolve(key, |r| r.on_failed(id), now);
-        let Some(d) = self.peers.get_mut(key).and_then(|p| p.dial.as_mut()) else { return };
-        if d.routes.is_empty() && d.direct.is_empty() {
-            // Start over with everything that is known.
-            d.direct.extend(&d.addr.direct);
-            d.direct_at = now + GRACE;
-            d.not_before = now;
-            let relays = d.relays.clone();
-            relays.into_iter().for_each(|i| self.find(i, key.0, now));
-        }
-    }
-
-    /// Tries the next way of reaching a node if it is time.
-    fn start_attempt(&mut self, key: &Key, now: Time) {
-        let me = self.node_id();
-        let Some(d) = self.peers.get_mut(key).and_then(|p| p.dial.as_mut()) else { return };
-        let direct = !d.direct.is_empty() && now >= d.direct_at;
-        if d.current.is_some() || now < d.not_before || d.routes.is_empty() && !direct {
-            return;
-        }
-        let mut all = lock(&self.resolvers);
-        let resolver = all.entry(key.clone()).or_insert_with(|| Resolver::new(&me, &key.0));
-        if !resolver.is_idle() {
-            // The peer is connecting, too. See whether that works.
-            d.not_before = now + GRACE;
-            return;
-        }
-        let attempt =
-            config(&self.key, &key.1, &self.settings).and_then(|c| Attempt::connect(c, key.0, now));
-        let Ok(attempt) = attempt else {
-            d.not_before = now + GRACE;
-            return;
-        };
-        let next = d.routes.pop_front().or_else(|| d.direct.pop_front().map(Remote::Udp));
-        let Some(remote) = next else { return };
-        resolver.connect(attempt.id());
-        d.tries += 1;
-        d.current = Some(Current { remote, attempt, until: now + ROUTE_TIMEOUT * d.tries });
     }
 
     fn forget_if_unused(&mut self, key: &Key) {
@@ -808,24 +767,27 @@ impl Engine {
     }
 
     fn on_packet(&mut self, from: Remote, packet: &[u8], now: Time) {
+        if self.relay_only && relay_of(&from).is_none() {
+            return;
+        }
         if let Some(id) = destination(packet) {
             let Some(e) = self.connections.get_mut(&id) else {
                 return self.send_reset(from, packet, now);
             };
             e.quiet_at = relay_of(&from).map(|_| now + QUIET);
-            if let Some(signal) = e.conn.receive(packet, now) {
+            if let Some(signal) = e.conn.receive(from, packet, now) {
                 let (key, attempt) = (e.key.clone(), e.attempt);
                 self.resolve(&key, |r| r.on_signal(attempt, signal), now);
             }
             return self.touch(id);
         }
         // An answer to an attempt of ours?
-        let dialing = self.peer_timers.iter().find(|key| {
-            let dial = self.peers.get(key).and_then(|p| p.dial.as_ref());
-            dial.and_then(|d| d.current.as_ref()).is_some_and(|c| c.remote == from)
-        });
-        if let Some(key) = dialing.cloned() {
-            self.on_dial_packet(&key, packet, now);
+        let dialing = |key: &&Key| {
+            let dial = self.peers.get(*key).and_then(|p| p.dial.as_ref());
+            dial.is_some_and(|d| d.uses(&from))
+        };
+        for key in self.peer_timers.iter().filter(dialing).cloned().collect::<Vec<_>>() {
+            self.on_dial_packet(&key, from, packet, now);
             self.watch_peer(key);
         }
         let mut all = self.connections.iter_mut();
@@ -842,33 +804,6 @@ impl Engine {
             p.grace = Some(now + GRACE);
             p.inbound.push((a.attempt, now + attempt::TIMEOUT * 6 / 5));
             self.watch_peer(key);
-        }
-    }
-
-    fn on_dial_packet(&mut self, key: &Key, packet: &[u8], now: Time) {
-        let Some(d) = self.peers.get_mut(key).and_then(|p| p.dial.as_mut()) else { return };
-        let Some(c) = &mut d.current else { return };
-        let (id, from) = (c.attempt.id(), c.remote);
-        match c.attempt.receive(packet, now) {
-            Ok(Some(e)) => {
-                // Confirms the last packets. If this gets lost, the peer repeats them
-                // for a while, without any effect.
-                while let Some(p) = c.attempt.poll(now) {
-                    self.outgoing.push_back((from, p));
-                }
-                d.current = None;
-                let standing = e.standing;
-                if self.on_established(key.clone(), id, from, e, now).is_some() {
-                    self.resolve(key, |r| r.on_completed(id, standing), now);
-                } else {
-                    self.on_attempt_failed(key, id, now);
-                }
-            }
-            Ok(None) => {}
-            Err(_) => {
-                d.current = None;
-                self.on_attempt_failed(key, id, now);
-            }
         }
     }
 
@@ -896,7 +831,8 @@ impl Engine {
         Some(match self.connections.get(&id)?.conn.remote() {
             // Relays stay while there are connections through them.
             Remote::Relayed { relay, .. } => Route::Relay(self.relays.get(&relay)?.addr.node),
-            Remote::Udp(addr) | Remote::Stream { addr, .. } => Route::Direct(addr),
+            Remote::Udp(addr) => Route::Direct(addr),
+            Remote::Stream { addr, .. } => Route::DirectTcp(addr),
         })
     }
 
@@ -1002,21 +938,21 @@ impl Engine {
         }
         while let Some(id) = self.ready.pop_front() {
             let Some(e) = self.connections.get_mut(&id) else { continue };
-            let remote = e.conn.remote();
-            let link = match relay_of(&remote) {
-                Some(i) => self.relays.get(&i).and_then(|h| h.relay.link()),
-                None => Some(remote),
+            let is_free = |remote: &Remote| {
+                let link = match relay_of(remote) {
+                    Some(i) => self.relays.get(&i).and_then(|h| h.relay.link()),
+                    None => Some(*remote),
+                };
+                link.is_none_or(|l| is_free(&l))
             };
-            if link.is_some_and(|l| !is_free(&l)) {
-                // Stays queued until the link is free.
-                self.blocked.push(id);
-                continue;
-            }
-            if let Some(p) = e.conn.poll(now) {
+            if let Some(p) = e.conn.poll(now, &is_free) {
                 self.ready.push_back(id);
-                return Some((remote, p));
+                return Some(p);
             }
             e.queued = false;
+            if e.conn.is_blocked() && !self.blocked.contains(&id) {
+                self.blocked.push(id);
+            }
             self.after_poll(id, now);
         }
         // A connection may have asked for a check of its relay.
@@ -1057,7 +993,10 @@ impl Engine {
         let open = e.conn.error().is_none();
         let flush = e.released.filter(|_| open).map(|at| at + FLUSH_TIMEOUT);
         let quiet = e.quiet_at.take_if(|at| now >= *at).is_some();
-        let mut wakeup = e.conn.next_wakeup().into_iter().chain(flush).chain(e.quiet_at).min();
+        while let Some(addr) = e.conn.next_tcp(now) {
+            self.tasks.push_back(Task::ConnectTcp(Owner::Connection(id), addr));
+        }
+        let mut wakeup = e.conn.next_wakeup(now).into_iter().chain(flush).chain(e.quiet_at).min();
         if (quiet || e.conn.is_suspicious())
             && let Some(h) = relay_of(&e.conn.remote()).and_then(|i| self.relays.get_mut(&i))
         {
@@ -1102,7 +1041,9 @@ impl Engine {
 
     /// Links that were busy may take packets again.
     pub fn on_link_free(&mut self) {
-        self.ready.extend(self.blocked.drain(..));
+        for id in std::mem::take(&mut self.blocked) {
+            self.touch(id);
+        }
     }
 
     pub fn next_wakeup(&self) -> Time {

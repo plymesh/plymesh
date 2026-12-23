@@ -31,7 +31,8 @@ fn relay_addr(relay: &Relay) -> RelayAddr {
 }
 
 fn endpoint(relay: RelayAddr, access: Access) -> Endpoint {
-    Endpoint::builder().protocol(PROTOCOL).relay(relay, access).start().unwrap()
+    let builder = Endpoint::builder().protocol(PROTOCOL).relay(relay, access);
+    builder.relay_only().start().unwrap()
 }
 
 async fn pair(relay: &RelayAddr) -> ([Endpoint; 2], [Connection; 2]) {
@@ -210,6 +211,29 @@ async fn members_find_each_other_but_not_other_networks() {
     }
     let hidden = first.connect(second.node_id(), PROTOCOL);
     assert!(timeout(Duration::from_secs(3), hidden).await.is_err());
+}
+
+/// The nodes only know each other's ID and find a direct path with the help of the relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_paths_are_found() {
+    let dir = TempDir::new();
+    let mut relay = Relay::start(&dir, NO_LIMIT);
+    let ends = [(); 2].map(|()| {
+        let builder = Endpoint::builder().protocol(PROTOCOL).relay(relay_addr(&relay), token());
+        builder.start().unwrap()
+    });
+    let ab = timeout(LIMIT, ends[0].connect(ends[1].node_id(), PROTOCOL)).await.unwrap().unwrap();
+    let ba = ends[1].accept().await.unwrap();
+    let direct = async {
+        while [&ab, &ba].iter().any(|c| !matches!(c.route(), Route::Direct(_))) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), direct).await.unwrap();
+    // The relay is no longer needed.
+    tokio::task::spawn_blocking(move || relay.stop()).await.unwrap();
+    transfer(&ab, &ba, 20_000_000).await;
+    transfer(&ba, &ab, 20_000_000).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

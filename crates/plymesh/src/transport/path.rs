@@ -36,6 +36,8 @@ pub enum Control {
     MaxStreamData(u64),
     Reset(u64),
     Stop(u64),
+    /// Last, because it needs much space.
+    Candidates,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +84,10 @@ pub struct Outcome {
 pub struct Path {
     pub id: PathId,
     pub remote: Remote,
+    /// The peer receives what is sent here, as far as is known.
+    pub usable: bool,
+    /// When something last arrived from there.
+    pub last_received: Time,
     pub rtt: Rtt,
     cubic: Cubic,
     pacer: Pacer,
@@ -116,6 +122,8 @@ impl Path {
         Self {
             id,
             remote,
+            usable: true,
+            last_received: now,
             rtt: Rtt::default(),
             cubic: Cubic::default(),
             pacer: Pacer::default(),
@@ -309,7 +317,9 @@ impl Path {
         }
         if self.loss_at.is_some() {
             self.detect_loss(now, &mut out);
-            return out;
+            if self.next_timeout().is_none_or(|at| now < at) {
+                return out;
+            }
         }
         self.probe_at = None;
         self.probed += 1;
@@ -320,6 +330,23 @@ impl Path {
         }
         out.lost.push(Content::Control(Control::Ping));
         out
+    }
+
+    /// Uses the path again after it was not needed for some time.
+    pub fn resume(&mut self) {
+        if self.sent.is_empty() {
+            (self.cubic, self.pacer) = Default::default();
+            (self.probed, self.probes, self.event) = (0, 0, None);
+        }
+    }
+
+    /// Like [`on_timeout`](Self::on_timeout) for a path that is no longer used. Does not
+    /// ask again, but gives up what is still on its way.
+    pub fn on_timeout_unused(&mut self, now: Time) -> Outcome {
+        match self.next_timeout() {
+            Some(at) if now >= at && self.loss_at.is_none() => self.on_interrupted(now),
+            _ => self.on_timeout(now),
+        }
     }
 
     /// The path was interrupted, and nothing more of what was sent will arrive. Some of it
@@ -334,6 +361,8 @@ impl Path {
             missing.pop_first();
         }
         *self = Self {
+            usable: self.usable,
+            last_received: self.last_received,
             rtt: self.rtt.clone(),
             lost_packets: self.lost_packets + newly_lost,
             event: Some(Event { start: now, before: None, missing: missing.len() }),
@@ -351,6 +380,8 @@ impl Path {
 #[derive(Debug, Default)]
 pub struct Receiving {
     ranges: RangeSet,
+    /// Where the newest packet came from.
+    from: Option<Remote>,
     newest_at: Time,
     /// Packets that ask for an acknowledgement, since the last one.
     unanswered: u32,
@@ -362,11 +393,12 @@ pub struct Receiving {
 const ACK_EVERY: u32 = 2;
 
 impl Receiving {
-    pub fn on_packet(&mut self, number: u64, eliciting: bool, now: Time) {
+    pub fn on_packet(&mut self, from: Remote, number: u64, eliciting: bool, now: Time) {
         self.last_used = now;
         let expected = self.ranges.iter().next_back().map_or(0, |r| r.end);
         if number >= expected {
             self.newest_at = now;
+            self.from = Some(from);
         }
         self.ranges.insert(number..number + 1);
         if !eliciting {
@@ -377,6 +409,10 @@ impl Receiving {
         let at_once = number != expected || self.unanswered >= ACK_EVERY;
         let at = if at_once { now } else { now + MAX_ACK_DELAY };
         self.ack_at = Some(self.ack_at.map_or(at, |old| old.min(at)));
+    }
+
+    pub fn from(&self) -> Option<Remote> {
+        self.from
     }
 
     pub fn ack_at(&self) -> Option<Time> {

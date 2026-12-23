@@ -155,7 +155,7 @@ impl Net {
         loop {
             let done = step(ends, self.now);
             for (i, end) in ends.iter_mut().enumerate() {
-                while let Some(p) = end.poll(self.now) {
+                while let Some((_, p)) = end.poll(self.now, &|_| true) {
                     assert!(p.len() <= plymesh_proto::MAX_PACKET);
                     self.send(i, p);
                 }
@@ -164,7 +164,7 @@ impl Net {
                 return Some(self.now - start);
             }
             let arrival = self.on_way.peek().map(|Reverse(e)| e.0);
-            let timer = ends.iter().filter_map(Connection::next_wakeup).min();
+            let timer = ends.iter().filter_map(|e| e.next_wakeup(self.now)).min();
             // Something due now would have been sent already.
             let timer = timer.map(|t| t.max(self.now + MS / 100));
             let next = arrival.into_iter().chain(timer).min()?;
@@ -177,7 +177,7 @@ impl Net {
                 && *at <= self.now
             {
                 let Reverse((_, _, to, packet)) = self.on_way.pop().unwrap();
-                ends[to].receive(&packet, self.now);
+                ends[to].receive(remote(), &packet, self.now);
             }
         }
     }
@@ -393,7 +393,7 @@ fn an_interruption_can_be_reported() {
     assert!(net.run(&mut ends, 20 * SECOND, |ends, _| t.step(ends)).is_none());
     assert!(ends[0].is_suspicious());
     net.down = false;
-    ends[0].on_interrupted(net.now);
+    ends[0].on_interrupted(|_| true, net.now);
     let took = net.run(&mut ends, 60 * SECOND, |ends, _| t.step(ends)).unwrap();
     assert!(took < 300 * MS, "{took:?}");
     assert!(!ends[0].is_suspicious());
@@ -482,7 +482,7 @@ fn data_from_before_an_interruption_is_recognized() {
     assert!(!ends[0].is_flushed());
     let before = ends[0].stats().sent_bytes;
     let now = net.now;
-    ends.iter_mut().for_each(|e| e.on_interrupted(now));
+    ends.iter_mut().for_each(|e| e.on_interrupted(|_| true, now));
     net.wait(&mut ends, 100 * MS);
     assert!(ends[0].is_flushed());
     let repeated = ends[0].stats().sent_bytes - before;
@@ -499,7 +499,7 @@ fn a_sign_of_life_ends_the_waiting() {
     ends[0].write(id, b"data", W).unwrap();
     net.wait(&mut ends, 8 * SECOND);
     // Until just after an attempt.
-    let next = ends[0].next_wakeup().unwrap() - net.now;
+    let next = ends[0].next_wakeup(net.now).unwrap() - net.now;
     net.wait(&mut ends, next + 10 * MS);
     net.down = false;
     ends[1].send_datagram(b"hello").unwrap();
@@ -737,9 +737,9 @@ fn acknowledgements_do_not_grow_forever() {
 fn signals_pass_through() {
     let mut ends = pair();
     ends[0].signal(Signal::Open, START);
-    let packet = ends[0].poll(START).unwrap();
-    assert_eq!(ends[1].receive(&packet, START), Some(Signal::Open));
-    assert_eq!(ends[1].receive(&packet, START), None, "a copy");
+    let (_, packet) = ends[0].poll(START, &|_| true).unwrap();
+    assert_eq!(ends[1].receive(remote(), &packet, START), Some(Signal::Open));
+    assert_eq!(ends[1].receive(remote(), &packet, START), None, "a copy");
 }
 
 /// Speed is the point of all this, so notice when it becomes much slower.
@@ -773,7 +773,7 @@ impl Hostile {
 
     fn send(&mut self, victim: &mut Connection, content: &[u8]) {
         let packet = self.session.seal(self.path, content, START).unwrap();
-        victim.receive(&packet, START);
+        victim.receive(remote(), &packet, START);
     }
 
     fn frames(&mut self, victim: &mut Connection, frames: &[Frame<'_>]) {
@@ -812,7 +812,7 @@ fn violations_end_the_connection() {
         let (mut peer, mut victim) = Hostile::new(settings);
         peer.frames(&mut victim, &frames);
         assert!(matches!(victim.error(), Some(ConnectionError::Protocol(_))), "{what}");
-        assert!(victim.poll(START).is_some(), "tells the peer");
+        assert!(victim.poll(START, &|_| true).is_some(), "tells the peer");
     }
     // The same just within the limits.
     let (mut peer, mut victim) = Hostile::new(settings);
@@ -875,9 +875,9 @@ fn arbitrary_frames_do_no_harm() {
                 3 => drop(victim.finish(id)),
                 4 if rng.below(5) == 0 => victim.reset(id, 1),
                 5 if rng.below(5) == 0 => victim.stop(rng.below(4) * 4, 1),
-                _ => drop(victim.poll(START + MS * rng.below(1000) as u32)),
+                _ => drop(victim.poll(START + MS * rng.below(1000) as u32, &|_| true)),
             }
         }
-        while victim.poll(START + SECOND).is_some() {}
+        while victim.poll(START + SECOND, &|_| true).is_some() {}
     }
 }

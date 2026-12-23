@@ -5,6 +5,7 @@ mod congestion;
 mod connection;
 mod frame;
 mod path;
+mod probe;
 mod ranges;
 #[cfg(test)]
 mod tests;

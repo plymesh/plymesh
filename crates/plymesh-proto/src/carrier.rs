@@ -52,6 +52,10 @@ impl Remote {
         }
     }
 
+    pub fn is_udp(&self) -> bool {
+        matches!(self, Remote::Udp(_))
+    }
+
     /// Whether the address is known to be genuine. Anyone can put a false source
     /// address on a datagram, but not complete a TCP connection with it.
     pub(crate) fn is_verified(&self) -> bool {

@@ -37,6 +37,11 @@ impl Rtt {
         self.smoothed.unwrap_or(INITIAL_RTT)
     }
 
+    /// The shortest one, which does not include waiting behind other packets.
+    pub fn min(&self) -> Duration {
+        if self.smoothed.is_some() { self.min } else { INITIAL_RTT }
+    }
+
     pub fn update(&mut self, latest: Duration, ack_delay: Duration) {
         self.latest = latest;
         self.min = self.min.min(latest);

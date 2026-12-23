@@ -119,6 +119,11 @@ impl Attempt {
         self.failed || now >= self.started + TIMEOUT
     }
 
+    /// Whether somebody answers at that address.
+    pub fn is_answered(&self) -> bool {
+        self.bytes_received > 0
+    }
+
     pub(crate) fn is_verified(&self) -> bool {
         self.verified
     }

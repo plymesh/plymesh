@@ -47,6 +47,15 @@ pub enum Frame<'a> {
     /// Total number of streams the peer may open.
     MaxStreams(u64),
     Datagram(&'a [u8]),
+    /// Addresses of the sender, as encoded by [`control`](plymesh_proto::control).
+    Candidates(&'a [u8]),
+    /// Asks for an answer over the same route. `padding` more bytes show whether packets
+    /// of this size arrive.
+    Challenge {
+        token: u64,
+        padding: usize,
+    },
+    Answer(u64),
 }
 
 /// Packets received on one path of the peer.
@@ -70,6 +79,9 @@ mod kind {
     pub const MAX_STREAM_DATA: u8 = 8;
     pub const MAX_STREAMS: u8 = 9;
     pub const DATAGRAM: u8 = 10;
+    pub const CANDIDATES: u8 = 11;
+    pub const CHALLENGE: u8 = 12;
+    pub const ANSWER: u8 = 13;
 }
 
 pub fn put_number(out: &mut Vec<u8>, n: u64) {
@@ -112,6 +124,11 @@ impl<'a> Reader<'a> {
         let (head, rest) = self.0.split_at_checked(len).ok_or(TRUNCATED)?;
         self.0 = rest;
         Ok(head)
+    }
+
+    fn token(&mut self) -> Result<u64, Violation> {
+        let bytes = self.bytes(8)?;
+        Ok(u64::from_be_bytes(bytes.try_into().expect("8 bytes")))
     }
 
     fn sized(&mut self) -> Result<&'a [u8], Violation> {
@@ -196,6 +213,20 @@ impl<'a> Frame<'a> {
                 put(kind::DATAGRAM, &[data.len() as u64]);
                 out.extend_from_slice(data);
             }
+            Frame::Candidates(data) => {
+                put(kind::CANDIDATES, &[data.len() as u64]);
+                out.extend_from_slice(data);
+            }
+            Frame::Challenge { token, padding } => {
+                out.push(kind::CHALLENGE);
+                out.extend_from_slice(&token.to_be_bytes());
+                put_number(out, *padding as u64);
+                out.resize(out.len() + padding, 0);
+            }
+            Frame::Answer(token) => {
+                out.push(kind::ANSWER);
+                out.extend_from_slice(&token.to_be_bytes());
+            }
         }
     }
 
@@ -217,6 +248,9 @@ impl<'a> Frame<'a> {
             kind::MAX_STREAM_DATA => Frame::MaxStreamData { id: r.number()?, max: r.number()? },
             kind::MAX_STREAMS => Frame::MaxStreams(r.number()?),
             kind::DATAGRAM => Frame::Datagram(r.sized()?),
+            kind::CANDIDATES => Frame::Candidates(r.sized()?),
+            kind::CHALLENGE => Frame::Challenge { token: r.token()?, padding: r.sized()?.len() },
+            kind::ANSWER => Frame::Answer(r.token()?),
             _ => return Err(Violation("unknown frame")),
         })
     }
@@ -237,6 +271,10 @@ mod tests {
             Frame::Stream { id: 0, offset: 0, data: b"", fin: true },
             Frame::Datagram(&[1; 100]),
             Frame::Datagram(b""),
+            Frame::Candidates(b"addresses"),
+            Frame::Challenge { token: u64::MAX, padding: 0 },
+            Frame::Challenge { token: 1, padding: 700 },
+            Frame::Answer(0x0102_0304_0506_0708),
         ];
         for n in big {
             frames.push(Frame::Reset { id: n, code: n, size: n });

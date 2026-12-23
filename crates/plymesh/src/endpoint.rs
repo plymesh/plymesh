@@ -12,7 +12,7 @@ use plymesh_proto::identity::{NodeId, SecretKey};
 use tokio::time::timeout;
 
 use crate::addr::{Access, NodeAddr, RelayAddr};
-use crate::driver::{Driver, Shared, bind, bind_default};
+use crate::driver::{Driver, Shared, bind, bind_default, listen};
 use crate::engine::{ConnectError, ConnectionId, Engine, Filter, Options, Route};
 use crate::lookup::Lookup;
 use crate::stream::{RecvStream, SendStream};
@@ -32,6 +32,8 @@ pub struct Builder {
     relays: Vec<(RelayAddr, Vec<Access>)>,
     bind: Vec<SocketAddr>,
     tcp_local: Vec<SocketAddr>,
+    listen_tcp: Vec<SocketAddr>,
+    relay_only: bool,
     lookup: Option<Arc<dyn Lookup>>,
     filter: Filter,
     settings: Settings,
@@ -71,6 +73,21 @@ impl Builder {
     /// use at the same time. By default the system chooses.
     pub fn bind_tcp(mut self, addr: SocketAddr) -> Self {
         self.tcp_local.push(addr);
+        self
+    }
+
+    /// Also accepts TCP connections from other nodes at this local address. This helps those
+    /// whose network blocks UDP, if they can reach this node without a relay. Otherwise,
+    /// only relays are used over TCP.
+    pub fn listen_tcp(mut self, addr: SocketAddr) -> Self {
+        self.listen_tcp.push(addr);
+        self
+    }
+
+    /// Never connects to other nodes directly. Otherwise, nodes tell each other their IP
+    /// addresses once they are connected.
+    pub fn relay_only(mut self) -> Self {
+        self.relay_only = true;
         self
     }
 
@@ -115,19 +132,21 @@ impl Builder {
             [] => bind_default()?,
             addrs => addrs.iter().map(|a| bind(*a)).collect::<io::Result<_>>()?,
         };
+        let listeners = self.listen_tcp.iter().map(|a| listen(*a)).collect::<io::Result<_>>()?;
         let local = sockets.iter().map(|s| s.local_addr()).collect::<io::Result<_>>()?;
         let options = Options {
             key,
             protocols: self.protocols,
             filter: self.filter,
             relays: self.relays,
+            relay_only: self.relay_only,
             settings: self.settings,
         };
         let start = Instant::now();
         let engine = Engine::new(options, Duration::ZERO)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let node = engine.node_id();
-        let (driver, shared) = Driver::new(engine, start, sockets, self.tcp_local)?;
+        let (driver, shared) = Driver::new(engine, start, sockets, self.tcp_local, listeners)?;
         tokio::spawn(driver.run());
         let inner = Inner { shared, node, local, lookup: self.lookup };
         Ok(Endpoint(Arc::new(inner)))
@@ -160,6 +179,8 @@ impl Endpoint {
             relays: Vec::new(),
             bind: Vec::new(),
             tcp_local: Vec::new(),
+            listen_tcp: Vec::new(),
+            relay_only: false,
             lookup: None,
             filter: Arc::new(|_, _| true),
             settings: Settings::default(),
@@ -176,12 +197,9 @@ impl Endpoint {
     }
 
     /// How others can reach this node at the moment: through the relays it is connected
-    /// to, and directly if it was bound to a certain IP address.
+    /// to, and at its IP addresses, including those that the relays see.
     pub fn addr(&self) -> NodeAddr {
-        let mut addr = NodeAddr::new(self.0.node);
-        addr.relays.extend(self.0.shared.lock().online_relays());
-        addr.direct.extend(self.0.local.iter().filter(|a| !a.ip().is_unspecified()));
-        addr
+        self.0.shared.lock().addr()
     }
 
     /// Waits until the node is connected to one of its relays. Fails if all of them refuse
@@ -215,6 +233,7 @@ impl Endpoint {
         if let Some(lookup) = &self.0.lookup
             && addr.relays.is_empty()
             && addr.direct.is_empty()
+            && addr.tcp.is_empty()
             && let Ok(Some(found)) = timeout(LOOKUP_TIMEOUT, lookup.lookup(addr.node)).await
         {
             // Whatever it says, this must stay the node that was asked for.
