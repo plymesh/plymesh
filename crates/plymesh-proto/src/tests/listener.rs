@@ -248,6 +248,116 @@ fn limits_apply_to_each_kind_of_attempt() {
     assert_eq!(l.pending(), 5);
 }
 
+/// Whether a complete handshake succeeds at one moment, without losses.
+fn connects(l: &mut Listener, target: NodeId, from: Remote, now: Time) -> bool {
+    let mut a = Attempt::connect(config(), target, now).unwrap();
+    loop {
+        let sent: Vec<_> = std::iter::from_fn(|| a.poll(now)).collect();
+        if sent.is_empty() {
+            return a.is_done();
+        }
+        sent.iter().for_each(|p| drop(l.receive(from, p, now)));
+        drain(l, now).iter().for_each(|p| drop(a.receive(p, now).unwrap()));
+    }
+}
+
+fn tcp(ip: u32, connection: u64) -> Remote {
+    Remote::Stream { addr: udp(ip).addr(), connection }
+}
+
+#[test]
+fn each_source_has_its_own_rate() {
+    let limits = Limits { rate_per_source: 2, pending_per_source: 3, ..Default::default() };
+    for from in [|_| udp(1), |n| tcp(1, n)] {
+        let b = config();
+        let mut l = listener(b.clone(), limits);
+        let mut succeeded = |ip: Option<u32>, now| {
+            let from = |n| ip.map_or(from(n), udp);
+            (0..20).filter(|n| connects(&mut l, b.node_id(), from(*n), now)).count()
+        };
+        assert_eq!(succeeded(None, NOW), 3, "burst");
+        assert_eq!(succeeded(None, NOW + 499 * MS), 0);
+        assert_eq!(succeeded(None, NOW + 500 * MS), 1);
+        assert_eq!(succeeded(Some(2), NOW + 500 * MS), 3, "others are not affected");
+        assert_eq!(succeeded(None, NOW + 1500 * MS), 2);
+        assert_eq!(succeeded(None, NOW + 100 * TIMEOUT), 3, "no more than the burst");
+    }
+}
+
+#[test]
+fn all_sources_share_a_rate() {
+    let b = config();
+    let mut l = listener(b.clone(), Limits { rate: 4, ..Default::default() });
+    let mut succeeded =
+        |now| (0..10).filter(|n| connects(&mut l, b.node_id(), udp(*n), now)).count();
+    assert_eq!(succeeded(NOW), 4);
+    assert_eq!(succeeded(NOW + 500 * MS), 2);
+}
+
+/// Otherwise anyone could keep a node away by sending in its name.
+#[test]
+fn false_addresses_do_not_use_up_a_rate() {
+    let b = config();
+    let mut l = listener(b.clone(), Limits { pending_per_source: 20, ..Default::default() });
+    for _ in 0..100 {
+        l.receive(udp(1), &connect().1[0], NOW);
+        drain(&mut l, NOW);
+    }
+    let succeeded = (0..30).filter(|_| connects(&mut l, b.node_id(), udp(1), NOW)).count();
+    assert_eq!(succeeded, 20, "the whole burst");
+}
+
+#[test]
+fn a_delayed_handshake_succeeds_without_starting_again() {
+    let b = config();
+    let limits = Limits { rate_per_source: 1, pending_per_source: 1, ..Default::default() };
+    let mut l = listener(b.clone(), limits);
+    assert!(connects(&mut l, b.node_id(), udp(1), NOW));
+    let mut a = Attempt::connect(config(), b.node_id(), NOW).unwrap();
+    let mut now = NOW;
+    while !a.is_done() {
+        assert!(now < NOW + TIMEOUT / 2, "not retransmitted");
+        for p in std::iter::from_fn(|| a.poll(now)).collect::<Vec<_>>() {
+            l.receive(udp(1), &p, now);
+        }
+        drain(&mut l, now).iter().for_each(|p| drop(a.receive(p, now).unwrap()));
+        now += 10 * MS;
+    }
+    assert!(now >= NOW + 1000 * MS, "{now:?}");
+}
+
+#[test]
+fn past_sources_are_forgotten() {
+    let mut l = listener(config(), Limits::default());
+    for n in 0..5000 {
+        let now = NOW + 10 * MS * n;
+        l.receive(tcp(n, n.into()), &connect().1[0], now);
+        drain(&mut l, now);
+    }
+    assert!(l.remembered_sources() <= 200, "{}", l.remembered_sources());
+}
+
+#[test]
+fn a_source_at_its_limit_is_remembered_among_many() {
+    let b = config();
+    let mut l = listener(b.clone(), Limits { pending_per_source: 2, ..Default::default() });
+    let mut succeeded = || (0..5).filter(|_| connects(&mut l, b.node_id(), udp(1), NOW)).count();
+    assert_eq!(succeeded(), 2);
+    for n in 2..300 {
+        l.receive(tcp(n, n.into()), &connect().1[0], NOW);
+    }
+    assert!(!connects(&mut l, b.node_id(), udp(1), NOW));
+}
+
+#[test]
+fn a_source_at_its_limit_must_return_cookies() {
+    let b = config();
+    let mut l = listener(b.clone(), Limits { pending_per_source: 1, ..Default::default() });
+    assert!(connects(&mut l, b.node_id(), udp(1), NOW));
+    assert!(l.receive(udp(1), &connect().1[0], NOW).is_none());
+    assert_eq!((l.pending(), drain(&mut l, NOW).len()), (0, 1));
+}
+
 /// Counters are maintained incrementally; they must return to zero.
 #[test]
 fn accounting_balances() {

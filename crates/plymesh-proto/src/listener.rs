@@ -4,10 +4,16 @@
 //! memory and never much more traffic than it sent. When too many are
 //! pending, new ones must first return a cookie, which costs this side nothing to
 //! remember.
+//!
+//! A genuine address may only start handshakes at a limited rate, because each takes
+//! processor time. Packets above it are dropped before any expensive computation, and
+//! the initiator tries again. False addresses do not count, so nobody can use up the
+//! rate of somebody else.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::hmac;
@@ -24,20 +30,32 @@ use crate::{Error, Time};
 /// Cookies are valid for one to two periods.
 const COOKIE_PERIOD_SECS: u64 = 10;
 
-/// Bounds on unfinished handshakes. A source is an IPv4 address or an IPv6 /64.
+/// Bounds on handshakes. A source is an IPv4 address or an IPv6 /64.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// From unverified addresses, before cookies are required.
+    /// Unfinished ones from unverified addresses, before cookies are required.
     pub unverified: usize,
     pub unverified_per_source: usize,
-    /// In total. Further ones are ignored.
+    /// New ones per second from verified addresses, at least 1. In total, this many
+    /// can also come at once.
+    pub rate: u32,
+    /// The same for each source, where `pending_per_source` can come at once.
+    pub rate_per_source: u32,
+    /// Unfinished ones in total. Further ones are ignored.
     pub pending: usize,
     pub pending_per_source: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { unverified: 256, unverified_per_source: 8, pending: 1024, pending_per_source: 64 }
+        Self {
+            unverified: 256,
+            unverified_per_source: 8,
+            rate: 500,
+            rate_per_source: 20,
+            pending: 1024,
+            pending_per_source: 64,
+        }
     }
 }
 
@@ -104,6 +122,69 @@ impl Counts {
     }
 }
 
+/// Limits how often something happens. Each event moves a point in time ahead by one
+/// interval, and that point may be at most `burst` intervals away.
+#[derive(Clone, Copy)]
+struct Rate {
+    interval: Duration,
+    burst: u32,
+}
+
+impl Rate {
+    fn new(per_second: u32, burst: u32) -> Self {
+        Self { interval: Duration::from_secs(1) / per_second.max(1), burst: burst.max(1) }
+    }
+
+    fn allows(&self, used_until: Time, now: Time) -> bool {
+        used_until.saturating_sub(now) + self.interval <= self.interval * self.burst
+    }
+
+    fn after(&self, used_until: Time, now: Time) -> Time {
+        used_until.max(now) + self.interval
+    }
+}
+
+/// Counts new handshakes from verified addresses.
+struct Rates {
+    total: Rate,
+    per_source: Rate,
+    used: Time,
+    /// Only sources that have used some of their rate matter.
+    sources: HashMap<[u8; 8], Time>,
+    /// Number of sources at which to remove those that do not.
+    cleanup_at: usize,
+}
+
+impl Rates {
+    const MIN_CLEANUP: usize = 64;
+
+    fn new(limits: &Limits) -> Self {
+        let burst = limits.pending_per_source.try_into().unwrap_or(u32::MAX);
+        Self {
+            total: Rate::new(limits.rate, limits.rate),
+            per_source: Rate::new(limits.rate_per_source, burst),
+            used: Time::ZERO,
+            sources: HashMap::new(),
+            cleanup_at: Self::MIN_CLEANUP,
+        }
+    }
+
+    fn allow(&self, remote: &Remote, now: Time) -> bool {
+        let used = self.sources.get(&remote.group()).copied().unwrap_or_default();
+        self.total.allows(self.used, now) && self.per_source.allows(used, now)
+    }
+
+    fn count(&mut self, remote: &Remote, now: Time) {
+        self.used = self.total.after(self.used, now);
+        if self.sources.len() >= self.cleanup_at {
+            self.sources.retain(|_, used| *used > now);
+            self.cleanup_at = (self.sources.len() * 2).max(Self::MIN_CLEANUP);
+        }
+        let used = self.sources.entry(remote.group()).or_default();
+        *used = self.per_source.after(*used, now);
+    }
+}
+
 type Key = (Remote, AttemptId);
 
 struct Entry {
@@ -120,6 +201,7 @@ pub struct Listener {
     cookie_key: hmac::Key,
     attempts: HashMap<Key, Entry>,
     counts: Counts,
+    rates: Rates,
     /// Entries whose time no longer matches the attempt are stale.
     timers: BinaryHeap<Reverse<(Time, Key)>>,
     outgoing: VecDeque<(Remote, Vec<u8>)>,
@@ -132,6 +214,7 @@ impl Listener {
         Ok(Self {
             config,
             accept,
+            rates: Rates::new(&limits),
             limits,
             cookie_key: hmac::Key::new(hmac::HMAC_SHA256, &key),
             attempts: HashMap::new(),
@@ -151,6 +234,11 @@ impl Listener {
         self.attempts.is_empty() && self.counts.sources.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn remembered_sources(&self) -> usize {
+        self.rates.sources.len()
+    }
+
     /// Processes a packet, ignoring anything but handshakes of remote initiators.
     pub fn receive(&mut self, remote: Remote, packet: &[u8], now: Time) -> Option<Accepted> {
         let p = HandshakePacket::decode(packet).ok()?;
@@ -162,6 +250,9 @@ impl Listener {
         if !self.attempts.contains_key(&key) {
             let attempt = self.admit(&remote, &p, now)?;
             let class = Class::of(&attempt);
+            if class != Class::Unverified {
+                self.rates.count(&remote, now);
+            }
             self.counts.change(&remote, class, true);
             self.attempts.insert(key, Entry { attempt, class, wakeup: Time::MAX });
         }
@@ -180,8 +271,10 @@ impl Listener {
         }
         let (limits, total, source) = (self.limits, self.counts.total, self.counts.source(remote));
         let verified = remote.is_verified() || self.check_cookie(remote, p.attempt, p.cookie, now);
+        let allowed = self.rates.allow(remote, now);
         if !verified
-            && (total.unverified >= limits.unverified
+            && (!allowed
+                || total.unverified >= limits.unverified
                 || source.unverified >= limits.unverified_per_source)
         {
             // Smaller than the packet that caused it.
@@ -198,7 +291,10 @@ impl Listener {
             }
             return None;
         }
-        if total.pending >= limits.pending || source.pending >= limits.pending_per_source {
+        if !allowed
+            || total.pending >= limits.pending
+            || source.pending >= limits.pending_per_source
+        {
             return None;
         }
         let (accept, id) = (self.accept.clone(), p.attempt);
@@ -231,6 +327,9 @@ impl Listener {
         }
         let class = Class::of(&e.attempt);
         if class != e.class {
+            if e.class == Class::Unverified {
+                self.rates.count(&key.0, now);
+            }
             self.counts.change(&key.0, e.class, false);
             self.counts.change(&key.0, class, true);
             e.class = class;

@@ -677,16 +677,35 @@ fn strangers_cannot_occupy_all_sessions() {
     let mut net = Net::new(settings());
     let a = net.connect(udp(1));
     let at_a = net.token(a);
-    // All at the same time, from different ports.
-    for port in 0..600 {
-        let from = Remote::Udp(SocketAddr::from(([10, 9, 0, 1], 1000 + port)));
-        net.connect(from);
+    // As fast as the relay allows, from different addresses.
+    for n in 0..600_u16 {
+        net.now += Duration::from_millis(2);
+        let [high, low] = n.to_be_bytes();
+        net.connect(Remote::Udp(SocketAddr::from(([10, 9, high, low], 1000))));
         net.nodes.pop();
     }
     assert!(net.relay.sessions() <= 513);
     let b = net.connect(udp(2));
     let at_b = net.token(b);
     assert!(net.passes((a, at_a), (b, at_b)));
+}
+
+/// Handshakes take processor time that is needed for forwarding.
+#[test]
+fn one_address_cannot_connect_too_often() {
+    let mut net = Net::new(settings());
+    let relay = net.relay_key.node_id();
+    let attempts = 200;
+    for port in 0..attempts {
+        let from = Remote::Udp(SocketAddr::from(([10, 9, 0, 1], 1000 + port)));
+        net.nodes.push((from, Client::new(key(), relay, net.now)));
+        net.settle();
+    }
+    let connected = net.nodes.iter().filter(|(_, c)| c.session.is_some()).count();
+    assert!((60..=80).contains(&connected), "{connected} of {attempts}");
+    net.nodes.clear();
+    let a = net.connect(udp(2));
+    net.token(a);
 }
 
 #[test]
