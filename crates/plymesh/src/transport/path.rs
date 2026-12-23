@@ -412,6 +412,8 @@ pub struct Receiving {
     /// Packets that ask for an acknowledgement, since the last one.
     unanswered: u32,
     ack_at: Option<Time>,
+    /// This was also acknowledged on a path that may not work.
+    copied: bool,
     pub last_used: Time,
 }
 
@@ -454,6 +456,20 @@ impl Receiving {
     pub fn acknowledge(&mut self, now: Time) -> Option<(&RangeSet, u64, Duration)> {
         self.unanswered = 0;
         self.ack_at = None;
+        self.ranges_at(now, false)
+    }
+
+    /// The same, but it will be acknowledged once more on another path.
+    pub fn copy(&mut self, now: Time) -> Option<(&RangeSet, u64, Duration)> {
+        self.ranges_at(now, true)
+    }
+
+    pub fn is_copied(&self) -> bool {
+        self.copied
+    }
+
+    fn ranges_at(&mut self, now: Time, copied: bool) -> Option<(&RangeSet, u64, Duration)> {
+        self.copied = copied;
         let newest = self.ranges.iter().next_back()?.end - 1;
         Some((&self.ranges, newest, now.saturating_sub(self.newest_at)))
     }

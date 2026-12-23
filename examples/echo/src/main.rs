@@ -5,6 +5,8 @@
 //! cargo run -p plymesh-example-echo -- connect <address printed by the other one>
 //! ```
 //!
+//! An empty line shows the ways to the other node.
+//!
 //! A relay is given as `<node ID>@<host>:<port>`. Without one, both nodes must be in the same
 //! network.
 
@@ -68,6 +70,10 @@ async fn connect(addr: NodeAddr) -> Result<(), Box<dyn Error>> {
     let (mut send, recv) = connection.open_bi().await?;
     let (mut input, mut answers) = (BufReader::new(stdin()).lines(), BufReader::new(recv).lines());
     while let Some(line) = input.next_line().await? {
+        if line.is_empty() {
+            connection.paths().iter().for_each(|p| eprintln!("{p:?}"));
+            continue;
+        }
         send.write_all(format!("{line}\n").as_bytes()).await?;
         println!("{}", answers.next_line().await?.ok_or("the other side ended the stream")?);
     }

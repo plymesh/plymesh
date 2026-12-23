@@ -107,6 +107,8 @@ struct FakeRelay {
     clients: HashMap<Remote, Client>,
     outgoing: VecDeque<(Remote, Vec<u8>)>,
     refuse: bool,
+    /// Packets for other nodes arrive there.
+    passes_on: bool,
     handshakes: usize,
     lookups: usize,
 }
@@ -126,6 +128,7 @@ impl FakeRelay {
             clients: HashMap::new(),
             outgoing: VecDeque::new(),
             refuse: false,
+            passes_on: true,
             handshakes: 0,
             lookups: 0,
         }
@@ -139,7 +142,8 @@ impl FakeRelay {
     fn receive(&mut self, from: Remote, packet: &[u8], now: Time) {
         if let Ok(r) = Relayed::decode(packet) {
             let sender = self.clients.get(&from);
-            if sender.is_some_and(|c| c.3 && relay_address(&c.2) == r.source)
+            if self.passes_on
+                && sender.is_some_and(|c| c.3 && relay_address(&c.2) == r.source)
                 && let Some(to) = self.registered(r.destination)
             {
                 self.outgoing.push_back((to, packet.to_vec()));
@@ -1609,7 +1613,8 @@ fn addresses_stay_private_if_only_relays_may_be_used() {
 /// Whatever happens to the network, data arrives as long as there is some way.
 #[test]
 fn connections_survive_any_change_of_the_network() {
-    for seed in 0..60 {
+    // The last one is rare: acknowledgements only fit on a path that had failed before.
+    for seed in (0..60).chain([1173]) {
         let mut w = World::new(0, seed);
         w.udp_direct = true;
         let kinds = [NatKind::Open, NatKind::Address, NatKind::Port, NatKind::Symmetric];

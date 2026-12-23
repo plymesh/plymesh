@@ -125,6 +125,28 @@ endpoint.close().await;
 - **连接建立后，双方会得知对方的 IP 地址。**不希望这样时使用 `relay_only()`，此时所有数据都经过中继。
 - 网络屏蔽 UDP 时只能走中继的 TCP。如果某个节点能被直接访问（例如有公网 IP），可以让它用 `listen_tcp(地址)` 接受 TCP 直连。TCP 只在 UDP 直连不成功时使用。
 
+## 多个网络接口
+
+电脑同时接着有线网和 Wi-Fi 时，节点在每个物理接口上各找一条路径。数据只走其中一条，其他的每隔几秒测量一次；正在使用的接口断开后，立即改用另一条，已打开的流不受影响。
+
+```rust
+fn show(connection: &plymesh::Connection) {
+    for path in connection.paths() {
+        let mark = if path.in_use { "*" } else { " " };
+        println!(
+            "{mark} {:?} 接口 {:?} 往返 {:?} 丢包 {}/{}",
+            path.route, path.interface, path.round_trip_time, path.lost_packets, path.sent_packets,
+        );
+    }
+}
+```
+
+- 不需要管理员权限，也不需要配置。接口增减时自动调整。
+- 只有一个接口时由系统选择，`interface` 为 `None`。TCP 也总是由系统选择。
+- 默认路由经过 VPN 时，只使用系统选择的接口，不会绕过 VPN。目的地址只有经 VPN 才能到达时同样如此。
+- 备用路径也会产生少量流量。如果某个接口按流量计费，可以用 `single_interface()` 关闭这项功能，或者用 `bind(地址)` 指定接口。
+- Linux 5.7 以前的内核不允许普通程序绑定接口，数据可能仍从默认接口发出。
+
 ## 限制谁能连接
 
 默认接受任何知道地址的节点。请用 `filter` 限制，或在 `accept` 之后检查 `peer()`：
@@ -162,7 +184,7 @@ impl Lookup for Known {
 
 `settings` 可以修改缓冲区和超时。每个连接默认最多缓存 16 MiB 未读取的数据和 8 MiB 未确认的数据，每个流最多 4 MiB 未读取的数据。内存紧张时调小；延迟和带宽都很高时调大，单个流的速度不会超过 `stream_window ÷ 往返时间`。
 
-`Connection::stats()` 返回往返时间、丢包等数据，`route()` 返回当前经过的中继或地址。
+`Connection::stats()` 返回往返时间、丢包等数据，`route()` 返回当前经过的中继或地址，`paths()` 返回所有可用的路径。
 
 ## 示例
 

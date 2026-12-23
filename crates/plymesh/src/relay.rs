@@ -266,7 +266,6 @@ impl Relay {
     /// Sets the network interfaces to use. The session moves if the one in use is gone.
     pub fn set_nics(&mut self, nics: Arc<Nics>, now: Time) {
         self.nics = nics;
-        self.attempts.retain(|(r, _)| self.nics.has_socket_of(r));
         match &mut self.state {
             State::Connecting { ways, addrs, .. } => {
                 ways.retain(|r| self.nics.has_socket_of(r));

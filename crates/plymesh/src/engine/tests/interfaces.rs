@@ -287,7 +287,7 @@ fn an_interface_that_fails_silently_is_left() {
         assert!(pause < 700 * MS, "{pause:?} {seed}");
         assert_eq!(w.card_in_use(ends[0]), 1 - card);
         // Unused paths that broke are noticed, too, and found again.
-        w.run(20 * SECOND);
+        w.run(12 * SECOND);
         assert_eq!(w.interfaces(ends[0]), [format!("eth{}", 1 - card)]);
         w.silence(ends[0].0, card, false);
         w.run(65 * SECOND);
@@ -323,7 +323,7 @@ fn relays_are_reached_over_another_interface() {
                 let ends = connected(&mut w, nodes[0], nodes[1]);
                 w.run(4 * SECOND);
                 assert_eq!(w.interface_in_use(ends[0]).unwrap(), "eth0");
-                let limit = if silent { 3 * SECOND } else { 450 * MS };
+                let limit = if silent { 1400 * MS } else { 200 * MS };
                 let pause = longest_pause(&mut w, ends, |w| match silent {
                     true => w.silence(nodes[0], 0, true),
                     false => w.plug(nodes[0], 0, false),
@@ -417,7 +417,8 @@ fn nothing_is_sent_directly_if_only_relays_may_be_used() {
 
 #[test]
 fn connections_survive_any_change_of_the_interfaces() {
-    for seed in 0..60 {
+    // The last one is rare, like that of `connections_survive_any_change_of_the_network`.
+    for seed in (0..60).chain([1032]) {
         let mut w = World::new(0, seed);
         w.udp_direct = true;
         let kinds = [None, PORT, Some(NatKind::Symmetric), Some(NatKind::Address)];
@@ -464,4 +465,75 @@ fn connections_survive_any_change_of_the_interfaces() {
         w.run(40 * SECOND);
         w.assert_clean();
     }
+}
+
+/// The receiver only sends acknowledgements, so it does not notice that its path is broken,
+/// and it believes that the way they came does not work either.
+#[test]
+fn receivers_return_to_a_path_that_works_again() {
+    for seed in 0..10 {
+        let mut w = World::new(2, seed);
+        w.udp_direct = true;
+        let ends = connected(&mut w, 0, 1);
+        w.run(4 * SECOND);
+        // The way through the relay is broken for a while, although the relay is there.
+        w.relay.passes_on = false;
+        w.transfer(ends[0], ends[1], 100, |_, _| {});
+        w.run(30 * SECOND);
+        let paths = ends.map(|e| w.nodes[e.0].paths(e.1));
+        assert!(paths.iter().all(|p| p.len() == 1), "{paths:?}");
+        w.relay.passes_on = true;
+        w.udp_direct = false;
+        // Too little for telling the sender that it may send more.
+        let started = w.now;
+        w.transfer(ends[0], ends[1], 500_000, |_, _| {});
+        assert!(w.now < started + 1500 * MS, "{:?} {seed}", w.now - started);
+    }
+}
+
+#[test]
+fn new_interfaces_help_while_connecting() {
+    let mut w = World::without_relay(2, 9);
+    w.add_cards(0, &[None; 3]);
+    w.plug(0, 2, false);
+    (0..2).for_each(|c| w.silence(0, c, true));
+    let (to, node) = (w.direct(1), w.id(1));
+    w.nodes[0].connect(to, PROTOCOL, w.now).unwrap();
+    w.run(3 * SECOND);
+    let started = w.now;
+    w.plug(0, 2, true);
+    let done = |w: &mut World| w.nodes[0].poll_connect(node, PROTOCOL, Waker::noop());
+    let id = w.wait(5 * SECOND, done).unwrap();
+    assert!(w.now < started + 200 * MS, "{:?}", w.now - started);
+    assert_eq!(w.card_in_use((0, id)), 2);
+}
+
+/// Without a change of the addresses themselves.
+#[test]
+fn sockets_are_announced_at_once() {
+    let mut w = World::new(0, 10);
+    let n = w.add_with_cards(&[None; 2]);
+    let told = |w: &World| w.nodes[n].candidates.list.len();
+    let nics = (*w.nodes[n].nics).clone();
+    let before = told(&w);
+    w.nodes[n].set_nics(Nics { list: Vec::new(), ..nics.clone() }, w.now);
+    assert_ne!(told(&w), before);
+    w.nodes[n].set_nics(nics, w.now);
+    assert_eq!(told(&w), before);
+}
+
+#[test]
+fn a_relay_that_returns_is_a_fallback_at_once() {
+    let mut w = World::new(2, 11);
+    w.udp_direct = true;
+    let ends = connected(&mut w, 0, 1);
+    w.run(4 * SECOND);
+    w.relay_up = false;
+    // Until it is tried only once a minute.
+    w.run(300 * SECOND);
+    assert!(ends.iter().all(|e| w.nodes[e.0].paths(e.1).len() == 1));
+    w.relay_up = true;
+    w.wait(20 * SECOND, |w| w.nodes.iter().all(|n| !n.online_relays().is_empty()).then_some(()));
+    w.run(SECOND);
+    assert!(ends.iter().all(|e| w.nodes[e.0].paths(e.1).len() == 2));
 }

@@ -289,6 +289,8 @@ pub struct Connection {
     peer_revision: Option<u32>,
     /// When the path in use was chosen.
     chosen_at: Time,
+    /// The path in use is broken, and there is no other.
+    is_lost: bool,
     relay_only: bool,
     /// The link cannot take packets now.
     blocked: bool,
@@ -364,6 +366,7 @@ impl Connection {
             candidates: Vec::new(),
             peer_revision: None,
             chosen_at: now,
+            is_lost: false,
             relay_only: false,
             blocked: false,
             side: side.into(),
@@ -1124,7 +1127,9 @@ impl Connection {
         }
         if ack_due || may_send {
             let mut crowded = false;
-            let elsewhere = |(p, r): (&u32, &Receiving)| self.ack_elsewhere(r).map(|_| *p);
+            let elsewhere = |(p, r): (&u32, &Receiving)| {
+                self.ack_elsewhere(r).filter(|(_, enough)| *enough).map(|_| *p)
+            };
             let elsewhere: Vec<_> = self.receiving.iter().filter_map(elsewhere).collect();
             for (path, r) in &mut self.receiving {
                 if r.is_unanswered() && !elsewhere.contains(path) && out.len() < MAX_PAYLOAD / 2 {

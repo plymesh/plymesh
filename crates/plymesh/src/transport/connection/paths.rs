@@ -367,6 +367,12 @@ impl Connection {
                 self.leave_path(i, now);
             }
         }
+        // Nothing works, so paths that failed before are worth another try now.
+        let is_lost = self.path.is_suspicious();
+        if is_lost && !std::mem::replace(&mut self.is_lost, is_lost) {
+            self.prober.restart(now);
+        }
+        self.is_lost = is_lost;
     }
 
     /// Something for an address that may not work.
@@ -405,22 +411,27 @@ impl Connection {
     /// Where to acknowledge packets that did not come from the path in use: on the way they
     /// came. The path in use may not work, which this side does not notice while it has no
     /// data to send. Besides, it tells the peer how well its paths work.
-    pub(super) fn ack_elsewhere(&self, r: &Receiving) -> Option<Remote> {
+    ///
+    /// The second value tells whether this is enough. If that way did not work before, it
+    /// may lead in one direction only.
+    pub(super) fn ack_elsewhere(&self, r: &Receiving) -> Option<(Remote, bool)> {
         let from = r.from().filter(|from| *from != self.path.remote && !r.is_crowded())?;
-        // Nothing is known about it yet, or it works.
         let known = self.spare.iter().find(|p| p.remote == from);
-        known.is_none_or(|p| p.usable).then_some(from)
+        Some((from, known.is_none_or(|p| p.usable)))
     }
 
     pub(super) fn next_ack_elsewhere(&mut self, now: Time) -> Option<(PathId, Remote, Vec<u8>)> {
         let due = |r: &Receiving| r.ack_at().is_some_and(|at| now >= at);
-        let all = self.receiving.iter().filter(|(_, r)| due(r));
-        let (peer_path, to) = { all }.find_map(|(p, r)| Some((*p, self.ack_elsewhere(r)?)))?;
+        let (peer_path, to, enough) = self.receiving.iter().find_map(|(p, r)| {
+            let (to, enough) = self.ack_elsewhere(r).filter(|_| due(r))?;
+            (enough || !r.is_copied()).then_some((*p, to, enough))
+        })?;
         let path = match self.spare.iter().find(|p| p.remote == to) {
             Some(p) => p.id,
             None => self.probe_path()?,
         };
-        let (ranges, _, delay) = self.receiving.get_mut(&peer_path)?.acknowledge(now)?;
+        let r = self.receiving.get_mut(&peer_path)?;
+        let (ranges, _, delay) = if enough { r.acknowledge(now) } else { r.copy(now) }?;
         let mut out = Vec::new();
         put_ack(&mut out, peer_path, ranges, delay.as_micros() as u64);
         Some((path, to, out))

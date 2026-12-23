@@ -78,7 +78,15 @@ pub struct Server {
 }
 
 /// Binds the same port for UDP and TCP.
+/// Uses the same port for both. If the system chooses it, another program may have the port
+/// for one of them.
 fn bind(addr: SocketAddr) -> io::Result<(UdpSocket, TcpListener)> {
+    let more = if addr.port() == 0 { 9 } else { 0 };
+    let attempts = (0..more).map(|_| bind_once(addr)).find(Result::is_ok);
+    attempts.unwrap_or_else(|| bind_once(addr))
+}
+
+fn bind_once(addr: SocketAddr) -> io::Result<(UdpSocket, TcpListener)> {
     let open = |addr: SocketAddr, ty, protocol| {
         let s = Socket::new(Domain::for_address(addr), ty, Some(protocol))?;
         if addr.is_ipv6() {
