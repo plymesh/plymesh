@@ -1,0 +1,208 @@
+//! How to reach other nodes and relays.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::net::SocketAddr;
+use std::str::FromStr;
+
+use plymesh_proto::control::MAX_TOKEN;
+use plymesh_proto::identity::NodeId;
+
+/// A relay. The text form is `<node ID>@<host>:<port>`, with further addresses
+/// separated by commas.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RelayAddr {
+    /// Proves that this is the right relay.
+    pub node: NodeId,
+    /// Host names or IP addresses, each with a port. UDP and TCP use the same port.
+    pub hosts: Vec<String>,
+}
+
+impl RelayAddr {
+    pub fn new(node: NodeId, host: impl Into<String>) -> Self {
+        Self { node, hosts: vec![host.into()] }
+    }
+}
+
+/// Everything needed to connect to a node.
+///
+/// The text form is the node ID, followed by `?` and parameters separated by `&`:
+/// `relay=` with a [`RelayAddr`] and `addr=` with an IP address and port.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeAddr {
+    pub node: NodeId,
+    /// Relays the node is connected to.
+    pub relays: BTreeSet<RelayAddr>,
+    /// UDP addresses at which the node can be reached directly.
+    pub direct: BTreeSet<SocketAddr>,
+}
+
+impl NodeAddr {
+    pub fn new(node: NodeId) -> Self {
+        Self { node, relays: BTreeSet::new(), direct: BTreeSet::new() }
+    }
+
+    pub fn with_relay(mut self, relay: RelayAddr) -> Self {
+        self.relays.insert(relay);
+        self
+    }
+
+    pub fn with_direct(mut self, addr: SocketAddr) -> Self {
+        self.direct.insert(addr);
+        self
+    }
+}
+
+impl From<NodeId> for NodeAddr {
+    /// The node is then looked up, see [`Lookup`](crate::Lookup).
+    fn from(node: NodeId) -> Self {
+        Self::new(node)
+    }
+}
+
+/// The text is not a valid address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidAddr(&'static str);
+
+impl fmt::Display for InvalidAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid address: {}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidAddr {}
+
+impl fmt::Display for RelayAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}", self.node, self.hosts.join(","))
+    }
+}
+
+impl FromStr for RelayAddr {
+    type Err = InvalidAddr;
+
+    fn from_str(s: &str) -> Result<Self, InvalidAddr> {
+        let (node, hosts) = s.split_once('@').ok_or(InvalidAddr("a relay needs `@`"))?;
+        let node = node.parse().map_err(|_| InvalidAddr("not a node ID"))?;
+        let hosts: Vec<_> = hosts.split(',').map(str::to_owned).collect();
+        for host in &hosts {
+            let port = host.rsplit_once(':').filter(|(name, _)| !name.is_empty());
+            if port.is_none_or(|(_, port)| port.parse::<u16>().is_err()) {
+                return Err(InvalidAddr("a relay needs a host name and a port"));
+            }
+            if host.contains(['&', '?', '@', ' ']) {
+                return Err(InvalidAddr("not a host name"));
+            }
+        }
+        Ok(Self { node, hosts })
+    }
+}
+
+impl fmt::Display for NodeAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.node.fmt(f)?;
+        let relays = self.relays.iter().map(|r| format!("relay={r}"));
+        let params = relays.chain(self.direct.iter().map(|a| format!("addr={a}")));
+        for (i, p) in params.enumerate() {
+            write!(f, "{}{p}", if i == 0 { '?' } else { '&' })?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for NodeAddr {
+    type Err = InvalidAddr;
+
+    fn from_str(s: &str) -> Result<Self, InvalidAddr> {
+        let (node, params) = s.split_once('?').unwrap_or((s, ""));
+        let mut out = Self::new(node.parse().map_err(|_| InvalidAddr("not a node ID"))?);
+        for p in params.split('&').filter(|p| !p.is_empty()) {
+            match p.split_once('=') {
+                Some(("relay", v)) => drop(out.relays.insert(v.parse()?)),
+                Some(("addr", v)) => {
+                    let addr = v.parse().map_err(|_| InvalidAddr("not an IP address and port"))?;
+                    out.direct.insert(addr);
+                }
+                // From a later version, and only one of several ways.
+                Some(_) => {}
+                None => return Err(InvalidAddr("a parameter needs `=`")),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Why this node may use a relay.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Access {
+    /// The relay is public, or its operator has listed this node.
+    Listed,
+    /// A secret from the operator of the relay.
+    Token(String),
+    /// A certificate from the administrator of a network that the relay serves. The
+    /// relay connects this node only with others of that network.
+    Certificate(Vec<u8>),
+}
+
+impl fmt::Debug for Access {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Access::Listed => "Listed",
+            Access::Token(_) => "Token(..)",
+            Access::Certificate(_) => "Certificate(..)",
+        })
+    }
+}
+
+impl Access {
+    pub(crate) fn is_valid(&self) -> bool {
+        match self {
+            Access::Listed => true,
+            Access::Token(t) => t.len() <= MAX_TOKEN,
+            Access::Certificate(c) => !c.is_empty() && c.len() <= 9000,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use plymesh_proto::identity::SecretKey;
+
+    use super::*;
+
+    #[test]
+    fn text_form_survives() {
+        let ids = [(); 2].map(|()| SecretKey::generate().unwrap().node_id());
+        let mut relay = RelayAddr::new(ids[1], "relay.example.org:9749");
+        relay.hosts.push("[2001:db8::1]:9749".into());
+        let mut addr = NodeAddr::new(ids[0]);
+        for _ in 0..2 {
+            let text = addr.to_string();
+            assert_eq!(text.parse(), Ok(addr.clone()), "{text}");
+            addr = addr
+                .with_relay(relay.clone())
+                .with_direct("192.0.2.1:5".parse().unwrap())
+                .with_direct("[2001:db8::2]:6".parse().unwrap());
+        }
+        let later = format!("{addr}&quantum=yes");
+        assert_eq!(later.parse(), Ok(addr));
+    }
+
+    #[test]
+    fn mistakes_are_noticed() {
+        let id = SecretKey::generate().unwrap().node_id();
+        for bad in [
+            "".to_owned(),
+            "pm1abc".into(),
+            format!("{id}?relay"),
+            format!("{id}?relay=example.org:1"),
+            format!("{id}?relay={id}@example.org"),
+            format!("{id}?relay={id}@:1"),
+            format!("{id}?relay={id}@"),
+            format!("{id}?addr=example.org:1"),
+        ] {
+            assert!(bad.parse::<NodeAddr>().is_err(), "{bad}");
+        }
+    }
+}

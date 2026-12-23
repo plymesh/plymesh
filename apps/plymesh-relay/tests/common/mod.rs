@@ -4,13 +4,12 @@
 use std::sync::Arc;
 
 use plymesh_proto::attempt::Attempt;
-use plymesh_proto::control::{Access, Document, FromRelay, Refusal, ToRelay, split};
+use plymesh_proto::control::{Access, Document, FromRelay, RELAY_PROTOCOL, Refusal, ToRelay, split};
 use plymesh_proto::handshake::{Config, Purpose};
 use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::membership::{Member, NetworkKey};
 use plymesh_proto::session::{Event, PathId, Session, destination};
 use plymesh_proto::{RelayAddress, Relayed, Time};
-use plymesh_relay::core::PROTOCOL;
 
 pub const NOW: u64 = 1_800_000_000;
 pub const TOKEN: &[u8] = b"0123456789abcdef";
@@ -48,7 +47,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(key: Arc<SecretKey>, relay: NodeId, now: Time) -> Self {
-        let config = Config::new(key.clone(), Purpose::Relay, PROTOCOL).unwrap();
+        let config = Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL).unwrap();
         Self {
             key,
             attempt: Attempt::connect(config, relay, now).unwrap(),

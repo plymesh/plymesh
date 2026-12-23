@@ -1,0 +1,14 @@
+//! Reliable streams and datagrams inside one session, without I/O or a clock.
+
+mod buffer;
+mod congestion;
+mod connection;
+mod frame;
+mod path;
+mod ranges;
+#[cfg(test)]
+mod tests;
+
+pub use connection::{
+    Connection, ConnectionError, MAX_DATAGRAM, ReadError, Settings, Stats, WriteError,
+};

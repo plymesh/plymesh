@@ -19,7 +19,8 @@ use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::fill;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{
-    Access, Assembler, Candidate, Document, FromRelay, Refusal, ToRelay, Transport, close,
+    Access, Assembler, Candidate, Document, FromRelay, RELAY_PROTOCOL, Refusal, ToRelay,
+    Transport, close,
 };
 use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
 use plymesh_proto::identity::{NodeId, SecretKey};
@@ -30,9 +31,6 @@ use plymesh_proto::{Error, RelayAddress, Relayed, Time};
 use tracing::{debug, info};
 
 use crate::bucket::Bucket;
-
-/// Names the protocol between nodes and relays.
-pub const PROTOCOL: &[u8] = b"plymesh-relay/0";
 
 /// A session ends if nothing arrives for this long. Nodes ping more often.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -178,7 +176,7 @@ impl Core {
         limits: Limits,
         now: Time,
     ) -> Result<Self, Error> {
-        let config = Config::new(key.clone(), Purpose::Relay, PROTOCOL)?;
+        let config = Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL)?;
         let accept = Arc::new(|_, _: &NodeId, _: &[u8]| Decision::Accept(Standing::Idle));
         let networks = settings.networks.iter().map(|(id, l)| (Group::Network(*id), *l));
         let groups = networks.chain([(Group::Access, settings.access)]).map(|(group, limits)| {

@@ -68,13 +68,18 @@ impl Resolver {
         self.active
     }
 
+    /// Whether there is neither a session nor an attempt.
+    pub fn is_idle(&self) -> bool {
+        self.active.is_none()
+            && self.inbound.is_none()
+            && self.waiting.is_none()
+            && self.connecting.is_none()
+    }
+
     /// Registers an attempt before it is started. If this returns `false`, a session
     /// exists or is on its way, and the attempt should be dropped.
     pub fn connect(&mut self, id: AttemptId) -> bool {
-        let idle = self.active.is_none()
-            && self.inbound.is_none()
-            && self.waiting.is_none()
-            && self.connecting.is_none();
+        let idle = self.is_idle();
         if idle {
             self.connecting = Some(id);
         }

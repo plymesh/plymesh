@@ -1,0 +1,1126 @@
+//! One end of a connection.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt;
+use std::ops::Range;
+use std::task::Waker;
+use std::time::Duration;
+
+use plymesh_proto::carrier::Remote;
+use plymesh_proto::session::{Event, MAX_PAYLOAD, Session, Signal};
+use plymesh_proto::{Error, Time};
+
+use super::buffer::{RecvBuffer, SendBuffer};
+use super::frame::{
+    self, Ack, Frame, MAX_NUMBER, Violation, number_len, put_ack, put_number, put_stream_header,
+    stream_overhead,
+};
+use super::path::{Content, Control, Outcome, Path, Receiving};
+
+/// Largest datagram.
+pub const MAX_DATAGRAM: usize = MAX_PAYLOAD - 3;
+
+/// Paths of the peer whose packets are acknowledged at the same time.
+const MAX_PEER_PATHS: usize = 64;
+/// Datagrams that wait for being sent, or for being read. The oldest are dropped.
+const MAX_WAITING_DATAGRAMS: usize = 1024;
+/// Do not add a frame with less data than this to a packet that has others.
+const MIN_FRAGMENT: usize = 32;
+
+/// Data that a stream takes beyond what the peer allows to send.
+const MAX_AHEAD: u64 = 64 * 1024;
+
+/// Code for closing a session because the peer violated the protocol.
+const VIOLATION: u16 = 0xff01;
+
+/// Limits of a connection.
+#[derive(Debug, Clone, Copy)]
+pub struct Settings {
+    /// Received data that the application has not read yet, on one stream and in total.
+    pub stream_window: u64,
+    pub connection_window: u64,
+    /// Data that was written but not acknowledged by the peer.
+    pub send_buffer: usize,
+    /// Streams the peer can have open.
+    pub max_streams: u64,
+    /// The connection ends if nothing arrives for this long.
+    pub idle_timeout: Duration,
+    /// Something is sent at least this often.
+    pub keep_alive: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            stream_window: 4 << 20,
+            connection_window: 16 << 20,
+            send_buffer: 8 << 20,
+            max_streams: 256,
+            idle_timeout: Duration::from_secs(60),
+            keep_alive: Duration::from_secs(20),
+        }
+    }
+}
+
+/// What the peer must know before the first message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Params {
+    max_data: u64,
+    max_stream_data: u64,
+    max_streams: u64,
+    idle_timeout: Duration,
+}
+
+impl Settings {
+    /// To be sent in the handshake: pairs of a key and a number.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let idle = self.idle_timeout.as_millis() as u64;
+        let values = [self.connection_window, self.stream_window, self.max_streams, idle];
+        for (key, value) in (1..).zip(values) {
+            put_number(&mut out, key);
+            put_number(&mut out, value);
+        }
+        out
+    }
+}
+
+impl Params {
+    fn decode(bytes: &[u8]) -> Result<Self, Violation> {
+        let mut r = frame::Reader(bytes);
+        let mut values = [None; 4];
+        while !r.0.is_empty() {
+            let (key, value) = (r.number()?, r.number()?);
+            // Others are from later versions and can be ignored.
+            if let Some(v) = key.checked_sub(1).and_then(|k| values.get_mut(k as usize)) {
+                *v = Some(value);
+            }
+        }
+        let [Some(max_data), Some(max_stream_data), Some(max_streams), Some(idle)] = values else {
+            return Err(Violation("missing parameters"));
+        };
+        let idle_timeout = Duration::from_millis(idle.max(1000));
+        Ok(Self { max_data, max_stream_data, max_streams, idle_timeout })
+    }
+}
+
+/// Why a connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnectionError {
+    /// The peer closed it with this code.
+    ClosedByPeer(u16),
+    /// This side closed it.
+    Closed,
+    /// Nothing arrived from the peer for too long.
+    TimedOut,
+    /// The peer does not know the connection any more, probably because it restarted.
+    Reset,
+    /// The maximum lifetime of a session has passed. Connecting again is possible.
+    Expired,
+    /// The peer violated the protocol.
+    Protocol(&'static str),
+}
+
+impl fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ClosedByPeer(code) => write!(f, "closed by the peer with code {code}"),
+            Self::Closed => f.write_str("closed"),
+            Self::TimedOut => f.write_str("timed out"),
+            Self::Reset => f.write_str("the peer restarted"),
+            Self::Expired => f.write_str("maximum lifetime exceeded"),
+            Self::Protocol(what) => write!(f, "the peer violated the protocol: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for ConnectionError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteError {
+    /// Not possible now. The waker will be called.
+    Blocked,
+    /// The peer does not want more data, and gave this reason.
+    Stopped(u64),
+    /// The stream was finished or reset by this side.
+    Finished,
+    Connection(ConnectionError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    /// Not possible now. The waker will be called.
+    Blocked,
+    /// The peer gave up the stream, for this reason.
+    Reset(u64),
+    /// This side stopped reading or has read everything.
+    Finished,
+    Connection(ConnectionError),
+}
+
+/// Figures about a connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stats {
+    pub round_trip_time: Duration,
+    /// Bytes that may be on their way.
+    pub congestion_window: usize,
+    pub sent_packets: u64,
+    pub sent_bytes: u64,
+    pub received_packets: u64,
+    pub received_bytes: u64,
+    pub lost_packets: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// More may be written.
+    Open,
+    /// To be announced with the last data.
+    Due,
+    Sent,
+    Acked,
+}
+
+#[derive(Debug)]
+struct SendHalf {
+    buffer: SendBuffer,
+    limit: u64,
+    end: End,
+    /// Given up, for this reason. `end` then tells whether the peer knows.
+    reset: Option<u64>,
+    stopped: Option<u64>,
+    waker: Option<Waker>,
+}
+
+#[derive(Debug)]
+struct RecvHalf {
+    buffer: RecvBuffer,
+    limit: u64,
+    reset: Option<u64>,
+    /// The application wants nothing more, for this reason.
+    stopped: Option<u64>,
+    /// The application knows that the stream has ended.
+    finished: bool,
+    waker: Option<Waker>,
+}
+
+#[derive(Debug)]
+struct Stream {
+    send: SendHalf,
+    recv: RecvHalf,
+    /// Whether it is in the queue for sending.
+    queued: bool,
+}
+
+impl Stream {
+    fn is_done(&self) -> bool {
+        let received =
+            self.recv.finished || self.recv.stopped.is_some() && self.recv.buffer.size().is_some();
+        self.send.end == End::Acked && self.send.buffer.len() == 0 && received
+    }
+}
+
+fn wake(waker: &mut Option<Waker>) {
+    if let Some(w) = waker.take() {
+        w.wake();
+    }
+}
+
+/// Tasks waiting for the same thing.
+#[derive(Debug, Default)]
+struct Waiting(Vec<Waker>);
+
+impl Waiting {
+    fn add(&mut self, waker: &Waker) {
+        if !self.0.iter().any(|w| w.will_wake(waker)) {
+            self.0.push(waker.clone());
+        }
+    }
+
+    fn wake(&mut self) {
+        self.0.drain(..).for_each(Waker::wake);
+    }
+}
+
+pub struct Connection {
+    session: Session,
+    settings: Settings,
+    error: Option<ConnectionError>,
+    path: Path,
+    receiving: BTreeMap<u32, Receiving>,
+
+    /// 0 or 1, the lowest bit of the streams this side opens.
+    side: u64,
+    streams: HashMap<u64, Stream>,
+    opened: u64,
+    max_opened: u64,
+    peer_opened: u64,
+    peer_closed: u64,
+    max_peer_opened: u64,
+    accepted: VecDeque<u64>,
+
+    peer_stream_window: u64,
+    idle_timeout: Duration,
+    /// Flow control of the whole connection, in each direction.
+    data_sent: u64,
+    max_data_sent: u64,
+    data_received: u64,
+    data_consumed: u64,
+    max_data_received: u64,
+    /// Bytes in all send buffers.
+    buffered: usize,
+
+    ready: VecDeque<u64>,
+    controls: BTreeSet<Control>,
+    datagrams_out: VecDeque<Vec<u8>>,
+    datagrams_in: VecDeque<Vec<u8>>,
+
+    last_received: Time,
+    last_activity: Time,
+    paced_until: Option<Time>,
+    stats: Stats,
+
+    opening: Waiting,
+    accepting: Waiting,
+    writing: Waiting,
+    reading_datagrams: Waiting,
+    closing: Waiting,
+}
+
+impl Connection {
+    /// `side` must differ between the two ends. `params` are the peer's
+    /// [`Settings::encode`].
+    pub fn new(
+        mut session: Session,
+        side: bool,
+        remote: Remote,
+        params: &[u8],
+        settings: Settings,
+        now: Time,
+    ) -> Result<Self, Error> {
+        let params = Params::decode(params).map_err(|v| Error::Decode(v.0))?;
+        let path = Path::new(session.open_path()?, remote, now);
+        Ok(Self {
+            session,
+            settings,
+            error: None,
+            path,
+            receiving: BTreeMap::new(),
+            side: side.into(),
+            streams: HashMap::new(),
+            opened: 0,
+            max_opened: params.max_streams,
+            peer_opened: 0,
+            peer_closed: 0,
+            max_peer_opened: settings.max_streams,
+            accepted: VecDeque::new(),
+            peer_stream_window: params.max_stream_data,
+            idle_timeout: settings.idle_timeout.min(params.idle_timeout),
+            data_sent: 0,
+            max_data_sent: params.max_data,
+            data_received: 0,
+            data_consumed: 0,
+            max_data_received: settings.connection_window,
+            buffered: 0,
+            ready: VecDeque::new(),
+            controls: BTreeSet::new(),
+            datagrams_out: VecDeque::new(),
+            datagrams_in: VecDeque::new(),
+            last_received: now,
+            last_activity: now,
+            paced_until: None,
+            stats: Stats::default(),
+            opening: Waiting::default(),
+            accepting: Waiting::default(),
+            writing: Waiting::default(),
+            reading_datagrams: Waiting::default(),
+            closing: Waiting::default(),
+        })
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session.local_id()
+    }
+
+    #[cfg(test)]
+    pub fn open_streams(&self) -> usize {
+        self.streams.len()
+    }
+
+    pub fn remote(&self) -> Remote {
+        self.path.remote
+    }
+
+    /// Why the connection ended, if it did.
+    pub fn error(&self) -> Option<ConnectionError> {
+        self.error
+    }
+
+    /// Like [`error`](Self::error), but calls the waker when that changes.
+    pub fn wait_closed(&mut self, waker: &Waker) -> Option<ConnectionError> {
+        if self.error.is_none() {
+            self.closing.add(waker);
+        }
+        self.error
+    }
+
+    pub fn stats(&self) -> Stats {
+        Stats {
+            round_trip_time: self.path.rtt.get(),
+            congestion_window: self.path.window(),
+            lost_packets: self.path.lost_packets,
+            ..self.stats
+        }
+    }
+
+    /// Whether the path may be broken, because probes get no answer.
+    pub fn is_suspicious(&self) -> bool {
+        self.path.is_suspicious()
+    }
+
+    // Closing
+
+    /// Ends the connection and tells the peer. Data that it has not acknowledged may
+    /// get lost.
+    pub fn close(&mut self, code: u16) {
+        self.end(ConnectionError::Closed, Some(code));
+    }
+
+    fn end(&mut self, error: ConnectionError, code: Option<u16>) {
+        if self.error.is_some() {
+            return;
+        }
+        self.error = Some(error);
+        if let Some(code) = code {
+            self.session.close(code);
+        }
+        for s in self.streams.values_mut() {
+            wake(&mut s.send.waker);
+            wake(&mut s.recv.waker);
+        }
+        // The other end of the buffers is gone.
+        self.datagrams_out.clear();
+        self.ready.clear();
+        self.controls.clear();
+        for w in [
+            &mut self.opening,
+            &mut self.accepting,
+            &mut self.writing,
+            &mut self.reading_datagrams,
+            &mut self.closing,
+        ] {
+            w.wake();
+        }
+    }
+
+    pub fn signal(&mut self, signal: Signal, now: Time) {
+        self.session.signal(signal, now);
+    }
+
+    /// Whether a packet is a genuine notice that the peer lost the session.
+    pub fn on_reset(&mut self, packet: &[u8]) -> bool {
+        let genuine = self.session.on_reset(packet);
+        if genuine {
+            self.end(ConnectionError::Reset, None);
+        }
+        genuine
+    }
+
+    // Streams
+
+    /// Opens a stream. The peer notices once something is sent on it.
+    pub fn open(&mut self, waker: &Waker) -> Result<u64, WriteError> {
+        self.error.map_or(Ok(()), |e| Err(WriteError::Connection(e)))?;
+        if self.opened == self.max_opened {
+            self.opening.add(waker);
+            return Err(WriteError::Blocked);
+        }
+        let id = self.opened << 2 | self.side;
+        self.opened += 1;
+        self.add_stream(id);
+        Ok(id)
+    }
+
+    fn add_stream(&mut self, id: u64) {
+        let send = SendHalf {
+            buffer: SendBuffer::default(),
+            limit: self.peer_stream_window,
+            end: End::Open,
+            reset: None,
+            stopped: None,
+            waker: None,
+        };
+        let recv = RecvHalf {
+            buffer: RecvBuffer::default(),
+            limit: self.settings.stream_window,
+            reset: None,
+            stopped: None,
+            finished: false,
+            waker: None,
+        };
+        self.streams.insert(id, Stream { send, recv, queued: false });
+    }
+
+    /// The next stream opened by the peer.
+    pub fn accept(&mut self, waker: &Waker) -> Result<u64, ReadError> {
+        if let Some(id) = self.accepted.pop_front() {
+            return Ok(id);
+        }
+        self.error.map_or(Ok(()), |e| Err(ReadError::Connection(e)))?;
+        self.accepting.add(waker);
+        Err(ReadError::Blocked)
+    }
+
+    /// Returns how much of `data` was taken.
+    pub fn write(&mut self, id: u64, data: &[u8], waker: &Waker) -> Result<usize, WriteError> {
+        self.error.map_or(Ok(()), |e| Err(WriteError::Connection(e)))?;
+        let s = self.streams.get_mut(&id).ok_or(WriteError::Finished)?;
+        if let Some(code) = s.send.stopped {
+            return Err(WriteError::Stopped(code));
+        }
+        if s.send.end != End::Open {
+            return Err(WriteError::Finished);
+        }
+        // Data the peer does not want yet must not take the space of other streams.
+        let ahead = MAX_AHEAD.min(self.settings.send_buffer as u64 / 4);
+        let wanted = (s.send.limit + ahead).saturating_sub(s.send.buffer.end());
+        let free = self.settings.send_buffer.saturating_sub(self.buffered);
+        let n = data.len().min(free).min(usize::try_from(wanted).unwrap_or(usize::MAX));
+        if n == 0 && !data.is_empty() {
+            match free {
+                0 => self.writing.add(waker),
+                _ => s.send.waker = Some(waker.clone()),
+            }
+            return Err(WriteError::Blocked);
+        }
+        s.send.buffer.write(&data[..n]);
+        self.buffered += n;
+        self.queue(id);
+        Ok(n)
+    }
+
+    /// No more data will be written. The peer gets all that was.
+    pub fn finish(&mut self, id: u64) -> Result<(), WriteError> {
+        let s = self.streams.get_mut(&id).ok_or(WriteError::Finished)?;
+        if let Some(code) = s.send.stopped {
+            return Err(WriteError::Stopped(code));
+        }
+        if s.send.end != End::Open {
+            return Err(WriteError::Finished);
+        }
+        s.send.end = End::Due;
+        self.queue(id);
+        Ok(())
+    }
+
+    /// Succeeds once the peer has received all data of a finished stream.
+    pub fn wait_finished(&mut self, id: u64, waker: &Waker) -> Result<(), WriteError> {
+        // Streams are only forgotten after that.
+        let Some(s) = self.streams.get_mut(&id) else { return Ok(()) };
+        if let Some(code) = s.send.stopped {
+            return Err(WriteError::Stopped(code));
+        }
+        if s.send.reset.is_some() {
+            return Err(WriteError::Finished);
+        }
+        if s.send.end == End::Acked && s.send.buffer.len() == 0 {
+            return Ok(());
+        }
+        self.error.map_or(Ok(()), |e| Err(WriteError::Connection(e)))?;
+        s.send.waker = Some(waker.clone());
+        Err(WriteError::Blocked)
+    }
+
+    /// Gives up sending. The peer may lose data that it has not read yet.
+    pub fn reset(&mut self, id: u64, code: u64) {
+        let Some(s) = self.streams.get_mut(&id) else { return };
+        let done = s.send.end == End::Acked && s.send.buffer.len() == 0;
+        if s.send.reset.is_some() || done {
+            return;
+        }
+        s.send.reset = Some(code.min(MAX_NUMBER));
+        s.send.end = End::Due;
+        self.buffered -= s.send.buffer.clear();
+        self.controls.insert(Control::Reset(id));
+        self.writing.wake();
+    }
+
+    /// Returns the number of bytes read, which is zero at the end of the stream.
+    pub fn read(&mut self, id: u64, out: &mut [u8], waker: &Waker) -> Result<usize, ReadError> {
+        let error = self.error;
+        let s = self.streams.get_mut(&id).ok_or(ReadError::Finished)?;
+        let r = &mut s.recv;
+        if r.stopped.is_some() || r.finished {
+            return Err(ReadError::Finished);
+        }
+        if let Some(code) = r.reset {
+            r.finished = true;
+            self.forget_if_done(id);
+            return Err(ReadError::Reset(code));
+        }
+        let n = r.buffer.read(out);
+        if r.buffer.is_complete() && n == 0 {
+            r.finished = true;
+            self.forget_if_done(id);
+            return Ok(0);
+        }
+        if n == 0 && !out.is_empty() {
+            r.waker = Some(waker.clone());
+            return Err(error.map_or(ReadError::Blocked, ReadError::Connection));
+        }
+        if r.buffer.size().is_none() {
+            let left = r.limit - r.buffer.start();
+            if left <= self.settings.stream_window / 2 {
+                self.controls.insert(Control::MaxStreamData(id));
+            }
+        }
+        self.consume(n as u64);
+        Ok(n)
+    }
+
+    /// Received data no longer takes memory, so the peer may send more.
+    fn consume(&mut self, bytes: u64) {
+        self.data_consumed += bytes;
+        let left = self.max_data_received - self.data_consumed;
+        if left <= self.settings.connection_window / 2 {
+            self.controls.insert(Control::MaxData);
+        }
+    }
+
+    /// Tells the peer that nothing more will be read.
+    pub fn stop(&mut self, id: u64, code: u64) {
+        let Some(s) = self.streams.get_mut(&id) else { return };
+        if s.recv.stopped.is_some() || s.recv.finished {
+            return;
+        }
+        s.recv.stopped = Some(code.min(MAX_NUMBER));
+        let freed = s.recv.buffer.discard();
+        self.controls.insert(Control::Stop(id));
+        self.consume(freed);
+        self.forget_if_done(id);
+    }
+
+    fn forget_if_done(&mut self, id: u64) {
+        if !self.streams.get(&id).is_some_and(Stream::is_done) {
+            return;
+        }
+        self.streams.remove(&id);
+        if id & 1 != self.side {
+            self.peer_closed += 1;
+            // The peer waits only when it has used up all, so tell it early.
+            let allowed = self.peer_closed + self.settings.max_streams;
+            if allowed - self.max_peer_opened > self.settings.max_streams / 4 {
+                self.controls.insert(Control::MaxStreams);
+            }
+        }
+    }
+
+    fn queue(&mut self, id: u64) {
+        if let Some(s) = self.streams.get_mut(&id)
+            && !s.queued
+        {
+            s.queued = true;
+            self.ready.push_back(id);
+        }
+    }
+
+    // Datagrams
+
+    /// Queues a datagram, which may get lost. If too many are waiting, the oldest is
+    /// dropped. Returns `false` if it is too large.
+    pub fn send_datagram(&mut self, data: &[u8]) -> Result<bool, ConnectionError> {
+        self.error.map_or(Ok(()), Err)?;
+        if data.len() > MAX_DATAGRAM {
+            return Ok(false);
+        }
+        if self.datagrams_out.len() == MAX_WAITING_DATAGRAMS {
+            self.datagrams_out.pop_front();
+        }
+        self.datagrams_out.push_back(data.to_vec());
+        Ok(true)
+    }
+
+    pub fn recv_datagram(&mut self, waker: &Waker) -> Result<Vec<u8>, ReadError> {
+        if let Some(d) = self.datagrams_in.pop_front() {
+            return Ok(d);
+        }
+        self.error.map_or(Ok(()), |e| Err(ReadError::Connection(e)))?;
+        self.reading_datagrams.add(waker);
+        Err(ReadError::Blocked)
+    }
+
+    // Receiving
+
+    /// Processes a packet for this session. Returns a signal for the
+    /// [`Resolver`](plymesh_proto::simultaneous::Resolver).
+    pub fn receive(&mut self, packet: &[u8], now: Time) -> Option<Signal> {
+        let received = match self.session.open(packet, now) {
+            Ok(r) => r,
+            Err(Error::Expired) => {
+                self.end(ConnectionError::Expired, None);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        self.last_received = now;
+        self.stats.received_packets += 1;
+        self.stats.received_bytes += packet.len() as u64;
+        let (mut eliciting, mut signal) = (false, None);
+        match received.event {
+            Event::Data(data) if self.error.is_none() => match self.on_frames(&data, now) {
+                Ok(e) => eliciting = e,
+                Err(Violation(what)) => {
+                    self.end(ConnectionError::Protocol(what), Some(VIOLATION));
+                    return None;
+                }
+            },
+            Event::Closed(code) => self.end(ConnectionError::ClosedByPeer(code), None),
+            Event::Signal(s) => signal = Some(s),
+            _ => {}
+        }
+        if self.receiving.len() == MAX_PEER_PATHS && !self.receiving.contains_key(&received.path) {
+            let oldest = self.receiving.iter().min_by_key(|(_, r)| r.last_used).map(|(p, _)| *p);
+            oldest.map(|p| self.receiving.remove(&p));
+        }
+        let r = self.receiving.entry(received.path).or_default();
+        r.on_packet(received.number, eliciting, now);
+        r.trim();
+        signal
+    }
+
+    /// Returns whether there was anything that needs an acknowledgement.
+    fn on_frames(&mut self, data: &[u8], now: Time) -> Result<bool, Violation> {
+        let mut r = frame::Reader(data);
+        let mut eliciting = false;
+        while !r.0.is_empty() {
+            let frame = Frame::decode(&mut r)?;
+            eliciting |= !matches!(frame, Frame::Ack(_));
+            match frame {
+                Frame::Ping => {}
+                Frame::Ack(ack) => self.on_ack(&ack, now)?,
+                Frame::Stream { id, offset, data, fin } => {
+                    self.on_stream_data(id, offset, data, fin)?;
+                }
+                Frame::Reset { id, code, size } => self.on_stream_reset(id, code, size)?,
+                Frame::Stop { id, code } => {
+                    if let Some(s) = self.stream(id)?
+                        && s.send.reset.is_none()
+                        && s.send.end != End::Acked
+                    {
+                        s.send.stopped = Some(code);
+                        wake(&mut s.send.waker);
+                        self.reset(id, code);
+                    }
+                }
+                Frame::MaxData(max) => {
+                    if max > self.max_data_sent {
+                        self.max_data_sent = max;
+                        let waiting: Vec<_> = self.streams.keys().copied().collect();
+                        waiting.into_iter().for_each(|id| self.queue(id));
+                    }
+                }
+                Frame::MaxStreamData { id, max } => {
+                    if let Some(s) = self.stream(id)? {
+                        s.send.limit = s.send.limit.max(max);
+                        wake(&mut s.send.waker);
+                        self.queue(id);
+                    }
+                }
+                Frame::MaxStreams(max) => {
+                    self.max_opened = self.max_opened.max(max.min(MAX_NUMBER >> 2));
+                    self.opening.wake();
+                }
+                Frame::Datagram(data) => {
+                    if self.datagrams_in.len() == MAX_WAITING_DATAGRAMS {
+                        self.datagrams_in.pop_front();
+                    }
+                    self.datagrams_in.push_back(data.to_vec());
+                    self.reading_datagrams.wake();
+                }
+            }
+        }
+        Ok(eliciting)
+    }
+
+    /// Finds a stream, opening it if the peer just did. Returns `None` for streams
+    /// that have ended, whose frames can still arrive.
+    fn stream(&mut self, id: u64) -> Result<Option<&mut Stream>, Violation> {
+        let number = id >> 2;
+        if id & 2 != 0 {
+            return Err(Violation("unknown kind of stream"));
+        }
+        if id & 1 == self.side {
+            if number >= self.opened {
+                return Err(Violation("stream was never opened"));
+            }
+        } else if number >= self.max_peer_opened {
+            return Err(Violation("too many streams"));
+        } else {
+            // Those before it must have been opened, too.
+            while self.peer_opened <= number {
+                let id = self.peer_opened << 2 | (self.side ^ 1);
+                self.add_stream(id);
+                self.accepted.push_back(id);
+                self.peer_opened += 1;
+                self.accepting.wake();
+            }
+        }
+        Ok(self.streams.get_mut(&id))
+    }
+
+    fn on_stream_data(
+        &mut self,
+        id: u64,
+        offset: u64,
+        data: &[u8],
+        fin: bool,
+    ) -> Result<(), Violation> {
+        let Some(s) = self.stream(id)? else { return Ok(()) };
+        let before = s.recv.buffer.highest();
+        s.recv.buffer.insert(offset, data, fin, s.recv.limit)?;
+        let new = s.recv.buffer.highest() - before;
+        let freed = if s.recv.stopped.is_some() { s.recv.buffer.discard() } else { 0 };
+        wake(&mut s.recv.waker);
+        self.on_received(new)?;
+        self.consume(freed);
+        self.forget_if_done(id);
+        Ok(())
+    }
+
+    fn on_received(&mut self, new: u64) -> Result<(), Violation> {
+        self.data_received += new;
+        match self.data_received > self.max_data_received {
+            true => Err(Violation("flow control exceeded")),
+            false => Ok(()),
+        }
+    }
+
+    fn on_stream_reset(&mut self, id: u64, code: u64, size: u64) -> Result<(), Violation> {
+        let Some(s) = self.stream(id)? else { return Ok(()) };
+        let r = &mut s.recv;
+        if size > r.limit {
+            return Err(Violation("flow control exceeded"));
+        }
+        if r.finished {
+            return Ok(());
+        }
+        let before = r.buffer.highest();
+        let freed = r.buffer.abandon(size)?;
+        let new = size - before;
+        if r.stopped.is_none() {
+            r.reset.get_or_insert(code);
+            wake(&mut r.waker);
+        }
+        self.on_received(new)?;
+        self.consume(freed);
+        self.forget_if_done(id);
+        Ok(())
+    }
+
+    fn on_ack(&mut self, ack: &Ack, now: Time) -> Result<(), Violation> {
+        // Acknowledgements for earlier paths no longer matter.
+        if ack.path != u64::from(self.path.id.get()) {
+            return Ok(());
+        }
+        if self.session.next_number(self.path.id).is_none_or(|next| ack.ranges[0].end > next) {
+            return Err(Violation("acknowledged a packet that was never sent"));
+        }
+        let outcome = self.path.on_ack(ack, now);
+        self.process(outcome);
+        Ok(())
+    }
+
+    fn process(&mut self, outcome: Outcome) {
+        let before = self.buffered;
+        for content in outcome.acked {
+            match content {
+                Content::Stream { id, range, fin } => {
+                    let Some(s) = self.streams.get_mut(&id) else { continue };
+                    if s.send.reset.is_some() {
+                        continue;
+                    }
+                    self.buffered -= s.send.buffer.ack(range);
+                    if fin {
+                        s.send.end = End::Acked;
+                    }
+                    if s.send.end == End::Acked && s.send.buffer.len() == 0 {
+                        wake(&mut s.send.waker);
+                        self.forget_if_done(id);
+                    }
+                }
+                Content::Control(Control::Reset(id)) => {
+                    if let Some(s) = self.streams.get_mut(&id) {
+                        s.send.end = End::Acked;
+                        self.forget_if_done(id);
+                    }
+                }
+                Content::Control(_) | Content::Datagram => {}
+                Content::Ack { path, newest } => {
+                    if let Some(r) = self.receiving.get_mut(&path) {
+                        r.confirmed(newest);
+                    }
+                }
+            }
+        }
+        for content in outcome.lost {
+            match content {
+                Content::Stream { id, range, fin } => {
+                    let Some(s) = self.streams.get_mut(&id) else { continue };
+                    if s.send.reset.is_some() {
+                        continue;
+                    }
+                    s.send.buffer.lose(range);
+                    if fin && s.send.end == End::Sent {
+                        s.send.end = End::Due;
+                    }
+                    self.queue(id);
+                }
+                Content::Control(c) => {
+                    self.controls.insert(c);
+                }
+                Content::Ack { .. } | Content::Datagram => {}
+            }
+        }
+        if self.buffered < before {
+            self.writing.wake();
+        }
+    }
+
+    // Sending
+
+    /// Packets sent before now are lost, because the connection to the relay or peer
+    /// was interrupted. Sends them again without delay.
+    pub fn on_interrupted(&mut self, now: Time) {
+        let outcome = self.path.on_interrupted(now);
+        self.process(outcome);
+        self.controls.insert(Control::Ping);
+    }
+
+    /// Next packet to send. Call until it returns `None`, after every change and at
+    /// [`next_wakeup`](Self::next_wakeup).
+    pub fn poll(&mut self, now: Time) -> Option<Vec<u8>> {
+        self.paced_until = None;
+        if self.error.is_none() {
+            self.on_timers(now);
+        }
+        match self.session.poll(self.path.id, now) {
+            Ok(Some(packet)) => return Some(self.count(packet)),
+            Ok(None) => {}
+            Err(_) => self.end(ConnectionError::Expired, None),
+        }
+        if self.error.is_some() {
+            return None;
+        }
+        let (payload, content) = self.next_payload(now)?;
+        let number = self.session.next_number(self.path.id)?;
+        let packet = match self.session.seal(self.path.id, &payload, now) {
+            Ok(p) => p,
+            Err(_) => {
+                self.end(ConnectionError::Expired, None);
+                return None;
+            }
+        };
+        if let Some(content) = content {
+            self.path.on_sent(number, packet.len(), content, now);
+            self.last_activity = now;
+        }
+        Some(self.count(packet))
+    }
+
+    fn count(&mut self, packet: Vec<u8>) -> Vec<u8> {
+        self.stats.sent_packets += 1;
+        self.stats.sent_bytes += packet.len() as u64;
+        packet
+    }
+
+    fn on_timers(&mut self, now: Time) {
+        if self.session.is_closed(now) {
+            return self.end(ConnectionError::Expired, None);
+        }
+        if now >= self.last_received + self.idle_timeout {
+            return self.end(ConnectionError::TimedOut, Some(0));
+        }
+        if now >= self.last_activity + self.settings.keep_alive {
+            self.last_activity = now;
+            self.controls.insert(Control::Ping);
+        }
+        let outcome = self.path.on_timeout(now);
+        self.process(outcome);
+    }
+
+    /// Builds the content of a packet, and what to remember about it if it needs an
+    /// acknowledgement.
+    fn next_payload(&mut self, now: Time) -> Option<(Vec<u8>, Option<Vec<Content>>)> {
+        let mut out = Vec::with_capacity(MAX_PAYLOAD);
+        let mut content = Vec::new();
+        let ack_due = self.receiving.values().any(|r| r.ack_at().is_some_and(|at| now >= at));
+        let wants =
+            !self.controls.is_empty() || !self.datagrams_out.is_empty() || !self.ready.is_empty();
+        let mut may_send = false;
+        if wants && self.path.has_room() {
+            self.paced_until = self.path.paced_until(now);
+            may_send = self.paced_until.is_none();
+        }
+        if ack_due || may_send {
+            let mut crowded = false;
+            for (path, r) in &mut self.receiving {
+                if r.is_unanswered() && out.len() < MAX_PAYLOAD / 2 {
+                    crowded |= r.is_crowded();
+                    if let Some((ranges, newest, delay)) = r.acknowledge(now) {
+                        put_ack(&mut out, *path, ranges, delay.as_micros() as u64);
+                        content.push(Content::Ack { path: *path, newest });
+                    }
+                }
+            }
+            if crowded && self.path.in_flight() == 0 {
+                self.controls.insert(Control::Ping);
+                may_send = true;
+            }
+        }
+        let acks = content.len();
+        if may_send {
+            self.put_controls(&mut out, &mut content);
+            self.put_datagrams(&mut out, &mut content);
+            self.put_streams(&mut out, &mut content);
+            if content.len() == acks {
+                self.path.on_idle();
+            }
+        }
+        let eliciting = content.len() > acks;
+        (!out.is_empty()).then(|| (out, eliciting.then_some(content)))
+    }
+
+    fn put_controls(&mut self, out: &mut Vec<u8>, content: &mut Vec<Content>) {
+        while out.len() + 32 <= MAX_PAYLOAD
+            && let Some(c) = self.controls.pop_first()
+        {
+            let frame = match c {
+                Control::Ping => Frame::Ping,
+                Control::MaxData => {
+                    self.max_data_received = self.data_consumed + self.settings.connection_window;
+                    Frame::MaxData(self.max_data_received)
+                }
+                Control::MaxStreams => {
+                    self.max_peer_opened = self.peer_closed + self.settings.max_streams;
+                    Frame::MaxStreams(self.max_peer_opened)
+                }
+                Control::MaxStreamData(id) => {
+                    let Some(s) = self.streams.get_mut(&id) else { continue };
+                    if s.recv.buffer.size().is_some() || s.recv.stopped.is_some() {
+                        continue;
+                    }
+                    s.recv.limit = s.recv.buffer.start() + self.settings.stream_window;
+                    Frame::MaxStreamData { id, max: s.recv.limit }
+                }
+                Control::Reset(id) => {
+                    let Some(s) = self.streams.get_mut(&id) else { continue };
+                    let Some(code) = s.send.reset.filter(|_| s.send.end != End::Acked) else {
+                        continue;
+                    };
+                    s.send.end = End::Sent;
+                    Frame::Reset { id, code, size: s.send.buffer.sent() }
+                }
+                Control::Stop(id) => {
+                    let Some(s) = self.streams.get(&id) else { continue };
+                    let Some(code) = s.recv.stopped.filter(|_| s.recv.buffer.size().is_none())
+                    else {
+                        continue;
+                    };
+                    Frame::Stop { id, code }
+                }
+            };
+            frame.encode(out);
+            content.push(Content::Control(c));
+        }
+    }
+
+    fn put_datagrams(&mut self, out: &mut Vec<u8>, content: &mut Vec<Content>) {
+        while let Some(d) = self.datagrams_out.front()
+            && out.len() + 1 + number_len(d.len() as u64) + d.len() <= MAX_PAYLOAD
+        {
+            Frame::Datagram(d).encode(out);
+            self.datagrams_out.pop_front();
+            content.push(Content::Datagram);
+        }
+    }
+
+    fn put_streams(&mut self, out: &mut Vec<u8>, content: &mut Vec<Content>) {
+        for _ in 0..self.ready.len() {
+            let Some(id) = self.ready.pop_front() else { return };
+            let Some(s) = self.streams.get_mut(&id) else { continue };
+            s.queued = false;
+            if s.send.reset.is_some() {
+                continue;
+            }
+            let buffer = &mut s.send.buffer;
+            let credit = self.max_data_sent - self.data_sent;
+            let limit = s.send.limit.min(buffer.sent().saturating_add(credit));
+            let next = buffer.next_offset(limit);
+            // The end alone, if all data was sent already.
+            let only_end =
+                next.is_none() && s.send.end == End::Due && buffer.sent() == buffer.end();
+            let Some(offset) = next.or(only_end.then_some(buffer.end())) else { continue };
+            let space = MAX_PAYLOAD - out.len();
+            let overhead = stream_overhead(id, offset, space);
+            if space < overhead + if only_end { 0 } else { MIN_FRAGMENT } {
+                s.queued = true;
+                self.ready.push_front(id);
+                return;
+            }
+            let before = buffer.sent();
+            let range: Range<u64> = match only_end {
+                true => offset..offset,
+                false => match buffer.next(space - overhead, limit) {
+                    Some(r) => r,
+                    None => continue,
+                },
+            };
+            self.data_sent += buffer.sent() - before;
+            let fin = s.send.end != End::Open && range.end == buffer.end();
+            if fin && s.send.end == End::Due {
+                s.send.end = End::Sent;
+            }
+            put_stream_header(out, id, offset, (range.end - range.start) as usize, fin);
+            buffer.copy(range.clone(), out);
+            if buffer.next_offset(limit).is_some() || s.send.end == End::Due {
+                s.queued = true;
+                self.ready.push_back(id);
+            }
+            content.push(Content::Stream { id, range, fin });
+        }
+    }
+
+    /// When to call [`poll`](Self::poll) next.
+    pub fn next_wakeup(&self) -> Option<Time> {
+        let session = self.session.next_wakeup();
+        if self.error.is_some() {
+            return session;
+        }
+        let wants =
+            !self.controls.is_empty() || !self.datagrams_out.is_empty() || !self.ready.is_empty();
+        let send_now = wants && self.path.has_room() && self.paced_until.is_none();
+        self.receiving
+            .values()
+            .filter_map(Receiving::ack_at)
+            .chain(session)
+            .chain(self.path.next_timeout())
+            .chain(self.paced_until)
+            .chain(send_now.then_some(Time::ZERO))
+            .chain([self.last_received + self.idle_timeout])
+            .chain([self.last_activity + self.settings.keep_alive])
+            .min()
+    }
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("session", &self.session)
+            .field("path", &self.path)
+            .field("streams", &self.streams.len())
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}

@@ -16,6 +16,8 @@ use crate::session::MAX_PAYLOAD;
 use crate::wire::{Reader, Writer};
 use crate::{Error, RelayAddress};
 
+/// Application protocol of sessions between nodes and relays.
+pub const RELAY_PROTOCOL: &[u8] = b"plymesh-relay/0";
 /// Longest access token.
 pub const MAX_TOKEN: usize = 256;
 /// Most candidates in one message.
