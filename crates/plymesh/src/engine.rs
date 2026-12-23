@@ -36,6 +36,9 @@ const MAX_INCOMING: usize = 256;
 /// Relays of other nodes are left if they were not needed for between one and two of
 /// these.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// If a connection was active and then receives nothing for this long, the relay may have
+/// lost this node. One that only receives would not notice otherwise.
+const QUIET: Duration = Duration::from_secs(1);
 /// Notices about unknown sessions per second.
 const MAX_RESETS: u32 = 100;
 /// Codes for closing connections that the application never saw.
@@ -113,6 +116,8 @@ struct Entry {
     /// When it dropped the last one, if data was left.
     released: Option<Time>,
     closed: Option<Time>,
+    /// When to make sure that the relay still works.
+    quiet_at: Option<Time>,
     /// Waits in the queue for sending.
     queued: bool,
     timer: Option<Time>,
@@ -630,6 +635,7 @@ impl Engine {
             handles: 0,
             released: None,
             closed: None,
+            quiet_at: None,
             queued: false,
             timer: None,
         };
@@ -806,6 +812,7 @@ impl Engine {
             let Some(e) = self.connections.get_mut(&id) else {
                 return self.send_reset(from, packet, now);
             };
+            e.quiet_at = relay_of(&from).map(|_| now + QUIET);
             if let Some(signal) = e.conn.receive(packet, now) {
                 let (key, attempt) = (e.key.clone(), e.attempt);
                 self.resolve(&key, |r| r.on_signal(attempt, signal), now);
@@ -1049,8 +1056,9 @@ impl Engine {
         }
         let open = e.conn.error().is_none();
         let flush = e.released.filter(|_| open).map(|at| at + FLUSH_TIMEOUT);
-        let mut wakeup = e.conn.next_wakeup().into_iter().chain(flush).min();
-        if e.conn.is_suspicious()
+        let quiet = e.quiet_at.take_if(|at| now >= *at).is_some();
+        let mut wakeup = e.conn.next_wakeup().into_iter().chain(flush).chain(e.quiet_at).min();
+        if (quiet || e.conn.is_suspicious())
             && let Some(h) = relay_of(&e.conn.remote()).and_then(|i| self.relays.get_mut(&i))
         {
             h.relay.check(now);

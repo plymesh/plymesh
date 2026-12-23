@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use plymesh_proto::RelayAddress;
-use plymesh_proto::control::{Candidate, FromRelay, RELAY_PROTOCOL, ToRelay, Transport};
+use plymesh_proto::control::{self, Candidate, FromRelay, RELAY_PROTOCOL, ToRelay, Transport};
 use plymesh_proto::handshake::Standing;
 use plymesh_proto::session::{Event, PathId, Session};
 
@@ -25,20 +25,27 @@ fn addr(node: usize) -> SocketAddr {
     ([10, 0, 0, node as u8], 1).into()
 }
 
-fn index(addr: SocketAddr) -> usize {
-    match addr {
-        SocketAddr::V4(a) => a.ip().octets()[3].into(),
-        SocketAddr::V6(_) => unreachable!(),
-    }
+/// An address where nobody is, which is tried first.
+fn nowhere() -> SocketAddr {
+    ([9, 0, 0, 1], 1).into()
 }
+
+fn index(address: SocketAddr) -> Option<usize> {
+    (0..=RELAY).find(|n| addr(*n) == address)
+}
+
+/// The last value tells whether it is registered.
+type Client = (Session, PathId, NodeId, bool);
 
 /// Does as little as possible. The real one is tested together with nodes elsewhere.
 struct FakeRelay {
     key: Arc<SecretKey>,
     listener: Listener,
-    clients: HashMap<Remote, (Session, PathId, NodeId, bool)>,
+    clients: HashMap<Remote, Client>,
     outgoing: VecDeque<(Remote, Vec<u8>)>,
     refuse: bool,
+    handshakes: usize,
+    lookups: usize,
 }
 
 fn relay_address(node: &NodeId) -> RelayAddress {
@@ -50,7 +57,15 @@ impl FakeRelay {
         let config = handshake::Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL);
         let accept = Arc::new(|_, _: &NodeId, _: &[u8]| Decision::Accept(Standing::Idle));
         let listener = Listener::new(config.unwrap(), Limits::default(), accept).unwrap();
-        Self { key, listener, clients: HashMap::new(), outgoing: VecDeque::new(), refuse: false }
+        Self {
+            key,
+            listener,
+            clients: HashMap::new(),
+            outgoing: VecDeque::new(),
+            refuse: false,
+            handshakes: 0,
+            lookups: 0,
+        }
     }
 
     fn registered(&self, address: RelayAddress) -> Option<Remote> {
@@ -86,7 +101,7 @@ impl FakeRelay {
         }
         if let Some(a) = self.listener.receive(from, packet, now) {
             let (mut session, peer) = (a.established.session, a.established.peer);
-            self.clients.retain(|_, c| c.2 != peer);
+            self.handshakes += 1;
             let path = session.open_path().unwrap();
             self.clients.insert(from, (session, path, peer, false));
         }
@@ -99,12 +114,20 @@ impl FakeRelay {
                 FromRelay::Refused { request, reason: Refusal::NotAllowed }
             }
             ToRelay::Register { request, .. } => {
+                let peer = self.clients[&from].2;
+                // The node has reconnected.
+                let old = |r: &Remote, c: &mut Client| *r != from && c.2 == peer && c.3;
+                for (r, mut c) in self.clients.extract_if(old) {
+                    c.0.close(control::close::REPLACED);
+                    self.outgoing.push_back((r, c.0.poll(c.1, now).unwrap().unwrap()));
+                }
                 let c = self.clients.get_mut(&from).unwrap();
                 c.3 = true;
                 let address = relay_address(&c.2);
                 FromRelay::Registered { request, address, observed, revocations: 0 }
             }
             ToRelay::Lookup { request, node, .. } => {
+                self.lookups += 1;
                 let address = relay_address(&node);
                 let address = self.registered(address).map(|_| address);
                 FromRelay::Found { request, address }
@@ -149,10 +172,15 @@ struct World {
     loss: u64,
     udp_to_relay: bool,
     udp_direct: bool,
+    resolvable: bool,
+    resolved: usize,
     /// Which node has each TCP connection to the relay.
     tcp: BTreeMap<u64, usize>,
     connections: u64,
+    tcp_delay: Duration,
     busy: bool,
+    /// Also busy.
+    busy_link: Option<Remote>,
     delivered: usize,
 }
 
@@ -189,9 +217,13 @@ impl World {
             loss: 0,
             udp_to_relay: true,
             udp_direct: true,
+            resolvable: true,
+            resolved: 0,
             tcp: BTreeMap::new(),
             connections: 0,
+            tcp_delay: 12 * MS,
             busy: false,
+            busy_link: None,
             delivered: 0,
         };
         for _ in 0..nodes {
@@ -233,7 +265,9 @@ impl World {
     fn send(&mut self, from: usize, to: Remote, packet: Vec<u8>) {
         let (receiver, source) = match to {
             Remote::Udp(a) => {
-                let to = index(a);
+                let Some(to) = index(a).filter(|n| *n == RELAY || *n < self.nodes.len()) else {
+                    return;
+                };
                 let relayed = from == RELAY || to == RELAY;
                 let open = if relayed { self.udp_to_relay } else { self.udp_direct };
                 if !open || self.rng.below(100) < self.loss {
@@ -250,7 +284,7 @@ impl World {
         };
         let delay = match to {
             Remote::Udp(_) => MS * (10 + self.rng.below(3) as u32),
-            _ => MS * 12,
+            _ => self.tcp_delay,
         };
         self.sequence += 1;
         self.queue.insert((self.now + delay, self.sequence), (receiver, source, packet));
@@ -263,7 +297,9 @@ impl World {
                 assert_eq!(self.nodes[n].relay_hosts(relay), ["relay.test:1"]);
                 match task {
                     Task::Resolve => {
-                        self.nodes[n].on_resolved(relay, vec![addr(RELAY)], self.now);
+                        self.resolved += 1;
+                        let found = if self.resolvable { vec![addr(RELAY)] } else { vec![] };
+                        self.nodes[n].on_resolved(relay, found, self.now);
                     }
                     Task::ConnectTcp(a) => {
                         assert_eq!(a, addr(RELAY));
@@ -277,8 +313,9 @@ impl World {
                     }
                 }
             }
-            let busy = self.busy;
-            while let Some((to, p)) = self.nodes[n].poll(self.now, |_| !busy) {
+            let (busy, link) = (self.busy, self.busy_link);
+            while let Some((to, p)) = self.nodes[n].poll(self.now, |to| !busy && Some(*to) != link)
+            {
                 self.send(n, to, p);
             }
             for r in self.nodes[n].take_unused() {
@@ -492,8 +529,12 @@ fn connections_survive_relay_restarts() {
             w.loss = seed % 3;
             let a = w.connect(0, w.by_relay(1)).unwrap();
             let b = w.accept(1);
-            let mut restarts = 0;
+            let (mut restarts, mut last) = (0, (0, w.now));
             w.transfer((0, a), (1, b), 6 << 20, |w, received| {
+                if received > last.0 {
+                    last = (received, w.now);
+                }
+                assert!(w.now < last.1 + 3 * SECOND, "{udp} {seed} takes too long");
                 if received > (restarts + 1) << 20 && restarts < 3 {
                     restarts += 1;
                     w.restart_relay();
@@ -612,7 +653,9 @@ fn offline_nodes_time_out_and_can_come_later() {
     let started = w.now;
     assert_eq!(w.connect(0, to.clone()), Err(ConnectError::TimedOut));
     assert!(w.now >= started + CONNECT_TIMEOUT && w.now < started + CONNECT_TIMEOUT + SECOND);
+    let lookups = w.relay.lookups;
     w.assert_clean();
+    assert_eq!(w.relay.lookups, lookups, "nobody is waiting any more");
     // Found soon after it appears.
     w.nodes[0].connect(to.clone(), PROTOCOL, w.now).unwrap();
     w.run(5 * SECOND);
@@ -623,22 +666,18 @@ fn offline_nodes_time_out_and_can_come_later() {
 
 #[test]
 fn other_ways_are_tried() {
-    let mut w = World::new(2, 8);
     // The first address is wrong, the second one leads to another node.
-    let third = w.add(options(new_key(), vec![]));
-    let wrong = NodeAddr::new(w.id(1)).with_direct(addr(100)).with_direct(addr(third));
-    let mut right = wrong.clone().with_direct(addr(1));
-    w.nodes.push(Engine::new(options(new_key(), vec![]), w.now).unwrap());
-    let started = w.now;
+    let mut w = World::new(4, 8);
+    let right = w.direct(3).with_direct(nowhere()).with_direct(addr(0));
+    assert_eq!(right.direct.first(), Some(&nowhere()));
     w.udp_to_relay = false;
     w.relay_up = false;
-    w.connect(3, right.clone()).unwrap();
-    assert!(w.now < started + 7 * SECOND, "took {:?}", w.now - started);
+    let started = w.now;
+    w.connect(1, right.clone()).unwrap();
+    let took = w.now - started;
+    assert!((2 * SECOND..7 * SECOND).contains(&took), "took {took:?}");
     // With a relay that does not work.
-    right.relays.insert(w.relay_addr());
-    w.nodes[0].connect(right.clone(), PROTOCOL, w.now).unwrap();
-    w.wait(CONNECT_TIMEOUT, |w| w.nodes[0].poll_connect(right.node, PROTOCOL, Waker::noop()))
-        .unwrap();
+    w.connect(2, right.with_relay(w.relay_addr())).unwrap();
 }
 
 #[test]
@@ -679,7 +718,9 @@ fn giving_up_leaves_nothing_behind() {
         w.nodes[0].connect(to.clone(), PROTOCOL, w.now).unwrap();
         w.run(MS * delay);
         w.nodes[0].cancel_connect(to.node, PROTOCOL, w.now);
+        assert!(w.nodes[0].peers.values().all(|p| p.dial.is_none()));
         w.run(SECOND);
+        assert!(w.nodes[0].connections.values().all(|e| e.conn.error().is_some()));
         while let Some(id) = w.nodes[1].accept(Waker::noop()) {
             w.release((1, id.unwrap()));
         }
@@ -721,10 +762,12 @@ fn relays_of_others_are_left_when_no_longer_needed() {
             assert_eq!(w.error((n, a)), None);
             assert_eq!(w.nodes[n].relays.len(), 1);
             w.release((n, a));
-            // Before it is forgotten, and after that.
-            w.run(65 * SECOND);
+            // Connecting again must work although it is being left.
+            w.wait(65 * SECOND, |w| {
+                w.nodes[n].relays.values().all(|h| h.relay.is_closed()).then_some(())
+            });
         }
-        w.run(60 * SECOND);
+        w.run(95 * SECOND);
         assert_eq!(w.nodes[n].relays.len(), 0);
         assert_eq!(w.relay.clients.len(), 1);
         assert_eq!(w.nodes[0].relays.len(), 1);
@@ -869,4 +912,167 @@ fn undeliverable_data_does_not_keep_a_connection_forever() {
     assert_eq!(w.error((0, a)), None);
     w.run(2 * SECOND);
     assert_eq!(w.error((0, a)), Some(ConnectionError::Closed));
+}
+
+/// The node with the smaller ID must give up its own attempt early.
+#[test]
+fn an_attempt_that_hangs_does_not_delay_the_one_of_the_peer() {
+    for lost in 0..2 {
+        let mut w = World::without_relay(2, 19);
+        let ids = [w.id(0), w.id(1)];
+        let nowhere = NodeAddr::new(ids[1 - lost]).with_direct(nowhere());
+        w.nodes[lost].connect(nowhere, PROTOCOL, w.now).unwrap();
+        w.run(50 * MS);
+        let right = w.direct(lost);
+        w.nodes[1 - lost].connect(right, PROTOCOL, w.now).unwrap();
+        for n in 0..2 {
+            let poll = |w: &mut World| w.nodes[n].poll_connect(ids[1 - n], PROTOCOL, Waker::noop());
+            w.wait(3 * SECOND, poll).unwrap();
+        }
+    }
+}
+
+#[test]
+fn addresses_are_tried_again() {
+    let mut w = World::without_relay(2, 20);
+    w.udp_direct = false;
+    let to = w.direct(1);
+    w.nodes[0].connect(to.clone(), PROTOCOL, w.now).unwrap();
+    w.run(attempt::TIMEOUT + 100 * MS);
+    w.udp_direct = true;
+    w.wait(3 * SECOND, |w| w.nodes[0].poll_connect(to.node, PROTOCOL, Waker::noop())).unwrap();
+}
+
+/// Only the relay itself can deliver packets of other nodes, and only for this one.
+#[test]
+fn relayed_packets_must_come_from_the_relay() {
+    let mut w = World::new(2, 21);
+    w.run(SECOND);
+    let to = w.by_relay(1);
+    w.nodes[0].connect(to, PROTOCOL, w.now).unwrap();
+    let (from, packet) = w.wait(SECOND, |w| {
+        let mut on_way = w.queue.values().filter(|(to, ..)| *to == 1);
+        on_way.find(|p| Relayed::decode(&p.2).is_ok()).map(|p| (p.1, p.2.clone()))
+    });
+    w.queue.clear();
+    let pending = |w: &World| w.nodes[1].listener.as_ref().unwrap().pending();
+    w.nodes[1].receive(Remote::Udp(addr(77)), &packet, w.now);
+    assert_eq!(pending(&w), 0);
+    let mut other = Relayed::decode(&packet).unwrap();
+    other.destination = RelayAddress(5);
+    w.nodes[1].receive(from, &other.encode().unwrap(), w.now);
+    assert_eq!(pending(&w), 0);
+    w.nodes[1].receive(from, &packet, w.now);
+    assert_eq!(pending(&w), 1);
+}
+
+#[test]
+fn a_new_link_is_used_although_the_old_one_was_busy() {
+    let mut w = World::new(2, 22);
+    w.udp_to_relay = false;
+    let a = w.connect(0, w.by_relay(1)).unwrap();
+    let b = w.accept(1);
+    w.transfer((0, a), (1, b), 4 << 20, |w, received| {
+        if received > 1 << 20 && w.busy_link.is_none() {
+            w.busy_link = w.nodes[0].relays.values().next().unwrap().relay.link();
+            w.wait(SECOND, |w| (!w.nodes[0].blocked.is_empty()).then_some(()));
+            w.restart_relay();
+        }
+    });
+    assert!(w.busy_link.is_some());
+}
+
+#[test]
+fn interrupted_connections_continue_at_once() {
+    let mut w = World::new(2, 23);
+    let a = w.connect(0, w.by_relay(1)).unwrap();
+    let b = w.accept(1);
+    let (mut outage, mut online, mut resumed) = (None, None, None);
+    w.transfer((0, a), (1, b), 4 << 20, |w, received| {
+        if received > 1 << 20 && outage.is_none() {
+            w.restart_relay();
+            w.relay_up = false;
+            outage = Some((w.now, 0));
+        }
+        let Some((since, before)) = &mut outage else { return };
+        if w.now < *since + 20 * SECOND {
+            *before = received;
+            return;
+        }
+        w.relay_up = true;
+        if online.is_none() && w.nodes.iter().all(|n| !n.online_relays().is_empty()) {
+            online = Some(w.now);
+        }
+        if resumed.is_none() && received > *before {
+            resumed = Some(w.now);
+        }
+    });
+    let took = resumed.unwrap().saturating_sub(online.unwrap());
+    assert!(took < 150 * MS, "{took:?}");
+}
+
+#[test]
+fn idle_nodes_stay_registered() {
+    let mut w = World::new(1, 24);
+    w.run(200 * SECOND);
+    assert_eq!((w.relay.handshakes, w.resolved), (1, 1));
+    // A restart is noticed with the next ping.
+    w.restart_relay();
+    w.wait(16 * SECOND, |w| (w.relay.clients.len() == 1).then_some(()));
+}
+
+#[test]
+fn unreachable_relays_are_not_tried_all_the_time() {
+    let mut w = World::new(1, 25);
+    w.resolvable = false;
+    w.run(100 * SECOND);
+    assert!((8..13).contains(&w.resolved), "{}", w.resolved);
+    // Two programs with the same key must not take turns all the time.
+    let mut w = World::new(0, 26);
+    let key = new_key();
+    for _ in 0..2 {
+        let relay = (w.relay_addr(), vec![Access::Listed]);
+        w.add(options(key.clone(), vec![relay]));
+    }
+    w.run(100 * SECOND);
+    assert!((3..12).contains(&w.relay.handshakes), "{}", w.relay.handshakes);
+}
+
+#[test]
+fn only_one_link_to_a_relay_stays() {
+    let mut raced = 0;
+    for delay in (900..1200).step_by(10) {
+        let mut w = World::new(1, 27);
+        w.udp_to_relay = false;
+        w.tcp_delay = 400 * MS;
+        w.run(MS * delay);
+        w.udp_to_relay = true;
+        w.run(8 * SECOND);
+        let link = w.nodes[0].relays.values().next().unwrap().relay.link().unwrap();
+        let udp = matches!(link, Remote::Udp(_));
+        raced += usize::from(udp && w.connections > 0);
+        assert_eq!(w.tcp.len(), usize::from(!udp), "after {delay} ms");
+    }
+    assert!(raced > 0, "UDP was never the faster one");
+}
+
+#[test]
+fn unknown_sessions_are_answered_but_not_too_often() {
+    let mut w = World::without_relay(2, 28);
+    let a = w.connect(0, w.direct(1)).unwrap();
+    let mut packet = w.wait(21 * SECOND, |w| {
+        w.nodes[0].with(a, |c| c.send_datagram(&[0; 500])).unwrap().unwrap();
+        w.nodes[0].poll(w.now, |_| true).map(|p| p.1).filter(|p| destination(p).is_some())
+    });
+    // The peer has another session ID now.
+    let id = destination(&packet).unwrap().to_be_bytes();
+    let at = packet.windows(8).position(|w| w == id).unwrap();
+    packet[at] ^= 1;
+    w.nodes[1].outgoing.clear();
+    for i in 1..500 {
+        w.nodes[1].receive(Remote::Udp(addr(0)), &packet, w.now);
+        assert_eq!(w.nodes[1].outgoing.len(), i.min(MAX_RESETS as usize));
+    }
+    w.nodes[1].receive(Remote::Udp(addr(0)), &packet, w.now + SECOND);
+    assert_eq!(w.nodes[1].outgoing.len(), MAX_RESETS as usize + 1);
 }

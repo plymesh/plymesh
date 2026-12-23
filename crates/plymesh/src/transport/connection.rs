@@ -714,6 +714,7 @@ impl Connection {
         let r = self.receiving.entry(received.path).or_default();
         r.on_packet(received.number, eliciting, now);
         r.trim();
+        self.path.on_received(now);
         signal
     }
 

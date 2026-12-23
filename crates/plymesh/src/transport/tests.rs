@@ -434,6 +434,97 @@ fn a_reader_that_stops_limits_the_writer() {
     assert!(done.is_some(), "{read} of {total}");
 }
 
+#[test]
+fn the_window_does_not_grow_without_being_used() {
+    let settings = Settings { stream_window: 100_000, ..Settings::default() };
+    let mut net = Net::new(CLEAN, 1);
+    let mut ends = pair_with([settings; 2]);
+    transfer(&mut net, &mut ends, 10_000_000).unwrap();
+    let window = ends[0].stats().congestion_window;
+    assert!(window < 400_000, "{window}");
+}
+
+#[test]
+fn sending_starts_slowly_after_an_outage() {
+    let mut net = Net::new(CLEAN, 1);
+    let mut ends = pair();
+    transfer(&mut net, &mut ends, 10_000_000).unwrap();
+    assert!(ends[0].stats().congestion_window > 100_000);
+    let id = ends[0].open(W).unwrap();
+    ends[0].write(id, &[1; 60_000], W).unwrap();
+    net.down = true;
+    net.wait(&mut ends, 10 * SECOND);
+    net.down = false;
+    let before = ends[0].stats().received_packets;
+    let answered = |ends: &mut [Connection; 2]| ends[0].stats().received_packets > before;
+    net.run(&mut ends, 3 * SECOND, |ends, _| answered(ends)).unwrap();
+    let window = ends[0].stats().congestion_window;
+    assert!(window < 15_000, "{window}");
+}
+
+/// After an interruption, what had arrived before is not sent again.
+#[test]
+fn data_from_before_an_interruption_is_recognized() {
+    let mut net = Net::new(CLEAN, 1);
+    let mut ends = pair();
+    transfer(&mut net, &mut ends, 10_000_000).unwrap();
+    let id = ends[0].open(W).unwrap();
+    ends[0].write(id, &vec![1; 200_000], W).unwrap();
+    ends[0].finish(id).unwrap();
+    let all = ends[0].stats().sent_bytes + 200_000;
+    net.run(&mut ends, SECOND, |ends, _| ends[0].stats().sent_bytes > all).unwrap();
+    // The data still arrives, but the answers do not.
+    net.wait(&mut ends, 19 * MS);
+    net.down = true;
+    net.wait(&mut ends, 30 * MS);
+    net.on_way.clear();
+    net.down = false;
+    assert!(!ends[0].is_flushed());
+    let before = ends[0].stats().sent_bytes;
+    let now = net.now;
+    ends.iter_mut().for_each(|e| e.on_interrupted(now));
+    net.wait(&mut ends, 100 * MS);
+    assert!(ends[0].is_flushed());
+    let repeated = ends[0].stats().sent_bytes - before;
+    assert!(repeated < 40_000, "{repeated} of 200000 bytes");
+}
+
+/// Waiting gets longer without answers, but ends when the peer is there again.
+#[test]
+fn a_sign_of_life_ends_the_waiting() {
+    let mut net = Net::new(CLEAN, 1);
+    let mut ends = pair();
+    let id = ends[0].open(W).unwrap();
+    net.down = true;
+    ends[0].write(id, b"data", W).unwrap();
+    net.wait(&mut ends, 8 * SECOND);
+    // Until just after an attempt.
+    let next = ends[0].next_wakeup().unwrap() - net.now;
+    net.wait(&mut ends, next + 10 * MS);
+    net.down = false;
+    ends[1].send_datagram(b"hello").unwrap();
+    net.wait(&mut ends, 60 * MS);
+    assert_eq!(ends[1].read(id, &mut [0; 10], W), Ok(4));
+}
+
+/// The end is announced alone if the data was sent before.
+#[test]
+fn a_lost_end_is_repeated() {
+    let mut net = Net::new(CLEAN, 1);
+    let mut ends = pair();
+    let id = ends[0].open(W).unwrap();
+    ends[0].write(id, b"data", W).unwrap();
+    net.wait(&mut ends, SECOND);
+    net.down = true;
+    ends[0].finish(id).unwrap();
+    net.wait(&mut ends, 10 * MS);
+    net.down = false;
+    net.wait(&mut ends, SECOND);
+    let buf = &mut [0; 10];
+    assert_eq!(ends[1].read(id, buf, W), Ok(4));
+    assert_eq!(ends[1].read(id, buf, W), Ok(0));
+}
+
 /// One stream that nobody reads must not hold up others.
 #[test]
 fn streams_do_not_block_each_other() {

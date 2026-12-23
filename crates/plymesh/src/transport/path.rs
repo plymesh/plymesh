@@ -95,9 +95,14 @@ pub struct Path {
     probed: u32,
     /// Packets that may be sent regardless of the window.
     probes: u8,
+    /// The peer is back, so the next probe need not wait. Happens once until something is
+    /// acknowledged.
+    probe_at: Option<Time>,
+    revived: bool,
     event: Option<Event>,
     /// Packets of `event` that were considered lost.
     missing: BTreeMap<u64, Sent>,
+    interrupted_at: Option<Time>,
     /// How far packets have overtaken others, in packets and time.
     packet_threshold: u64,
     tolerance: Duration,
@@ -121,8 +126,11 @@ impl Path {
             loss_at: None,
             probed: 0,
             probes: 0,
+            probe_at: None,
+            revived: false,
             event: None,
             missing: BTreeMap::new(),
+            interrupted_at: None,
             packet_threshold: PACKET_THRESHOLD,
             tolerance: Duration::ZERO,
             unused_window: false,
@@ -205,6 +213,7 @@ impl Path {
             self.start_event(None, now);
         }
         (self.probed, self.probes) = (0, 0);
+        (self.probe_at, self.revived) = (None, false);
         self.detect_loss(now, &mut out);
         out
     }
@@ -221,14 +230,18 @@ impl Path {
                 let Some(p) = self.missing.remove(&number) else { break };
                 out.acked.extend(p.content);
                 self.lost_packets -= 1;
+                if let Some(e) = &mut self.event {
+                    e.missing -= 1;
+                }
+                if self.interrupted_at.is_some_and(|at| p.at <= at) {
+                    // Only the acknowledgement was late.
+                    continue;
+                }
                 let distance = self.newest_acked.unwrap_or_default().saturating_sub(number);
                 self.packet_threshold =
                     self.packet_threshold.max(distance + 1).min(MAX_PACKET_THRESHOLD);
                 let late = now.saturating_sub(p.at + self.rtt.loss_delay());
                 self.tolerance = self.tolerance.max(late).min(self.rtt.get());
-                if let Some(e) = &mut self.event {
-                    e.missing -= 1;
-                }
             }
         }
         if let Some(before) =
@@ -278,7 +291,14 @@ impl Path {
             let timeout = self.rtt.probe_timeout() * (1 << self.probed.min(10));
             self.last_sent + timeout.min(MAX_PROBE_TIMEOUT.max(2 * self.rtt.get()))
         };
-        self.loss_at.or_else(|| (!self.sent.is_empty()).then(probe))
+        self.loss_at.or(self.probe_at).or_else(|| (!self.sent.is_empty()).then(probe))
+    }
+
+    /// Something arrived from the peer.
+    pub fn on_received(&mut self, now: Time) {
+        if self.probed > 0 && !std::mem::replace(&mut self.revived, true) {
+            self.probe_at = Some(now);
+        }
     }
 
     /// Declares packets lost, or repeats some to find out whether they were.
@@ -291,6 +311,7 @@ impl Path {
             self.detect_loss(now, &mut out);
             return out;
         }
+        self.probe_at = None;
         self.probed += 1;
         self.probes = 2;
         self.last_sent = now;
@@ -301,12 +322,25 @@ impl Path {
         out
     }
 
-    /// The path was interrupted, and nothing sent before will arrive.
+    /// The path was interrupted, and nothing more of what was sent will arrive. Some of it
+    /// may have arrived before.
     pub fn on_interrupted(&mut self, now: Time) -> Outcome {
-        let lost = std::mem::take(&mut self.sent).into_values().flat_map(|p| p.content).collect();
+        // The other missing packets have been dealt with.
+        let lost = self.sent.values().flat_map(|p| p.content.iter().cloned()).collect();
+        let newly_lost = self.sent.len() as u64;
+        let mut missing = std::mem::take(&mut self.missing);
+        missing.append(&mut self.sent);
+        while missing.len() > MAX_MISSING {
+            missing.pop_first();
+        }
         *self = Self {
             rtt: self.rtt.clone(),
-            lost_packets: self.lost_packets,
+            lost_packets: self.lost_packets + newly_lost,
+            event: Some(Event { start: now, before: None, missing: missing.len() }),
+            missing,
+            interrupted_at: Some(now),
+            packet_threshold: self.packet_threshold,
+            tolerance: self.tolerance,
             ..Self::new(self.id, self.remote, now)
         };
         Outcome { lost, ..Outcome::default() }
