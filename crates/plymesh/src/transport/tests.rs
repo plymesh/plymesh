@@ -521,6 +521,9 @@ fn giving_up_a_stream_tells_the_other_side() {
         assert_eq!(ends[0].read(id, buf, W), Ok(0));
     }
     net.wait(&mut ends, 100 * MS);
+    assert_eq!(ends[0].open_streams(), 1, "the reason can still be asked for");
+    ends[0].release(b);
+    net.wait(&mut ends, 100 * MS);
     assert!(ends.iter().all(|e| e.open_streams() == 0), "{ends:?}");
 }
 

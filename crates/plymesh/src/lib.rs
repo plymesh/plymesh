@@ -3,8 +3,20 @@
 //! This crate must stay usable from an ordinary unprivileged process.
 
 mod addr;
+mod driver;
+mod endpoint;
 mod engine;
+mod lookup;
 mod relay;
+mod stream;
 mod transport;
 
+pub use addr::{Access, InvalidAddr, NodeAddr, RelayAddr};
+pub use endpoint::{Builder, Connection, DatagramError, Endpoint};
+pub use engine::{ConnectError, Route};
+pub use lookup::{Lookup, LookupFuture};
 pub use plymesh_proto as proto;
+pub use plymesh_proto::control::Refusal;
+pub use plymesh_proto::identity::{NodeId, SecretKey};
+pub use stream::{RecvStream, SendStream, StreamError};
+pub use transport::{ConnectionError, MAX_DATAGRAM, Settings, Stats};

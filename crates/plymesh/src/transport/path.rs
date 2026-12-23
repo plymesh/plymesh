@@ -138,10 +138,6 @@ impl Path {
         self.in_flight
     }
 
-    pub fn is_probing(&self) -> bool {
-        self.probes > 0
-    }
-
     /// Whether the path has shown no sign of life for some time.
     pub fn is_suspicious(&self) -> bool {
         self.probed >= 2

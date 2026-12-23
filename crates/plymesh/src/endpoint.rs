@@ -1,0 +1,408 @@
+//! The interface for applications.
+
+use std::fmt;
+use std::future::poll_fn;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use plymesh_proto::identity::{NodeId, SecretKey};
+use tokio::time::timeout;
+
+use crate::addr::{Access, NodeAddr, RelayAddr};
+use crate::driver::{Driver, Shared, bind, bind_default};
+use crate::engine::{ConnectError, ConnectionId, Engine, Filter, Options, Route};
+use crate::lookup::Lookup;
+use crate::stream::{RecvStream, SendStream};
+use crate::transport::{
+    Connection as State, ConnectionError, MAX_DATAGRAM, ReadError, Settings, Stats, WriteError,
+};
+
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Higher codes tell the peer about problems of the endpoint itself.
+const MAX_CLOSE_CODE: u16 = 0xfeff;
+
+/// Prepares an [`Endpoint`].
+#[must_use]
+pub struct Builder {
+    key: Option<Arc<SecretKey>>,
+    protocols: Vec<Vec<u8>>,
+    relays: Vec<(RelayAddr, Vec<Access>)>,
+    bind: Vec<SocketAddr>,
+    tcp_local: Vec<SocketAddr>,
+    lookup: Option<Arc<dyn Lookup>>,
+    filter: Filter,
+    settings: Settings,
+}
+
+impl Builder {
+    /// The identity of this node. Without it, the node gets a new one every time.
+    pub fn key(mut self, key: impl Into<Arc<SecretKey>>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// Accepts connections for an application protocol, for example `b"my-app/1"`.
+    /// Without this, the endpoint can only connect to others.
+    pub fn protocol(mut self, protocol: impl Into<Vec<u8>>) -> Self {
+        self.protocols.push(protocol.into());
+        self
+    }
+
+    /// Stays connected to this relay, so that other nodes can reach this one.
+    pub fn relay(mut self, relay: RelayAddr, access: Access) -> Self {
+        match self.relays.iter_mut().find(|(r, _)| *r == relay) {
+            Some((_, all)) => all.push(access),
+            None => self.relays.push((relay, vec![access])),
+        }
+        self
+    }
+
+    /// Uses this local UDP address, at most one for IPv4 and one for IPv6. By default the
+    /// endpoint uses any port of both.
+    pub fn bind(mut self, addr: SocketAddr) -> Self {
+        self.bind.push(addr);
+        self
+    }
+
+    /// Starts TCP connections to relays from this local address, which other sockets can
+    /// use at the same time. By default the system chooses.
+    pub fn bind_tcp(mut self, addr: SocketAddr) -> Self {
+        self.tcp_local.push(addr);
+        self
+    }
+
+    /// Finds the addresses of nodes when connecting by [`NodeId`] only.
+    pub fn lookup(mut self, lookup: impl Lookup) -> Self {
+        self.lookup = Some(Arc::new(lookup));
+        self
+    }
+
+    /// Decides who may connect with which protocol. The node ID was verified. By default
+    /// everyone may.
+    pub fn filter(mut self, f: impl Fn(&NodeId, &[u8]) -> bool + Send + Sync + 'static) -> Self {
+        self.filter = Arc::new(f);
+        self
+    }
+
+    pub fn settings(mut self, settings: Settings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// Creates the endpoint. This does not wait for relays, see
+    /// [`online`](Endpoint::online).
+    ///
+    /// # Panics
+    ///
+    /// Outside of a Tokio runtime.
+    pub fn start(self) -> io::Result<Endpoint> {
+        let key = match self.key {
+            Some(key) => key,
+            None => Arc::new(SecretKey::generate().map_err(io::Error::other)?),
+        };
+        let families = |ipv4| self.bind.iter().filter(|a| a.is_ipv4() == ipv4).count();
+        if families(true) > 1 || families(false) > 1 {
+            let text = "at most one address for each version of IP is possible";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+        }
+        let sockets = match self.bind.as_slice() {
+            [] => bind_default()?,
+            addrs => addrs.iter().map(|a| bind(*a)).collect::<io::Result<_>>()?,
+        };
+        let local = sockets.iter().map(|s| s.local_addr()).collect::<io::Result<_>>()?;
+        let options = Options {
+            key,
+            protocols: self.protocols,
+            filter: self.filter,
+            relays: self.relays,
+            settings: self.settings,
+        };
+        let start = Instant::now();
+        let engine = Engine::new(options, Duration::ZERO)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let node = engine.node_id();
+        let (driver, shared) = Driver::new(engine, start, sockets, self.tcp_local)?;
+        tokio::spawn(driver.run());
+        let inner = Inner { shared, node, local, lookup: self.lookup };
+        Ok(Endpoint(Arc::new(inner)))
+    }
+}
+
+struct Inner {
+    shared: Arc<Shared>,
+    node: NodeId,
+    local: Vec<SocketAddr>,
+    lookup: Option<Arc<dyn Lookup>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.shared.with(|e, now| e.close(0, now));
+    }
+}
+
+/// This node on the network. Clones refer to the same endpoint, which is closed when all
+/// of them and all [`Connection`]s are dropped.
+#[derive(Clone)]
+pub struct Endpoint(Arc<Inner>);
+
+impl Endpoint {
+    pub fn builder() -> Builder {
+        Builder {
+            key: None,
+            protocols: Vec::new(),
+            relays: Vec::new(),
+            bind: Vec::new(),
+            tcp_local: Vec::new(),
+            lookup: None,
+            filter: Arc::new(|_, _| true),
+            settings: Settings::default(),
+        }
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.0.node
+    }
+
+    /// Local UDP addresses.
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.0.local
+    }
+
+    /// How others can reach this node at the moment: through the relays it is connected
+    /// to, and directly if it was bound to a certain IP address.
+    pub fn addr(&self) -> NodeAddr {
+        let mut addr = NodeAddr::new(self.0.node);
+        addr.relays.extend(self.0.shared.lock().online_relays());
+        addr.direct.extend(self.0.local.iter().filter(|a| !a.ip().is_unspecified()));
+        addr
+    }
+
+    /// Waits until the node is connected to one of its relays. Fails if all of them refuse
+    /// access. The endpoint keeps trying in any case.
+    pub async fn online(&self) -> Result<(), ConnectError> {
+        poll_fn(|cx| {
+            let mut e = self.0.shared.lock();
+            if e.is_closed() {
+                return Poll::Ready(Err(ConnectError::Closed));
+            }
+            if !e.online_relays().is_empty() || !e.has_relays() {
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(r) = e.refusal() {
+                return Poll::Ready(Err(ConnectError::RelayRefused(r)));
+            }
+            e.watch_relays(cx.waker());
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Connects to a node. There is one connection for each node and protocol: if it
+    /// already exists, the result refers to the same one.
+    pub async fn connect(
+        &self,
+        node: impl Into<NodeAddr>,
+        protocol: &[u8],
+    ) -> Result<Connection, ConnectError> {
+        let mut addr = node.into();
+        if let Some(lookup) = &self.0.lookup
+            && addr.relays.is_empty()
+            && addr.direct.is_empty()
+            && let Ok(Some(found)) = timeout(LOOKUP_TIMEOUT, lookup.lookup(addr.node)).await
+        {
+            // Whatever it says, this must stay the node that was asked for.
+            addr = NodeAddr { node: addr.node, ..found };
+        }
+        let node = addr.node;
+        self.0.shared.with(|e, now| e.connect(addr, protocol, now))?;
+        let mut dialing = Dialing { shared: &self.0.shared, node, protocol, done: false };
+        let id = poll_fn(|cx| {
+            let r = self.0.shared.lock().poll_connect(node, protocol, cx.waker());
+            r.map_or(Poll::Pending, Poll::Ready)
+        })
+        .await;
+        dialing.done = true;
+        Ok(self.connection(id?))
+    }
+
+    /// The next connection started by another node, or `None` if the endpoint was closed.
+    ///
+    /// If this node is connecting to the same node at that moment, only that call gets the
+    /// connection.
+    pub async fn accept(&self) -> Option<Connection> {
+        let id = poll_fn(|cx| {
+            let r = self.0.shared.lock().accept(cx.waker());
+            r.map_or(Poll::Pending, Poll::Ready)
+        })
+        .await;
+        Some(self.connection(id.ok()?))
+    }
+
+    fn connection(&self, id: ConnectionId) -> Connection {
+        let (peer, protocol) = self.0.shared.lock().peer(id).expect("still in use").clone();
+        Connection(Arc::new(Handle { endpoint: self.0.clone(), id, peer, protocol }))
+    }
+
+    /// Closes all connections and waits until the peers were told. Data that was written
+    /// to connections which are still in use may get lost; drop them before to have it
+    /// delivered.
+    pub async fn close(&self) {
+        self.0.shared.with(|e, now| e.close(0, now));
+        let _ = self.0.shared.finished.subscribe().wait_for(|done| *done).await;
+    }
+}
+
+/// Stops connecting if nobody waits any more.
+struct Dialing<'a> {
+    shared: &'a Shared,
+    node: NodeId,
+    protocol: &'a [u8],
+    done: bool,
+}
+
+impl Drop for Dialing<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.shared.with(|e, now| e.cancel_connect(self.node, self.protocol, now));
+        }
+    }
+}
+
+/// Keeps a connection open.
+pub(crate) struct Handle {
+    endpoint: Arc<Inner>,
+    id: ConnectionId,
+    peer: NodeId,
+    protocol: Vec<u8>,
+}
+
+impl Handle {
+    pub fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        let out = self.endpoint.shared.with(|e, _| e.with(self.id, f));
+        out.expect("connections stay while they are in use")
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.endpoint.shared.with(|e, now| e.release(self.id, now));
+    }
+}
+
+/// Why a datagram was not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DatagramError {
+    /// It has more than [`MAX_DATAGRAM`] bytes.
+    TooLarge,
+    Connection(ConnectionError),
+}
+
+impl fmt::Display for DatagramError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge => write!(f, "datagrams can have at most {MAX_DATAGRAM} bytes"),
+            Self::Connection(e) => write!(f, "connection lost: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for DatagramError {}
+
+/// An encrypted connection to another node, whose identity was verified.
+///
+/// Clones refer to the same connection. It is closed when all clones and streams are
+/// dropped, after everything written to finished streams was delivered.
+#[derive(Clone)]
+pub struct Connection(Arc<Handle>);
+
+impl Connection {
+    pub fn peer(&self) -> NodeId {
+        self.0.peer
+    }
+
+    pub fn protocol(&self) -> &[u8] {
+        &self.0.protocol
+    }
+
+    /// Opens a stream. This waits if the peer does not permit more at the moment. The peer
+    /// only notices the stream once something is written to it.
+    pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), ConnectionError> {
+        let id = poll_fn(|cx| match self.0.with(|c| c.open(cx.waker())) {
+            Ok(id) => Poll::Ready(Ok(id)),
+            Err(WriteError::Connection(e)) => Poll::Ready(Err(e)),
+            Err(_) => Poll::Pending,
+        });
+        Ok(self.streams(id.await?))
+    }
+
+    /// The next stream opened by the peer.
+    pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), ConnectionError> {
+        let id = poll_fn(|cx| match self.0.with(|c| c.accept(cx.waker())) {
+            Ok(id) => Poll::Ready(Ok(id)),
+            Err(ReadError::Connection(e)) => Poll::Ready(Err(e)),
+            Err(_) => Poll::Pending,
+        });
+        Ok(self.streams(id.await?))
+    }
+
+    fn streams(&self, id: u64) -> (SendStream, RecvStream) {
+        (SendStream::new(self.0.clone(), id), RecvStream::new(self.0.clone(), id))
+    }
+
+    /// Sends a message of at most [`MAX_DATAGRAM`] bytes that may get lost or arrive out of
+    /// order. If too many are waiting, the oldest one is dropped.
+    pub fn send_datagram(&self, data: &[u8]) -> Result<(), DatagramError> {
+        match self.0.with(|c| c.send_datagram(data)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(DatagramError::TooLarge),
+            Err(e) => Err(DatagramError::Connection(e)),
+        }
+    }
+
+    pub async fn read_datagram(&self) -> Result<Vec<u8>, ConnectionError> {
+        poll_fn(|cx| match self.0.with(|c| c.recv_datagram(cx.waker())) {
+            Ok(d) => Poll::Ready(Ok(d)),
+            Err(ReadError::Connection(e)) => Poll::Ready(Err(e)),
+            Err(_) => Poll::Pending,
+        })
+        .await
+    }
+
+    /// Closes the connection at once and tells the peer the reason. Data that was not
+    /// delivered yet is lost. Codes from `0xff00` are reserved and sent as `0xfeff`.
+    pub fn close(&self, code: u16) {
+        self.0.with(|c| c.close(code.min(MAX_CLOSE_CODE)));
+    }
+
+    /// Waits until the connection has ended.
+    pub async fn closed(&self) -> ConnectionError {
+        let closed = |waker: &_| self.0.with(|c| c.wait_closed(waker));
+        poll_fn(|cx| closed(cx.waker()).map_or(Poll::Pending, Poll::Ready)).await
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.0.with(|c| c.stats())
+    }
+
+    /// How packets currently reach the peer.
+    pub fn route(&self) -> Option<Route> {
+        self.0.endpoint.shared.lock().route(self.0.id)
+    }
+}
+
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Endpoint").field("node", &self.0.node).finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection").field("peer", &self.0.peer).finish_non_exhaustive()
+    }
+}

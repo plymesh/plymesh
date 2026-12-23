@@ -11,10 +11,6 @@ impl RangeSet {
         self.0.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// Ranges in ascending order. The next one can be taken from either end.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = Range<u64>> + '_ {
         self.0.iter().map(|(start, end)| *start..*end)
@@ -24,6 +20,7 @@ impl RangeSet {
         self.iter().next()
     }
 
+    #[cfg(test)]
     pub fn contains(&self, n: u64) -> bool {
         self.0.range(..=n).next_back().is_some_and(|(_, end)| n < *end)
     }

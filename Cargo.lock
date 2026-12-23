@@ -225,6 +225,8 @@ name = "plymesh"
 version = "0.0.0"
 dependencies = [
  "plymesh-proto",
+ "socket2",
+ "tokio",
 ]
 
 [[package]]

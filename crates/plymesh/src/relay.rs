@@ -136,10 +136,6 @@ impl Relay {
         })
     }
 
-    pub fn node(&self) -> NodeId {
-        self.node
-    }
-
     /// Where to send packets that the relay shall pass on.
     pub fn link(&self) -> Option<Remote> {
         match &self.state {

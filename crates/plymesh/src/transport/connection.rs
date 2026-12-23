@@ -190,7 +190,10 @@ struct SendHalf {
     end: End,
     /// Given up, for this reason. `end` then tells whether the peer knows.
     reset: Option<u64>,
+    /// The peer wants nothing more, for this reason.
     stopped: Option<u64>,
+    /// The application will not ask about it again.
+    released: bool,
     waker: Option<Waker>,
 }
 
@@ -218,7 +221,9 @@ impl Stream {
     fn is_done(&self) -> bool {
         let received =
             self.recv.finished || self.recv.stopped.is_some() && self.recv.buffer.size().is_some();
-        self.send.end == End::Acked && self.send.buffer.len() == 0 && received
+        // It has to learn first that the peer did not want the data.
+        let known = self.send.stopped.is_none() || self.send.released;
+        self.send.end == End::Acked && self.send.buffer.len() == 0 && received && known
     }
 }
 
@@ -455,6 +460,7 @@ impl Connection {
             end: End::Open,
             reset: None,
             stopped: None,
+            released: false,
             waker: None,
         };
         let recv = RecvHalf {
@@ -558,6 +564,14 @@ impl Connection {
         self.buffered -= s.send.buffer.clear();
         self.controls.insert(Control::Reset(id));
         self.writing.wake();
+    }
+
+    /// The application no longer has the sending half.
+    pub fn release(&mut self, id: u64) {
+        if let Some(s) = self.streams.get_mut(&id) {
+            s.send.released = true;
+            self.forget_if_done(id);
+        }
     }
 
     /// Returns the number of bytes read, which is zero at the end of the stream.

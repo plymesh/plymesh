@@ -90,7 +90,7 @@ pub enum Route {
     Relay(NodeId),
 }
 
-/// Whether to talk to a node, given the application protocol.
+/// Whether to accept a node, given the application protocol.
 pub type Filter = Arc<dyn Fn(&NodeId, &[u8]) -> bool + Send + Sync>;
 
 pub struct Options {
@@ -282,6 +282,9 @@ impl Engine {
             home.used = true;
             return Ok(*i);
         }
+        if !access.iter().all(Access::is_valid) {
+            return Err(Error::TooLarge);
+        }
         let relay = Relay::new(self.key.clone(), addr.node, access, now)?;
         let id = self.next_relay;
         self.next_relay += 1;
@@ -297,6 +300,10 @@ impl Engine {
     pub fn online_relays(&self) -> Vec<RelayAddr> {
         let online = self.relays.values().filter(|h| h.own && h.relay.is_online());
         online.map(|h| h.addr.clone()).collect()
+    }
+
+    pub fn has_relays(&self) -> bool {
+        self.relays.values().any(|h| h.own)
     }
 
     /// Whether all of this node's relays have refused to let it in.
@@ -1074,6 +1081,10 @@ impl Engine {
         let timer = self.timers.first().map(|(at, _)| *at);
         let others = [listener, self.peers_due, timer, ready].into_iter().flatten();
         relays.chain(others).fold(self.next_sweep, Time::min)
+    }
+
+    pub fn has_connections(&self) -> bool {
+        !self.connections.is_empty()
     }
 
     /// Whether all connections have ended and nothing is left to send.

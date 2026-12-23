@@ -460,15 +460,14 @@ fn both_connect_at_the_same_time() {
         w.run(pause);
         w.nodes[1].connect(ids[0].into(), PROTOCOL, w.now).unwrap();
         let mut found = [None; 2];
-        w.wait(15 * SECOND, |w| {
+        let [a, b] = w.wait(15 * SECOND, |w| {
             for n in 0..2 {
                 let poll =
                     |w: &mut World| w.nodes[n].poll_connect(ids[1 - n], PROTOCOL, Waker::noop());
                 found[n] = found[n].or_else(|| poll(w));
             }
-            Some([found[0]?, found[1]?])
+            Some([found[0]?.unwrap(), found[1]?.unwrap()])
         });
-        let [a, b] = found.map(|f| f.unwrap().unwrap());
         w.transfer((0, a), (1, b), 50_000, |_, _| {});
         w.transfer((1, b), (0, a), 50_000, |_, _| {});
         // There is no second connection.
