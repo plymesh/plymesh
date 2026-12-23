@@ -15,6 +15,7 @@ use plymesh_proto::simultaneous::GRACE;
 
 use super::{CONNECT_TIMEOUT, ConnectError, Engine, Key, Owner, UNUSED, config, relay_of};
 use crate::addr::{Access, NodeAddr};
+use crate::nics::Nics;
 use crate::transport::Wakers;
 
 /// Between trying several addresses.
@@ -52,8 +53,8 @@ pub struct Dial {
 }
 
 impl Dial {
-    fn new(addr: NodeAddr, relays: Vec<u64>, now: Time) -> Self {
-        let udp = addr.direct.iter().map(|a| Way::To(Remote::Udp(*a)));
+    fn new(addr: NodeAddr, relays: Vec<u64>, nics: &Nics, now: Time) -> Self {
+        let udp = nics.all_ways(addr.direct.iter().copied()).into_iter().map(Way::To);
         let mut due: Vec<_> =
             (0..).zip(udp.take(MAX_ADDRESSES)).map(|(i, w)| (now + STAGGER * i, w)).collect();
         let start = if due.is_empty() { now } else { now + TCP_DELAY };
@@ -163,7 +164,7 @@ impl Engine {
                 relays.push(i);
             }
         }
-        let dial = Dial::new(addr, relays, now);
+        let dial = Dial::new(addr, relays, &self.nics, now);
         let p = self.peers.entry(key.clone()).or_default();
         p.dial = Some(dial);
         p.error = None;
@@ -311,6 +312,29 @@ impl Engine {
         }
     }
 
+    /// The network interfaces have changed.
+    pub(super) fn on_dial_nics(&mut self, now: Time) {
+        let dials = self.peers.values().filter_map(|p| p.dial.as_ref());
+        let used: Vec<_> = dials.flat_map(|d| &d.tries).map(|t| t.remote).collect();
+        for r in used {
+            if !self.nics.has_socket_of(&r) {
+                self.on_dial_disconnected(&r, now);
+            }
+        }
+        for (key, p) in &mut self.peers {
+            let Some(d) = &mut p.dial else { continue };
+            let gone = |w: &Way| matches!(w, Way::To(r) if !self.nics.has_socket_of(r));
+            d.due.retain(|(_, w)| !gone(w));
+            for r in
+                self.nics.all_ways(d.addr.direct.iter().copied()).into_iter().take(MAX_ADDRESSES)
+            {
+                d.add_route(r, now);
+            }
+            self.peer_timers.insert(key.clone());
+            self.peers_due = Some(Time::ZERO);
+        }
+    }
+
     pub(super) fn on_dial_packet(&mut self, key: &Key, from: Remote, packet: &[u8], now: Time) {
         let Some(d) = self.peers.get_mut(key).and_then(|p| p.dial.as_mut()) else { return };
         let Some(i) = d.tries.iter().position(|t| t.remote == from) else { return };
@@ -370,7 +394,10 @@ impl Engine {
             match way {
                 Way::To(remote) => {
                     relays.retain(|r| Some(*r) != relay_of(&remote));
-                    e.conn.add_remote(remote, now);
+                    match remote.addr().filter(|_| remote.is_udp()) {
+                        Some(addr) => e.conn.add_udp(addr, now),
+                        None => e.conn.add_remote(remote, now),
+                    }
                 }
                 Way::Tcp(addr) => e.conn.add_tcp(addr, now),
             }

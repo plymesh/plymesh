@@ -235,9 +235,11 @@ name = "plymesh"
 version = "0.0.0"
 dependencies = [
  "if-addrs",
+ "libc",
  "plymesh-proto",
  "socket2",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::net::SocketAddr;
 use std::ops::Range;
+use std::sync::Arc;
 use std::task::Waker;
 use std::time::Duration;
 
@@ -17,6 +19,7 @@ use super::frame::{
 };
 use super::path::{Content, Control, Outcome, Path, Receiving};
 use super::probe::Prober;
+use crate::nics::Nics;
 use paths::TcpTarget;
 
 mod paths;
@@ -163,6 +166,16 @@ pub enum ReadError {
     Connection(ConnectionError),
 }
 
+/// One of the ways to the peer.
+#[derive(Debug, Clone, Copy)]
+pub struct PathStats {
+    pub remote: Remote,
+    pub in_use: bool,
+    pub round_trip_time: Duration,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+}
+
 /// Figures about a connection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -263,7 +276,10 @@ pub struct Connection {
     spare: Vec<Path>,
     receiving: BTreeMap<u32, Receiving>,
 
+    nics: Arc<Nics>,
     prober: Prober,
+    /// Where the peer may accept UDP packets.
+    addrs: Vec<SocketAddr>,
     /// For packets that must not be sent on a path, because it is not known to work.
     probe_path: Option<PathId>,
     answers: VecDeque<(Remote, u64)>,
@@ -305,6 +321,8 @@ pub struct Connection {
 
     last_received: Time,
     last_activity: Time,
+    /// When the application sent or received something.
+    last_data: Time,
     paced_until: Option<Time>,
     stats: Stats,
 
@@ -337,7 +355,9 @@ impl Connection {
             path,
             spare: Vec::new(),
             receiving: BTreeMap::new(),
+            nics: Arc::default(),
             prober,
+            addrs: Vec::new(),
             probe_path: None,
             answers: VecDeque::new(),
             tcp: Vec::new(),
@@ -368,6 +388,7 @@ impl Connection {
             datagrams_in: VecDeque::new(),
             last_received: now,
             last_activity: now,
+            last_data: now,
             paced_until: None,
             stats: Stats::default(),
             opening: Wakers::default(),
@@ -419,6 +440,18 @@ impl Connection {
                 + self.spare.iter().map(|p| p.lost_packets).sum::<u64>(),
             ..self.stats
         }
+    }
+
+    /// Paths that work, as far as is known. The first one is in use.
+    pub fn paths(&self) -> impl Iterator<Item = PathStats> {
+        let spare = self.spare.iter().filter(|p| p.usable).map(|p| (p, false));
+        [(&self.path, true)].into_iter().chain(spare).map(|(p, in_use)| PathStats {
+            remote: p.remote,
+            in_use,
+            round_trip_time: p.rtt.get(),
+            sent_packets: p.sent_packets,
+            lost_packets: p.lost_packets,
+        })
     }
 
     /// Whether the path may be broken, because probes get no answer.
@@ -781,6 +814,7 @@ impl Connection {
                 }
                 Frame::Ack(ack) => self.on_ack(&ack, now)?,
                 Frame::Stream { id, offset, data, fin } => {
+                    self.last_data = now;
                     self.on_stream_data(id, offset, data, fin)?;
                 }
                 Frame::Reset { id, code, size } => self.on_stream_reset(id, code, size)?,
@@ -813,6 +847,7 @@ impl Connection {
                     self.opening.wake();
                 }
                 Frame::Datagram(data) => {
+                    self.last_data = now;
                     if self.datagrams_in.len() == MAX_WAITING_DATAGRAMS {
                         self.datagrams_in.pop_front();
                     }
@@ -985,6 +1020,7 @@ impl Connection {
                 self.process(outcome);
             }
         }
+        self.prober.retry(affected, now);
     }
 
     /// Next packet to send, and where to. Call until it returns `None`, after every change
@@ -1002,6 +1038,9 @@ impl Connection {
             self.blocked = !is_free(&self.path.remote);
             if let Some((to, payload)) = self.next_probe(now) {
                 return self.seal_probe(to, &payload, now);
+            }
+            if let Some((to, packet)) = self.next_measurement(now) {
+                return Some((to, self.count(packet)));
             }
         }
         if self.blocked {
@@ -1038,6 +1077,10 @@ impl Connection {
             }
         };
         if let Some(content) = content {
+            let is_data = |c: &Content| matches!(c, Content::Stream { .. } | Content::Datagram);
+            if content.iter().any(is_data) {
+                self.last_data = now;
+            }
             self.path.on_sent(number, packet.len(), content, now);
             self.last_activity = now;
         }
@@ -1081,8 +1124,10 @@ impl Connection {
         }
         if ack_due || may_send {
             let mut crowded = false;
+            let elsewhere = |(p, r): (&u32, &Receiving)| self.ack_elsewhere(r).map(|_| *p);
+            let elsewhere: Vec<_> = self.receiving.iter().filter_map(elsewhere).collect();
             for (path, r) in &mut self.receiving {
-                if r.is_unanswered() && out.len() < MAX_PAYLOAD / 2 {
+                if r.is_unanswered() && !elsewhere.contains(path) && out.len() < MAX_PAYLOAD / 2 {
                     crowded |= r.is_crowded();
                     if let Some((ranges, newest, delay)) = r.acknowledge(now) {
                         put_ack(&mut out, *path, ranges, delay.as_micros() as u64);
@@ -1222,11 +1267,12 @@ impl Connection {
             return session;
         }
         let probes = match self.answers.is_empty() {
-            true => self.prober.next_wakeup(|r| self.is_wanted(r, now)),
+            true => self.prober.next_wakeup(|r, is_new| self.is_wanted(r, is_new, now)),
             false => Some(Time::ZERO),
         };
         let tcp = self.tcp.iter().map(|t| t.next).min().filter(|_| self.wants_tcp());
         let always = (self.spare.iter().filter_map(Path::next_timeout))
+            .chain(self.spare.iter().filter_map(|p| self.measure_at(p, now)))
             .chain(probes)
             .chain(tcp)
             .chain([self.last_received + self.idle_timeout])

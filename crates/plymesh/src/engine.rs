@@ -18,8 +18,9 @@ use plymesh_proto::simultaneous::{Action, Actions, GRACE, Resolver};
 use plymesh_proto::{Error, Relayed, Time};
 
 use crate::addr::{Access, NodeAddr, RelayAddr};
+use crate::nics::Nics;
 use crate::relay::{self, Change, Relay};
-use crate::transport::{Connection, Settings, Wakers};
+use crate::transport::{Connection, PathStats, Settings, Wakers};
 use dial::Dial;
 
 mod dial;
@@ -100,6 +101,22 @@ pub enum Route {
     DirectTcp(SocketAddr),
     /// Through the relay with this ID.
     Relay(NodeId),
+}
+
+/// One of the ways to a node, and how well it works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PathInfo {
+    pub route: Route,
+    /// The local network interface. `None` if the system chooses, because there is only
+    /// one, or for TCP.
+    pub interface: Option<String>,
+    /// Packets are sent here now. Others are kept in case this one fails.
+    pub in_use: bool,
+    pub round_trip_time: Duration,
+    /// Packets that this node expected an answer to, and how many of them got lost.
+    pub sent_packets: u64,
+    pub lost_packets: u64,
 }
 
 /// Whether to accept a node, given the application protocol.
@@ -215,8 +232,10 @@ pub struct Engine {
     /// TCP connections with other nodes, and when they were made.
     links: HashMap<Remote, Time>,
     unused: Vec<Remote>,
-    /// Addresses of this node, without and with those that relays see.
+    nics: Arc<Nics>,
+    /// Addresses of this node that stay the same as long as its network does.
     local: Vec<Candidate>,
+    /// What peers are told, which includes addresses that relays see.
     candidates: Candidates,
     /// Start of the current second, and notices sent in it.
     resets: (Time, u32),
@@ -273,6 +292,7 @@ impl Engine {
             tasks: VecDeque::new(),
             links: HashMap::new(),
             unused: Vec::new(),
+            nics: Arc::default(),
             local: Vec::new(),
             candidates: Candidates { revision: 0, list: Vec::new() },
             resets: (now, 0),
@@ -305,7 +325,7 @@ impl Engine {
         if !access.iter().all(Access::is_valid) {
             return Err(Error::TooLarge);
         }
-        let relay = Relay::new(self.key.clone(), addr.node, access, now)?;
+        let relay = Relay::new(self.key.clone(), addr.node, access, self.nics.clone(), now)?;
         let id = self.next_relay;
         self.next_relay += 1;
         self.relays.insert(id, Home { addr, relay, own, used: true });
@@ -436,12 +456,37 @@ impl Engine {
         }
     }
 
+    /// Sets the network interfaces that have sockets of their own.
+    pub fn set_nics(&mut self, nics: Nics, now: Time) {
+        let nics = Arc::new(nics);
+        self.nics = nics.clone();
+        self.relays.values_mut().for_each(|h| h.relay.set_nics(nics.clone(), now));
+        self.on_dial_nics(now);
+        for id in self.connections.keys().copied().collect::<Vec<_>>() {
+            self.with(id, |c| c.set_nics(nics.clone(), now));
+        }
+        self.on_relay_changes(now);
+        self.update_candidates(now);
+    }
+
+    fn observed(&self) -> impl Iterator<Item = Candidate> {
+        let all = self.relays.values().flat_map(|h| h.relay.observed());
+        all.map(|addr| Candidate { transport: Transport::Udp, addr })
+    }
+
     /// Tells all peers if the addresses of this node have changed.
     fn update_candidates(&mut self, now: Time) {
-        let observed = self.relays.values().filter_map(|h| h.relay.observed());
-        let observed = observed.map(|addr| Candidate { transport: Transport::Udp, addr });
+        let nics = &self.nics.list;
+        let own = nics.iter().map(|n| Candidate { transport: Transport::Udp, addr: n.addr });
+        // The usual socket answers from the usual interface, so its port does not work with
+        // the addresses of others.
+        let answers = |c: &&Candidate| {
+            let nic = nics.iter().find(|n| n.has_ip(c.addr.ip()));
+            c.transport != Transport::Udp || nic.is_none_or(|n| n.is_default)
+        };
+        let local = self.local.iter().filter(answers).copied();
         let mut list = Vec::new();
-        for c in self.local.iter().copied().chain(observed) {
+        for c in own.chain(local).chain(self.observed()) {
             if !list.contains(&c) && list.len() < MAX_CANDIDATES {
                 list.push(c);
             }
@@ -461,7 +506,10 @@ impl Engine {
     pub fn addr(&self) -> NodeAddr {
         let mut addr = NodeAddr::new(self.node_id());
         addr.relays.extend(self.online_relays());
-        for c in &self.candidates.list {
+        if self.relay_only {
+            return addr;
+        }
+        for c in self.local.iter().copied().chain(self.observed()) {
             match c.transport {
                 Transport::Udp => addr.direct.insert(c.addr),
                 Transport::Tcp => addr.tcp.insert(c.addr),
@@ -642,6 +690,7 @@ impl Engine {
         if self.relay_only {
             conn.forbid_direct();
         }
+        conn.set_nics(self.nics.clone(), now);
         let id = conn.session_id();
         let entry = Entry {
             conn,
@@ -748,8 +797,9 @@ impl Engine {
     /// Processes a datagram, or a packet from a TCP connection.
     pub fn receive(&mut self, from: Remote, datagram: &[u8], now: Time) {
         if let Ok(r) = Relayed::decode(datagram) {
-            let through =
-                |h: &Home| h.relay.link() == Some(from) && h.relay.has_address(r.destination);
+            let through = |h: &Home| {
+                h.relay.is_online() && h.relay.owns(&from) && h.relay.has_address(r.destination)
+            };
             if let Some((i, _)) = self.relays.iter().find(|(_, h)| through(h)) {
                 let (local, peer) = (r.destination, r.source);
                 let from = Remote::Relayed { relay: *i, local, peer };
@@ -831,12 +881,37 @@ impl Engine {
 
     /// How packets of a connection that is in use currently reach the peer.
     pub fn route(&self, id: ConnectionId) -> Option<Route> {
-        Some(match self.connections.get(&id)?.conn.remote() {
+        self.route_of(self.connections.get(&id)?.conn.remote())
+    }
+
+    fn route_of(&self, remote: Remote) -> Option<Route> {
+        Some(match remote {
             // Relays stay while there are connections through them.
             Remote::Relayed { relay, .. } => Route::Relay(self.relays.get(&relay)?.addr.node),
-            Remote::Udp(addr) => Route::Direct(addr),
+            Remote::Udp(addr) | Remote::UdpFrom { addr, .. } => Route::Direct(addr),
             Remote::Stream { addr, .. } => Route::DirectTcp(addr),
         })
+    }
+
+    /// All ways to the peer that work, starting with the one in use.
+    pub fn paths(&self, id: ConnectionId) -> Vec<PathInfo> {
+        let paths = self.connections.get(&id).into_iter().flat_map(|e| e.conn.paths());
+        let info = |p: PathStats| {
+            let link = match relay_of(&p.remote) {
+                Some(relay) => self.relays.get(&relay)?.relay.link(),
+                None => Some(p.remote),
+            };
+            let nic = link.and_then(|l| l.socket()).and_then(|s| self.nics.get(s));
+            Some(PathInfo {
+                route: self.route_of(p.remote)?,
+                interface: nic.map(|n| n.name.clone()),
+                in_use: p.in_use,
+                round_trip_time: p.round_trip_time,
+                sent_packets: p.sent_packets,
+                lost_packets: p.lost_packets,
+            })
+        };
+        paths.filter_map(info).collect()
     }
 
     pub fn peer(&self, id: ConnectionId) -> Option<&(NodeId, Vec<u8>)> {

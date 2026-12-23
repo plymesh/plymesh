@@ -14,6 +14,7 @@ mod engine;
 pub mod fuzzing;
 mod interfaces;
 mod lookup;
+mod nics;
 mod relay;
 mod stream;
 mod transport;
@@ -25,7 +26,7 @@ struct Guide;
 
 pub use addr::{Access, InvalidAddr, NodeAddr, RelayAddr};
 pub use endpoint::{Builder, Connection, DatagramError, Endpoint};
-pub use engine::{ConnectError, Route};
+pub use engine::{ConnectError, PathInfo, Route};
 pub use lookup::{Lookup, LookupFuture};
 pub use plymesh_proto as proto;
 pub use plymesh_proto::control::Refusal;

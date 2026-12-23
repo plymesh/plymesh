@@ -13,7 +13,7 @@ use tokio::time::timeout;
 
 use crate::addr::{Access, NodeAddr, RelayAddr};
 use crate::driver::{Driver, Shared, bind, bind_default, listen};
-use crate::engine::{ConnectError, ConnectionId, Engine, Filter, Options, Route};
+use crate::engine::{ConnectError, ConnectionId, Engine, Filter, Options, PathInfo, Route};
 use crate::lookup::Lookup;
 use crate::stream::{RecvStream, SendStream};
 use crate::transport::{
@@ -34,6 +34,7 @@ pub struct Builder {
     tcp_local: Vec<SocketAddr>,
     listen_tcp: Vec<SocketAddr>,
     relay_only: bool,
+    single_interface: bool,
     lookup: Option<Arc<dyn Lookup>>,
     filter: Filter,
     settings: Settings,
@@ -88,6 +89,18 @@ impl Builder {
     /// addresses once they are connected.
     pub fn relay_only(mut self) -> Self {
         self.relay_only = true;
+        self
+    }
+
+    /// Uses only the network interface that the system chooses. Otherwise, if there are
+    /// several physical ones with an address, the endpoint looks for paths over all of them.
+    /// Then connections continue at once if one fails, but small amounts of data are sent
+    /// over all of them all the time.
+    ///
+    /// The same applies if [`bind`](Self::bind) was called with the address of one
+    /// interface, and as long as a VPN handles all traffic.
+    pub fn single_interface(mut self) -> Self {
+        self.single_interface = true;
         self
     }
 
@@ -146,7 +159,9 @@ impl Builder {
         let engine = Engine::new(options, Duration::ZERO)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let node = engine.node_id();
-        let (driver, shared) = Driver::new(engine, start, sockets, self.tcp_local, listeners)?;
+        let single = self.single_interface;
+        let (driver, shared) =
+            Driver::new(engine, start, sockets, self.tcp_local, listeners, single)?;
         tokio::spawn(driver.run());
         let inner = Inner { shared, node, local, lookup: self.lookup };
         Ok(Endpoint(Arc::new(inner)))
@@ -181,6 +196,7 @@ impl Endpoint {
             tcp_local: Vec::new(),
             listen_tcp: Vec::new(),
             relay_only: false,
+            single_interface: false,
             lookup: None,
             filter: Arc::new(|_, _| true),
             settings: Settings::default(),
@@ -415,6 +431,12 @@ impl Connection {
     pub fn route(&self) -> Route {
         let route = self.0.endpoint.shared.lock().route(self.0.id);
         route.expect("connections stay while they are in use")
+    }
+
+    /// All ways to the peer that work, starting with the one in use. Others are checked
+    /// every few seconds.
+    pub fn paths(&self) -> Vec<PathInfo> {
+        self.0.endpoint.shared.lock().paths(self.0.id)
     }
 }
 

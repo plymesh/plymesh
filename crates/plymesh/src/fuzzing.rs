@@ -1,6 +1,6 @@
 //! Entry points for `fuzz/`, compiled only by `cargo fuzz`.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::task::Waker;
 use std::time::Duration;
@@ -14,6 +14,7 @@ use plymesh_proto::listener::{Limits, Listener};
 use plymesh_proto::session::Session;
 
 use crate::addr::{NodeAddr, RelayAddr};
+use crate::nics::{Nic, Nics};
 use crate::transport::{Connection, Settings};
 
 static CONFIGS: LazyLock<[Config; 2]> = LazyLock::new(|| {
@@ -49,7 +50,8 @@ pub fn connection(data: &[u8]) {
     let remotes: [Remote; 8] = std::array::from_fn(|n| {
         let addr = SocketAddr::from(([192, 0, 2, 1], 1 + n as u16));
         match n {
-            0..4 => Remote::Udp(addr),
+            0..2 => Remote::Udp(addr),
+            2..4 => Remote::UdpFrom { socket: n as u32, addr },
             4..6 => Remote::Stream { addr, connection: n as u64 },
             _ => Remote::Relayed { relay: n as u64, local: address, peer: address },
         }
@@ -85,6 +87,19 @@ pub fn connection(data: &[u8]) {
             10 => victim.on_disconnected(&from, now),
             11 => victim.add_remote(from, now),
             12 => drop(victim.next_tcp(now)),
+            13 => {
+                // Interfaces come and go.
+                let nic = |socket: u32| Nic {
+                    socket,
+                    name: String::new(),
+                    addr: SocketAddr::from(([10, 0, 0, socket as u8], 1)),
+                    networks: vec![(IpAddr::from([10, 0, 0, socket as u8]), 24)],
+                    is_default: socket == 2,
+                };
+                let list = (2..4).filter(|i| n >> i & 1 == 1).map(nic).collect();
+                let source_of = Arc::new(|_| Some(IpAddr::from([10, 0, 0, 2])));
+                victim.set_nics(Arc::new(Nics { list, source_of }), now);
+            }
             _ => {
                 let content;
                 (content, rest) = rest.split_at(rest.len().min((*n).into()));

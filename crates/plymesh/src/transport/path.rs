@@ -114,7 +114,13 @@ pub struct Path {
     tolerance: Duration,
     /// The window was not the limit, so acknowledgements say nothing about it.
     unused_window: bool,
+    /// Packets that ask for an acknowledgement.
+    pub sent_packets: u64,
     pub lost_packets: u64,
+    /// When the path was last checked while others were in use.
+    pub measured_at: Time,
+    /// Checks without an answer.
+    pub misses: u32,
 }
 
 impl Path {
@@ -142,7 +148,10 @@ impl Path {
             packet_threshold: PACKET_THRESHOLD,
             tolerance: Duration::ZERO,
             unused_window: false,
+            sent_packets: 0,
             lost_packets: 0,
+            measured_at: now,
+            misses: 0,
         }
     }
 
@@ -157,6 +166,16 @@ impl Path {
     /// Whether the path has shown no sign of life for some time.
     pub fn is_suspicious(&self) -> bool {
         self.probed >= 2
+    }
+
+    /// Whether a probe has no answer yet.
+    pub fn is_probing(&self) -> bool {
+        self.probed > 0
+    }
+
+    /// Whether something was sent whose fate is not known yet.
+    pub fn is_waiting(&self) -> bool {
+        !self.sent.is_empty()
     }
 
     /// Whether the window has room for a packet.
@@ -183,6 +202,7 @@ impl Path {
         self.last_sent = now;
         self.pacer.sent(size);
         self.unused_window = false;
+        self.sent_packets += 1;
         self.sent.insert(number, Sent { at: now, size, content });
     }
 
@@ -209,6 +229,9 @@ impl Path {
         }
         self.newest_acked = self.newest_acked.max(Some(newest));
         self.find_missing(ack, now, &mut out);
+        if !out.acked.is_empty() {
+            self.misses = 0;
+        }
         if bytes == 0 {
             return out;
         }
@@ -364,7 +387,10 @@ impl Path {
             usable: self.usable,
             last_received: self.last_received,
             rtt: self.rtt.clone(),
+            sent_packets: self.sent_packets,
             lost_packets: self.lost_packets + newly_lost,
+            measured_at: self.measured_at,
+            misses: self.misses,
             event: Some(Event { start: now, before: None, missing: missing.len() }),
             missing,
             interrupted_at: Some(now),

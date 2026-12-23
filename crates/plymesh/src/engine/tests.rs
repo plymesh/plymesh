@@ -9,6 +9,7 @@ use plymesh_proto::handshake::Standing;
 use plymesh_proto::session::{Event, PathId, Session};
 
 use super::*;
+use crate::nics::Nic;
 use crate::transport::{ConnectionError, ReadError, WriteError};
 
 const MS: Duration = Duration::from_millis(1);
@@ -85,6 +86,17 @@ impl Nat {
     }
 }
 
+/// A network interface of a node. Those of other nodes are on other networks.
+#[derive(Debug, Clone)]
+struct Card {
+    up: bool,
+    /// Loses everything, and nobody notices.
+    silent: bool,
+    nat: Option<usize>,
+    delay: Duration,
+    socket: Option<u32>,
+}
+
 /// The last value tells whether it is registered.
 type Client = (Session, PathId, NodeId, bool);
 
@@ -135,17 +147,30 @@ impl FakeRelay {
             return;
         }
         if let Some(id) = destination(packet) {
-            let Some(c) = self.clients.get_mut(&from).filter(|c| c.0.local_id() == id) else {
+            let mut all = self.clients.iter_mut();
+            let Some((home, c)) = all.find(|(_, c)| c.0.local_id() == id) else {
                 self.outgoing.extend(reset(&self.key, packet).map(|p| (from, p)));
                 return;
             };
+            let home = *home;
             let Ok(received) = c.0.open(packet, now) else { return };
             match received.event {
-                Event::Data(data) => {
-                    let msg = ToRelay::decode(&data).unwrap().unwrap();
-                    self.on_message(from, msg, now);
-                }
-                Event::Closed(_) => drop(self.clients.remove(&from)),
+                Event::Data(data) => match ToRelay::decode(&data).unwrap().unwrap() {
+                    ToRelay::Pong { nonce } if home != from && nonce == id => {
+                        // The node has moved.
+                        let client = self.clients.remove(&home).unwrap();
+                        self.clients.insert(from, client);
+                    }
+                    msg => {
+                        self.on_message(home, from, msg, now);
+                        if home != from {
+                            let c = self.clients.get_mut(&home).unwrap();
+                            let check = FromRelay::Ping { nonce: id }.encode();
+                            self.outgoing.push_back((from, c.0.seal(c.1, &check, now).unwrap()));
+                        }
+                    }
+                },
+                Event::Closed(_) => drop(self.clients.remove(&home)),
                 _ => {}
             }
             return;
@@ -158,8 +183,8 @@ impl FakeRelay {
         }
     }
 
-    fn on_message(&mut self, from: Remote, msg: ToRelay, now: Time) {
-        let observed = Candidate { transport: Transport::Udp, addr: from.addr().unwrap() };
+    fn on_message(&mut self, from: Remote, seen: Remote, msg: ToRelay, now: Time) {
+        let observed = Candidate { transport: Transport::Udp, addr: seen.addr().unwrap() };
         let answer = match msg {
             ToRelay::Register { request, .. } if self.refuse => {
                 FromRelay::Refused { request, reason: Refusal::NotAllowed }
@@ -234,6 +259,9 @@ struct World {
     nats: Vec<Nat>,
     /// The NAT each node is behind.
     behind: HashMap<usize, usize>,
+    /// Nodes with several network interfaces, starting with the usual one.
+    cards: HashMap<usize, Vec<Card>>,
+    sockets: u32,
     /// Who has each TCP connection, and with whom.
     tcp: BTreeMap<u64, (usize, usize)>,
     tcp_direct: bool,
@@ -289,6 +317,8 @@ impl World {
             revealed: HashSet::new(),
             nats: Vec::new(),
             behind: HashMap::new(),
+            cards: HashMap::new(),
+            sockets: 0,
             tcp: BTreeMap::new(),
             tcp_direct: true,
             connections: 0,
@@ -413,12 +443,17 @@ impl World {
     }
 
     fn send(&mut self, from: usize, to: Remote, packet: Vec<u8>) {
+        let mut delay = Duration::ZERO;
         let (receiver, source) = match to {
-            Remote::Udp(a) => {
+            Remote::Udp(a) | Remote::UdpFrom { addr: a, .. } => {
                 if from != RELAY && a != addr(RELAY) {
                     self.revealed.insert(from);
                 }
-                let Some((to, source)) = self.route(from, a) else { return };
+                let route = match self.cards.is_empty() {
+                    true => self.route(from, a).map(|(to, source)| (to, Remote::Udp(source))),
+                    false => self.route_between_cards(from, to.socket(), a, &mut delay),
+                };
+                let Some((to, source)) = route else { return };
                 let relayed = from == RELAY || to == RELAY;
                 let open = if relayed { self.udp_to_relay } else { self.udp_direct };
                 let open = open
@@ -427,7 +462,7 @@ impl World {
                 if !open || self.rng.below(100) < self.loss {
                     return;
                 }
-                (to, Remote::Udp(source))
+                (to, source)
             }
             Remote::Stream { connection, .. } => {
                 let Some((a, b)) = self.tcp.get(&connection).copied() else { return };
@@ -438,12 +473,12 @@ impl World {
             }
             Remote::Relayed { .. } => panic!("relayed packets must be wrapped"),
         };
-        let delay = match to {
-            Remote::Udp(_) if from == RELAY || receiver == RELAY => {
+        delay += match to {
+            Remote::Stream { .. } => self.tcp_delay,
+            _ if from == RELAY || receiver == RELAY => {
                 self.relay_delay + MS * self.rng.below(3) as u32
             }
-            Remote::Udp(_) => MS * (10 + self.rng.below(3) as u32),
-            _ => self.tcp_delay,
+            _ => MS * (10 + self.rng.below(3) as u32),
         };
         self.sequence += 1;
         self.queue.insert((self.now + delay, self.sequence), (receiver, source, packet));
@@ -1710,3 +1745,5 @@ fn relays_are_checked_when_the_network_changes() {
     w.nodes[0].set_local(vec![local], w.now);
     w.wait(7 * SECOND, |w| (!w.tcp.is_empty()).then_some(()));
 }
+
+mod interfaces;

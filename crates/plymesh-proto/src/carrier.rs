@@ -16,12 +16,13 @@ use crate::{Error, MAX_DATAGRAM, RelayAddress};
 /// Where a packet came from or goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Remote {
+    /// From the usual socket, over whichever network interface the system chooses.
     Udp(SocketAddr),
+    /// From a socket that uses one network interface, numbered by the caller. Numbers must
+    /// not be reused.
+    UdpFrom { socket: u32, addr: SocketAddr },
     /// A connection, numbered by the caller. Numbers must not be reused.
-    Stream {
-        addr: SocketAddr,
-        connection: u64,
-    },
+    Stream { addr: SocketAddr, connection: u64 },
     /// Another node, reached through a relay. Packets travel inside
     /// [`Relayed`](crate::Relayed).
     Relayed {
@@ -37,6 +38,7 @@ impl fmt::Display for Remote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Remote::Udp(addr) => write!(f, "udp {addr}"),
+            Remote::UdpFrom { socket, addr } => write!(f, "udp {addr} from socket {socket}"),
             Remote::Stream { addr, .. } => write!(f, "tcp {addr}"),
             Remote::Relayed { relay, peer, .. } => write!(f, "relay {relay} {:016x}", peer.0),
         }
@@ -47,13 +49,23 @@ impl Remote {
     /// The network address, unless it is only known to a relay.
     pub fn addr(&self) -> Option<SocketAddr> {
         match self {
-            Remote::Udp(addr) | Remote::Stream { addr, .. } => Some(*addr),
+            Remote::Udp(addr) | Remote::UdpFrom { addr, .. } | Remote::Stream { addr, .. } => {
+                Some(*addr)
+            }
             Remote::Relayed { .. } => None,
         }
     }
 
     pub fn is_udp(&self) -> bool {
-        matches!(self, Remote::Udp(_))
+        matches!(self, Remote::Udp(_) | Remote::UdpFrom { .. })
+    }
+
+    /// The socket, if it belongs to one network interface.
+    pub fn socket(&self) -> Option<u32> {
+        match self {
+            Remote::UdpFrom { socket, .. } => Some(*socket),
+            _ => None,
+        }
     }
 
     /// Whether the address is known to be genuine. Anyone can put a false source
@@ -66,12 +78,15 @@ impl Remote {
     /// an IPv6 /64, or a single node behind a relay.
     pub fn group(&self) -> [u8; 8] {
         let mut group = [0xff; 8];
-        match self {
-            Remote::Relayed { peer, .. } => group = peer.0.to_be_bytes(),
-            Remote::Udp(addr) | Remote::Stream { addr, .. } => match addr.ip().to_canonical() {
-                IpAddr::V4(v4) => group[..4].copy_from_slice(&v4.octets()),
-                IpAddr::V6(v6) => group.copy_from_slice(&v6.octets()[..8]),
-            },
+        let ip = match self {
+            Remote::Relayed { peer, .. } => return peer.0.to_be_bytes(),
+            Remote::Udp(addr) | Remote::UdpFrom { addr, .. } | Remote::Stream { addr, .. } => {
+                addr.ip()
+            }
+        };
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => group[..4].copy_from_slice(&v4.octets()),
+            IpAddr::V6(v6) => group.copy_from_slice(&v6.octets()[..8]),
         }
         group
     }

@@ -4,9 +4,11 @@
 //! writes.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::poll_fn;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use plymesh_proto::carrier::{FrameDecoder, Remote, encode_frame};
@@ -21,15 +23,22 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{sleep_until, timeout};
 
 use crate::engine::{Engine, Owner, Task};
-use crate::interfaces::local_ips;
+use crate::interfaces::{
+    Interface, changes, choose, default_source, interfaces, restrict, source_of,
+};
+use crate::nics::{Nic, Nics};
 
 /// Packets handled before looking at other sockets.
 const BATCH: usize = 32;
 /// Packets waiting for one TCP connection. As long as half of this is free, a batch fits.
 const WRITE_QUEUE: usize = 2 * BATCH;
 const SOCKET_BUFFER: usize = 4 << 20;
-/// How often to look for changed addresses of this computer.
-const SCAN_INTERVAL: Duration = Duration::from_secs(5);
+/// How often to look for changed addresses of this computer if the system tells when they
+/// change, and if it does not.
+const SCAN_INTERVAL: Duration = Duration::from_secs(60);
+const SCAN_INTERVAL_ALONE: Duration = Duration::from_secs(5);
+/// Changes often come in groups.
+const SCAN_PAUSE: Duration = Duration::from_millis(200);
 /// For finding the addresses of a relay or connecting to it.
 const TASK_TIMEOUT: Duration = Duration::from_secs(10);
 /// A TCP connection ends if the relay accepts no data for this long.
@@ -75,6 +84,8 @@ enum Event {
 
 struct Link {
     remote: Remote,
+    /// This side's address.
+    local: Option<IpAddr>,
     writer: mpsc::Sender<Vec<u8>>,
     reader: AbortHandle,
 }
@@ -106,6 +117,16 @@ impl Udp {
         !matches!(self.socket.try_send_to(packet, to), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
     }
 
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<Ready> {
+        if self.socket.poll_recv_ready(cx).is_ready() {
+            return Poll::Ready(Ready::Read);
+        }
+        if !self.waiting.is_empty() && self.socket.poll_send_ready(cx).is_ready() {
+            return Poll::Ready(Ready::Write);
+        }
+        Poll::Pending
+    }
+
     fn send_waiting(&mut self) {
         while let Some((packet, to)) = self.waiting.pop_front() {
             if !self.try_send(&packet, to) {
@@ -135,7 +156,15 @@ pub fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
 }
 
 pub fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
+    bind_to(addr, None)
+}
+
+fn bind_to(addr: SocketAddr, interface: Option<&Interface>) -> io::Result<UdpSocket> {
     let s = socket(addr, Type::DGRAM, Protocol::UDP)?;
+    if let Some(i) = interface {
+        // Without this, the address of the socket still helps with most systems.
+        let _ = restrict(&s, i, addr.is_ipv4());
+    }
     // The system may grant less, which costs packets only under bursts.
     let _ = s.set_recv_buffer_size(SOCKET_BUFFER);
     let _ = s.set_send_buffer_size(SOCKET_BUFFER);
@@ -152,12 +181,21 @@ pub fn bind_default() -> io::Result<Vec<UdpSocket>> {
 
 pub struct Driver {
     shared: Arc<Shared>,
+    /// Those that follow the system.
     udp: Vec<Udp>,
+    /// Those of single network interfaces.
+    nics: Vec<(Nic, Udp)>,
+    next_nic: u32,
+    single_interface: bool,
+    /// Looked at first when waiting for sockets.
+    turn: usize,
     /// Where TCP connections start from.
     tcp_local: Vec<SocketAddr>,
     /// Where this node can be reached, as far as the sockets are concerned.
     bound: Vec<Candidate>,
+    last_scan: Instant,
     next_scan: Instant,
+    network: Option<watch::Receiver<()>>,
     links: HashMap<u64, Link>,
     next_link: u64,
     tasks: JoinSet<()>,
@@ -186,6 +224,7 @@ impl Driver {
         sockets: Vec<UdpSocket>,
         tcp_local: Vec<SocketAddr>,
         listeners: Vec<TcpListener>,
+        single_interface: bool,
     ) -> io::Result<(Self, Arc<Shared>)> {
         let shared = Arc::new(Shared {
             engine: Mutex::new(engine),
@@ -213,9 +252,15 @@ impl Driver {
         let mut driver = Self {
             shared: shared.clone(),
             udp,
+            nics: Vec::new(),
+            next_nic: 0,
+            single_interface,
+            turn: 0,
             tcp_local,
             bound,
+            last_scan: start,
             next_scan: start,
+            network: changes(),
             links: HashMap::new(),
             next_link: 0,
             tasks,
@@ -229,14 +274,17 @@ impl Driver {
         Ok((driver, shared))
     }
 
-    /// Finds the addresses at which others on the same network can reach this node.
+    /// Finds the addresses at which others on the same network can reach this node, and
+    /// the network interfaces to use.
     fn scan(&mut self) {
-        self.next_scan = Instant::now() + SCAN_INTERVAL;
-        let ips = if self.bound.iter().any(|c| c.addr.ip().is_unspecified()) {
-            local_ips()
-        } else {
-            Vec::new()
-        };
+        let interval = if self.network.is_some() { SCAN_INTERVAL } else { SCAN_INTERVAL_ALONE };
+        self.last_scan = Instant::now();
+        self.next_scan = self.last_scan + interval;
+        let Ok(all) = interfaces() else { return };
+        self.update_nics(&all);
+        let mut ips: Vec<_> = all.iter().flat_map(|i| &i.networks).map(|(ip, _)| *ip).collect();
+        ips.sort();
+        ips.dedup();
         let mut local = Vec::new();
         for c in &self.bound {
             if !c.addr.ip().is_unspecified() {
@@ -250,6 +298,54 @@ impl Driver {
         }
         let now = self.shared.now();
         self.shared.lock().set_local(local, now);
+        // Connections do not notice themselves that their address is gone.
+        let gone = |l: &Link| {
+            l.local.is_some_and(|ip| !ip.is_loopback() && !ips.contains(&ip) && !is_scoped(ip))
+        };
+        let gone: Vec<_> = self.links.iter().filter(|(_, l)| gone(l)).map(|(id, _)| *id).collect();
+        for id in gone {
+            self.on_event(Event::Disconnected(id));
+        }
+    }
+
+    /// Opens and closes sockets of network interfaces.
+    fn update_nics(&mut self, all: &[Interface]) {
+        let mut old = std::mem::take(&mut self.nics);
+        let before: Vec<_> = old.iter().map(|(n, _)| n.clone()).collect();
+        for u in &self.udp {
+            // A node that was told which address to use does not use others.
+            let any = u.socket.local_addr().is_ok_and(|a| a.ip().is_unspecified());
+            if self.single_interface || !any {
+                continue;
+            }
+            let default = default_source(u.ipv4);
+            let current: Vec<_> = before.iter().map(|n| n.addr.ip()).collect();
+            for (i, ip) in choose(all, u.ipv4, default, &current) {
+                let is_default = default.is_some_and(|ip| i.has_ip(ip));
+                let known = old.iter().position(|(n, _)| n.addr.ip() == ip && n.name == i.name);
+                let (mut nic, udp) = match known {
+                    Some(known) => old.swap_remove(known),
+                    None => {
+                        let bound = bind_to(SocketAddr::new(ip, 0), Some(i));
+                        let bound = bound.and_then(|s| Ok((s.local_addr()?, s)));
+                        // It may be gone again.
+                        let Ok((addr, socket)) = bound else { continue };
+                        let networks = Vec::new();
+                        let (number, name) = (self.next_nic, i.name.clone());
+                        self.next_nic += 1;
+                        let nic = Nic { socket: number, name, addr, networks, is_default };
+                        (nic, Udp { socket, ipv4: u.ipv4, waiting: VecDeque::new() })
+                    }
+                };
+                (nic.networks, nic.is_default) = (i.networks.clone(), is_default);
+                self.nics.push((nic, udp));
+            }
+        }
+        let list: Vec<_> = self.nics.iter().map(|(n, _)| n.clone()).collect();
+        if list != before {
+            let now = self.shared.now();
+            self.shared.lock().set_nics(Nics { list, source_of: Arc::new(source_of) }, now);
+        }
     }
 
     pub async fn run(mut self) {
@@ -289,8 +385,10 @@ impl Driver {
         };
         tokio::select! {
             () = self.shared.changed.notified() => {}
-            busy = ready(self.udp.first()) => self.on_udp(0, busy, buf),
-            busy = ready(self.udp.get(1)) => self.on_udp(1, busy, buf),
+            (socket, busy) = poll_fn(|cx| poll_sockets(&self.udp, &self.nics, self.turn, cx)) => self.on_udp(socket, busy, buf),
+            () = changed(&mut self.network) => {
+                self.next_scan = self.next_scan.min(self.last_scan + SCAN_PAUSE);
+            }
             Some(event) = self.events.recv() => {
                 self.on_event(event);
                 for _ in 1..BATCH {
@@ -306,7 +404,18 @@ impl Driver {
     }
 
     fn on_udp(&mut self, socket: usize, ready: Ready, buf: &mut [u8]) {
-        let udp = &mut self.udp[socket];
+        self.turn = socket + 1;
+        let (number, udp) = match socket.checked_sub(self.udp.len()) {
+            None => (None, &mut self.udp[socket]),
+            Some(i) => {
+                let (nic, udp) = &mut self.nics[i];
+                (Some(nic.socket), udp)
+            }
+        };
+        let remote = |addr| match number {
+            None => Remote::Udp(addr),
+            Some(socket) => Remote::UdpFrom { socket, addr },
+        };
         match ready {
             Ready::Write => {
                 udp.send_waiting();
@@ -319,7 +428,7 @@ impl Driver {
                 for _ in 0..BATCH {
                     match udp.socket.try_recv_from(buf) {
                         Ok((len, from)) => {
-                            engine.receive(Remote::Udp(from), &buf[..len], self.shared.now());
+                            engine.receive(remote(from), &buf[..len], self.shared.now());
                         }
                         // Windows reports that an earlier packet could not be delivered.
                         Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
@@ -368,6 +477,10 @@ impl Driver {
             Remote::Udp(addr) => {
                 self.udp.iter().all(|u| u.ipv4 != addr.is_ipv4() || u.waiting.is_empty())
             }
+            Remote::UdpFrom { socket, .. } => {
+                let nic = self.nics.iter().find(|(n, _)| n.socket == *socket);
+                nic.is_none_or(|(_, u)| u.waiting.is_empty())
+            }
             Remote::Stream { connection, .. } => {
                 self.links.get(connection).is_none_or(|l| l.writer.capacity() >= BATCH)
             }
@@ -379,6 +492,11 @@ impl Driver {
         match to {
             Remote::Udp(addr) => {
                 if let Some(u) = self.udp.iter_mut().find(|u| u.ipv4 == addr.is_ipv4()) {
+                    u.send(packet, addr);
+                }
+            }
+            Remote::UdpFrom { socket, addr } => {
+                if let Some((_, u)) = self.nics.iter_mut().find(|(n, _)| n.socket == socket) {
                     u.send(packet, addr);
                 }
             }
@@ -434,12 +552,13 @@ impl Driver {
             return;
         }
         let _ = stream.set_nodelay(true);
+        let local = stream.local_addr().ok().map(|a| a.ip().to_canonical());
         let (read_half, write_half) = stream.into_split();
         let (writer, queue) = mpsc::channel(WRITE_QUEUE);
         let space = self.space.clone();
         self.writers.spawn(write(id, write_half, queue, space, self.sender.clone()));
         let reader = tokio::spawn(read(id, read_half, self.sender.clone())).abort_handle();
-        self.links.insert(id, Link { remote, writer, reader });
+        self.links.insert(id, Link { remote, local, writer, reader });
     }
 
     fn on_event(&mut self, event: Event) {
@@ -477,20 +596,43 @@ async fn accept(listener: TcpListener, events: mpsc::Sender<Event>) {
     }
 }
 
+/// Which of the sockets can be used, where those of interfaces have the higher numbers.
+fn poll_sockets(
+    udp: &[Udp],
+    nics: &[(Nic, Udp)],
+    turn: usize,
+    cx: &mut Context<'_>,
+) -> Poll<(usize, Ready)> {
+    let count = udp.len() + nics.len();
+    for i in (0..count).map(|i| (turn + i) % count) {
+        let socket = udp.get(i).unwrap_or_else(|| &nics[i - udp.len()].1);
+        if let Poll::Ready(ready) = socket.poll_ready(cx) {
+            return Poll::Ready((i, ready));
+        }
+    }
+    Poll::Pending
+}
+
 enum Ready {
     Read,
     Write,
 }
 
-async fn ready(udp: Option<&Udp>) -> Ready {
-    let Some(udp) = udp else { return std::future::pending().await };
-    if udp.waiting.is_empty() {
-        let _ = udp.socket.readable().await;
-        return Ready::Read;
+/// Waits until the system reports a change of the network.
+async fn changed(network: &mut Option<watch::Receiver<()>>) {
+    if let Some(n) = network
+        && n.changed().await.is_ok()
+    {
+        return;
     }
-    tokio::select! {
-        _ = udp.socket.readable() => Ready::Read,
-        _ = udp.socket.writable() => Ready::Write,
+    std::future::pending().await
+}
+
+/// Addresses that only work together with an interface are not in the list of all.
+fn is_scoped(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
     }
 }
 
@@ -548,4 +690,117 @@ async fn write(
         }
     }
     let _ = stream.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use plymesh_proto::identity::SecretKey;
+
+    use super::*;
+    use crate::engine::Options;
+    use crate::transport::Settings;
+
+    const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    fn driver(single_interface: bool, udp: IpAddr) -> Driver {
+        let options = Options {
+            key: Arc::new(SecretKey::generate().unwrap()),
+            protocols: Vec::new(),
+            filter: Arc::new(|_, _| true),
+            relays: Vec::new(),
+            relay_only: false,
+            settings: Settings::default(),
+        };
+        let engine = Engine::new(options, Duration::ZERO).unwrap();
+        let sockets = vec![bind((udp, 0).into()).unwrap()];
+        let start = Instant::now();
+        let new = Driver::new(engine, start, sockets, vec![], vec![], single_interface);
+        let mut driver = new.unwrap().0;
+        // Whatever this computer really has.
+        driver.nics.clear();
+        driver
+    }
+
+    /// Interfaces that can be used on every computer, and the real default one, if any.
+    fn fake_interfaces() -> Vec<Interface> {
+        let real = interfaces().unwrap().into_iter();
+        let mut all: Vec<_> = real
+            .filter(|i| default_source(true).is_some_and(|ip| i.has_ip(ip)))
+            .map(|i| Interface { is_physical: true, ..i })
+            .collect();
+        while all.len() < 2 {
+            let name = format!("test{}", all.len());
+            let networks = vec![(LOCAL, 8)];
+            all.push(Interface { name, networks, is_physical: true, ..Interface::default() });
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn interfaces_have_their_own_sockets() {
+        let mut d = driver(false, Ipv4Addr::UNSPECIFIED.into());
+        let all = fake_interfaces();
+        d.update_nics(&all);
+        assert_eq!(d.nics.len(), 2);
+        let nic = d.nics.iter().find(|(n, _)| n.addr.ip() == LOCAL).unwrap().0.clone();
+        // A packet in both directions.
+        let peer = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        let to = Remote::UdpFrom { socket: nic.socket, addr: peer.local_addr().unwrap() };
+        assert!(d.is_free(&to));
+        // Until the runtime has looked at a new socket, it seems busy.
+        for (_, u) in &d.nics {
+            u.socket.writable().await.unwrap();
+        }
+        d.send_packet(to, b"hello".to_vec());
+        let mut buf = [0; 10];
+        assert_eq!(peer.recv_from(&mut buf).await.unwrap(), (5, nic.addr));
+        peer.send_to(b"hello", nic.addr).await.unwrap();
+        let (i, ready) = poll_fn(|cx| poll_sockets(&d.udp, &d.nics, d.turn, cx)).await;
+        assert!(matches!(ready, Ready::Read) && d.nics[i - 1].0 == nic);
+        d.on_udp(i, ready, &mut buf);
+        // The others come first next time.
+        assert_eq!(d.turn, i + 1);
+
+        // Nothing changes as long as the interfaces stay.
+        let sockets = |d: &Driver| d.nics.iter().map(|(n, _)| n.socket).collect::<Vec<_>>();
+        let before = sockets(&d);
+        d.update_nics(&all);
+        assert_eq!(sockets(&d), before);
+        // One was unplugged and comes back.
+        let (left, gone): (Vec<_>, Vec<_>) = all.iter().cloned().partition(|i| i.has_ip(LOCAL));
+        if !gone.is_empty() {
+            d.update_nics(&gone);
+            assert!(d.nics.len() == 1 && d.nics[0].0.addr.ip() != LOCAL);
+            d.send_packet(to, b"dropped".to_vec());
+        }
+        d.update_nics(&[]);
+        assert!(d.nics.is_empty() && !left.is_empty());
+        d.update_nics(&all);
+        assert!(d.nics.len() == 2 && sockets(&d).iter().all(|s| !before.contains(s)));
+    }
+
+    #[tokio::test]
+    async fn one_socket_is_enough_if_the_application_says_so() {
+        for mut d in [driver(true, Ipv4Addr::UNSPECIFIED.into()), driver(false, LOCAL)] {
+            d.update_nics(&fake_interfaces());
+            assert!(d.nics.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_connections_end_with_their_address() {
+        let mut d = driver(false, Ipv4Addr::UNSPECIFIED.into());
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for _ in 0..2 {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            d.add_link(None, stream, addr);
+        }
+        d.scan();
+        assert_eq!(d.links.len(), 2);
+        // An address that this computer does not have.
+        d.links.get_mut(&0).unwrap().local = Some(Ipv4Addr::new(203, 0, 113, 1).into());
+        d.scan();
+        assert_eq!(d.links.keys().collect::<Vec<_>>(), [&1]);
+    }
 }

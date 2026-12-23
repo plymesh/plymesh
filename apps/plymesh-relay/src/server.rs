@@ -312,8 +312,9 @@ impl Server {
                         let _ = c.writer.try_send(packet);
                     }
                 }
-                // Nodes behind other relays are not known here.
-                Remote::Relayed { .. } => {}
+                // Nodes behind other relays are not known here, and there is one socket for
+                // all interfaces.
+                Remote::Relayed { .. } | Remote::UdpFrom { .. } => {}
             }
         }
         for list in self.core.take_revocation_lists() {

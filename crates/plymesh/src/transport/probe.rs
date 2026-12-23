@@ -127,7 +127,13 @@ impl Prober {
 
     /// Something has changed, so addresses that did not work may do so now.
     pub fn restart(&mut self, now: Time) {
-        for t in self.targets.iter_mut().filter(|t| t.works_since.is_none()) {
+        self.retry(|_| true, now);
+    }
+
+    /// The same for some of them.
+    pub fn retry(&mut self, affected: impl Fn(&Remote) -> bool, now: Time) {
+        let waiting = |t: &&mut Target| t.works_since.is_none() && affected(&t.remote);
+        for t in self.targets.iter_mut().filter(waiting) {
             t.failures = 0;
             t.restart(now);
         }
@@ -144,13 +150,14 @@ impl Prober {
         t.on_hold = true;
     }
 
-    /// The next challenge for an address that is `wanted`.
-    pub fn poll(&mut self, now: Time, wanted: impl Fn(&Remote) -> bool) -> Option<Challenge> {
+    /// The next challenge for an address that is `wanted`, which also depends on whether it
+    /// was not tried completely since something has changed.
+    pub fn poll(&mut self, now: Time, wanted: impl Fn(&Remote, bool) -> bool) -> Option<Challenge> {
         if now < self.allowed_at() {
             return None;
         }
         for t in &mut self.targets {
-            if t.works_since.is_some() || now < t.next || !wanted(&t.remote) {
+            if t.works_since.is_some() || now < t.next || !wanted(&t.remote, t.failures == 0) {
                 continue;
             }
             if t.tries == TRIES.len() {
@@ -187,14 +194,18 @@ impl Prober {
         Some(now.saturating_sub(at))
     }
 
-    pub fn next_wakeup(&self, wanted: impl Fn(&Remote) -> bool) -> Option<Time> {
-        let waiting = |t: &&Target| t.works_since.is_none() && wanted(&t.remote);
+    pub fn next_wakeup(&self, wanted: impl Fn(&Remote, bool) -> bool) -> Option<Time> {
+        let waiting = |t: &&Target| t.works_since.is_none() && wanted(&t.remote, t.failures == 0);
         let next = self.targets.iter().filter(waiting).map(|t| t.next).min();
         next.map(|at| at.max(self.allowed_at()))
     }
 
     fn allowed_at(&self) -> Time {
         self.rested_at.saturating_sub(Duration::from_secs(1) * (BURST - 1) / RATE)
+    }
+
+    pub fn remotes(&self) -> impl Iterator<Item = Remote> {
+        self.targets.iter().map(|t| t.remote)
     }
 
     pub fn contains(&self, remote: &Remote) -> bool {
@@ -214,13 +225,13 @@ mod tests {
     }
 
     fn all(p: &mut Prober, now: Time) -> Vec<Challenge> {
-        std::iter::from_fn(|| p.poll(now, |_| true)).collect()
+        std::iter::from_fn(|| p.poll(now, |_, _| true)).collect()
     }
 
     /// Until nothing is sent for `time`.
     fn series(p: &mut Prober, now: &mut Time, time: Duration) -> Vec<Challenge> {
         let mut out = all(p, *now);
-        while let Some(at) = p.next_wakeup(|_| true).filter(|at| *at < *now + time) {
+        while let Some(at) = p.next_wakeup(|_, _| true).filter(|at| *at < *now + time) {
             *now = at;
             out.extend(all(p, *now));
         }
@@ -244,7 +255,7 @@ mod tests {
         assert_eq!(p.on_answer(remote(1), small.token, START + 21 * MS), None);
         assert!(all(&mut p, START + 21 * MS).is_empty());
         assert_eq!(p.on_answer(remote(1), large.token, START + 50 * MS), Some(30 * MS));
-        assert_eq!(p.next_wakeup(|_| true), None);
+        assert_eq!(p.next_wakeup(|_, _| true), None);
     }
 
     #[test]
@@ -267,11 +278,11 @@ mod tests {
         let mut now = START;
         while now < START + Duration::from_secs(600) {
             assert!(series(&mut p, &mut now, 2 * Duration::from_secs(1)).len() <= TRIES.len());
-            let next = p.next_wakeup(|_| true).unwrap();
+            let next = p.next_wakeup(|_, _| true).unwrap();
             assert!(next <= now + MAX_PAUSE);
             now = next;
         }
-        assert!(p.next_wakeup(|_| true).unwrap() + TRIES.len() as u32 * MS >= now);
+        assert!(p.next_wakeup(|_, _| true).unwrap() + TRIES.len() as u32 * MS >= now);
         // Something new is a reason to start again at once.
         for restart in [Prober::restart, |p: &mut Prober, now| p.add(remote(1), true, now)] {
             series(&mut p, &mut now, 2 * Duration::from_secs(1));
@@ -289,18 +300,18 @@ mod tests {
             p.on_failed(&remote(1), now);
             // Packets from there do not change this.
             p.add(remote(1), false, now);
-            assert_eq!(p.next_wakeup(|_| true), Some(now + pause * Duration::from_secs(1)));
+            assert_eq!(p.next_wakeup(|_, _| true), Some(now + pause * Duration::from_secs(1)));
             now += pause * Duration::from_secs(1);
             for _ in 0..2 {
                 let c = all(&mut p, now)[0];
                 p.on_answer(remote(1), c.token, now);
             }
-            assert_eq!(p.next_wakeup(|_| true), None);
+            assert_eq!(p.next_wakeup(|_, _| true), None);
         }
         // After it worked for some time, this is forgotten.
         now += 2 * MAX_PAUSE;
         p.on_failed(&remote(1), now);
-        assert_eq!(p.next_wakeup(|_| true), Some(now + Duration::from_secs(1)));
+        assert_eq!(p.next_wakeup(|_, _| true), Some(now + Duration::from_secs(1)));
     }
 
     #[test]
@@ -327,6 +338,6 @@ mod tests {
         }
         let allowed = (BURST + 100 * RATE) as usize;
         assert!(sent <= allowed && sent > allowed - 50, "{sent}");
-        assert!(p.next_wakeup(|_| true).unwrap() > now - 10 * MS);
+        assert!(p.next_wakeup(|_, _| true).unwrap() > now - 10 * MS);
     }
 }
