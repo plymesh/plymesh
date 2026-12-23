@@ -6,7 +6,7 @@ use rustls::server::ServerSessionMemoryCache;
 use rustls::{ClientConfig, ClientConnection, Connection, HandshakeKind, ServerConnection};
 
 use super::*;
-use crate::auth::MAX_AUTH;
+use crate::auth::{Channel, Claims, MAX_AUTH, Role};
 use crate::identity::{ED25519_SIG, MLDSA_PK, MLDSA_SIG, NodeId};
 use crate::session::Event;
 use crate::tls;
@@ -126,6 +126,34 @@ fn signatures_cover_every_claim() {
     }
     assert_eq!(tamper_responder(|m| m[5] = 1), Error::BadEd25519Signature, "standing");
     assert_eq!(tamper_initiator(|m| m[5] = 1), Error::Decode("bad standing"));
+}
+
+/// Some of these cannot differ without breaking TLS first, so check them directly.
+#[test]
+fn signatures_cover_the_channel_and_the_previous_message() {
+    let claims = Claims {
+        role: Role::Responder,
+        standing: Standing::Idle,
+        peer: NodeId::from_bytes([1; 32]),
+        session_id: 1,
+        reset_token: [0; 16],
+        params: vec![],
+        alpn: vec![],
+        keys: config().key().public().clone(),
+    };
+    let ch = Channel { purpose: Purpose::EndToEnd, binding: [0; 32], kx_group: 1, cipher_suite: 1 };
+    let base = claims.signed_content(&ch, &[0; 32]);
+    let mut other = [0; 32];
+    other[31] = 1;
+    assert_ne!(base, claims.signed_content(&ch, &other));
+    for changed in [
+        Channel { purpose: Purpose::Relay, ..ch.clone() },
+        Channel { binding: other, ..ch.clone() },
+        Channel { kx_group: 2, ..ch.clone() },
+        Channel { cipher_suite: 2, ..ch.clone() },
+    ] {
+        assert_ne!(base, claims.signed_content(&changed, &[0; 32]));
+    }
 }
 
 #[test]

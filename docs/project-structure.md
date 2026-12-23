@@ -7,6 +7,7 @@
 | `examples/` | SDK 示例，每个示例是一个独立的小项目 | 正式产品功能 |
 | `deploy/` | Dockerfile、systemd 单元、示例配置 | 真实密钥、线上配置 |
 | `docs/sdk/` | 面向开发者的使用文档 | 设计稿、计划 |
+| `docs/protocol.md` | 协议格式 | 使用说明、设计取舍 |
 | `docs/app/` | 面向用户的安装和使用文档 | 设计稿、计划 |
 | `scripts/` | 构建和检查脚本 | 一次性的个人脚本 |
 
@@ -16,7 +17,7 @@
 
 | 模块 | 职责 | 状态 |
 |---|---|---|
-| `crates/plymesh-proto` | 协议格式和公共类型 | 骨架 |
+| `crates/plymesh-proto` | 协议格式、握手和会话加密 | 开发中 |
 | `crates/plymesh` | 核心 P2P 库，对外入口 | 骨架 |
 | `crates/plymesh-netstack` | 用户态网络栈、子网路由 | 未创建 |
 | `crates/plymesh-ffi` | 其他语言的绑定 | 未创建 |

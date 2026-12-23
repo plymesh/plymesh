@@ -17,3 +17,5 @@ zeroize = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+# Set by `cargo fuzz`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
