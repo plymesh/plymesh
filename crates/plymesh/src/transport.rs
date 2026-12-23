@@ -10,5 +10,5 @@ mod ranges;
 mod tests;
 
 pub use connection::{
-    Connection, ConnectionError, MAX_DATAGRAM, ReadError, Settings, Stats, WriteError,
+    Connection, ConnectionError, MAX_DATAGRAM, ReadError, Settings, Stats, Wakers, WriteError,
 };

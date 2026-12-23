@@ -52,8 +52,13 @@ pub enum Change {
     /// Registered. Connections through this relay can continue.
     Online,
     Offline,
+    Refused,
     /// A node that was looked up is connected to the relay.
-    Found { node: NodeId, local: RelayAddress, peer: RelayAddress },
+    Found {
+        node: NodeId,
+        local: RelayAddress,
+        peer: RelayAddress,
+    },
 }
 
 struct Registration {
@@ -205,6 +210,7 @@ impl Relay {
         if matches!(&self.state, State::Online(o) if o.remote == *remote) {
             self.fail(now);
         }
+        self.unused.retain(|r| r != remote);
     }
 
     /// Tries again after some time, which grows with every failure in a row.
@@ -365,6 +371,7 @@ impl Relay {
                     self.next_request += 1;
                     r.request = self.next_request;
                     (r.refused, r.due) = (Some(reason), Some(now + REGISTER_AGAIN));
+                    self.changes.push_back(Change::Refused);
                 }
             }
             FromRelay::Removed { address, reason } => {
@@ -373,6 +380,7 @@ impl Relay {
                     self.next_request += 1;
                     (r.request, r.address) = (self.next_request, None);
                     (r.refused, r.due) = (Some(reason), Some(now));
+                    self.changes.push_back(Change::Refused);
                 }
             }
             FromRelay::Ping { nonce } => self.send(&ToRelay::Pong { nonce }, now),
@@ -393,7 +401,8 @@ impl Relay {
             && o.pings == 0
         {
             // Not more often than while waiting for an answer.
-            o.next_ping = o.next_ping.min(now.max(o.next_ping.saturating_sub(PING_INTERVAL) + PING_AGAIN));
+            o.next_ping =
+                o.next_ping.min(now.max(o.next_ping.saturating_sub(PING_INTERVAL) + PING_AGAIN));
         }
     }
 
@@ -405,8 +414,16 @@ impl Relay {
                 self.outgoing.push_back((o.remote, p));
             }
         }
-        self.state = State::Waiting { until: Time::MAX };
-        self.attempts.clear();
+        self.retry_at(Time::MAX);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        matches!(self.state, State::Waiting { until: Time::MAX })
+    }
+
+    /// Whether nothing is left to do after [`close`](Self::close).
+    pub fn is_finished(&self) -> bool {
+        self.is_closed() && self.unused.is_empty() && self.outgoing.is_empty()
     }
 
     /// Next packet to send. Call until it returns `None`, after every change and at
@@ -446,8 +463,7 @@ impl Relay {
                     start.push(Remote::Udp(addrs[*udp]));
                     *udp += 1;
                 }
-                while *tcp < addrs.len()
-                    && now >= started + UDP_HEAD_START + STAGGER * *tcp as u32
+                while *tcp < addrs.len() && now >= started + UDP_HEAD_START + STAGGER * *tcp as u32
                 {
                     self.tasks.push_back(Task::ConnectTcp(addrs[*tcp]));
                     *tcp += 1;

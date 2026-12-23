@@ -19,8 +19,8 @@ use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::fill;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{
-    Access, Assembler, Candidate, Document, FromRelay, RELAY_PROTOCOL, Refusal, ToRelay,
-    Transport, close,
+    Access, Assembler, Candidate, Document, FromRelay, RELAY_PROTOCOL, Refusal, ToRelay, Transport,
+    close,
 };
 use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
 use plymesh_proto::identity::{NodeId, SecretKey};

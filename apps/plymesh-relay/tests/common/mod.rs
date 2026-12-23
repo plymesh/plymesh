@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use plymesh_proto::attempt::Attempt;
-use plymesh_proto::control::{Access, Document, FromRelay, RELAY_PROTOCOL, Refusal, ToRelay, split};
+use plymesh_proto::control::{
+    Access, Document, FromRelay, RELAY_PROTOCOL, Refusal, ToRelay, split,
+};
 use plymesh_proto::handshake::{Config, Purpose};
 use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::membership::{Member, NetworkKey};

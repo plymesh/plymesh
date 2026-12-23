@@ -230,16 +230,16 @@ fn wake(waker: &mut Option<Waker>) {
 
 /// Tasks waiting for the same thing.
 #[derive(Debug, Default)]
-struct Waiting(Vec<Waker>);
+pub struct Wakers(Vec<Waker>);
 
-impl Waiting {
-    fn add(&mut self, waker: &Waker) {
+impl Wakers {
+    pub fn add(&mut self, waker: &Waker) {
         if !self.0.iter().any(|w| w.will_wake(waker)) {
             self.0.push(waker.clone());
         }
     }
 
-    fn wake(&mut self) {
+    pub fn wake(&mut self) {
         self.0.drain(..).for_each(Waker::wake);
     }
 }
@@ -282,11 +282,11 @@ pub struct Connection {
     paced_until: Option<Time>,
     stats: Stats,
 
-    opening: Waiting,
-    accepting: Waiting,
-    writing: Waiting,
-    reading_datagrams: Waiting,
-    closing: Waiting,
+    opening: Wakers,
+    accepting: Wakers,
+    writing: Wakers,
+    reading_datagrams: Wakers,
+    closing: Wakers,
 }
 
 impl Connection {
@@ -332,11 +332,11 @@ impl Connection {
             last_activity: now,
             paced_until: None,
             stats: Stats::default(),
-            opening: Waiting::default(),
-            accepting: Waiting::default(),
-            writing: Waiting::default(),
-            reading_datagrams: Waiting::default(),
-            closing: Waiting::default(),
+            opening: Wakers::default(),
+            accepting: Wakers::default(),
+            writing: Wakers::default(),
+            reading_datagrams: Wakers::default(),
+            closing: Wakers::default(),
         })
     }
 
@@ -386,6 +386,11 @@ impl Connection {
     /// get lost.
     pub fn close(&mut self, code: u16) {
         self.end(ConnectionError::Closed, Some(code));
+    }
+
+    /// The peer restarted and has started another connection.
+    pub fn supersede(&mut self) {
+        self.end(ConnectionError::Reset, Some(0));
     }
 
     fn end(&mut self, error: ConnectionError, code: Option<u16>) {
