@@ -5,8 +5,8 @@
 //! cargo run -p plymesh-example-echo -- connect <address printed by the other one>
 //! ```
 //!
-//! A relay is given as `<node ID>@<host>:<port>`. Without one, both nodes must be on this
-//! computer.
+//! A relay is given as `<node ID>@<host>:<port>`. Without one, both nodes must be in the same
+//! network.
 
 use std::error::Error;
 
@@ -32,10 +32,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 async fn listen(relay: Option<RelayAddr>, access: Access) -> Result<(), Box<dyn Error>> {
     let mut builder = Endpoint::builder().protocol(PROTOCOL);
-    builder = match relay {
-        Some(relay) => builder.relay(relay, access),
-        None => builder.bind("127.0.0.1:0".parse()?),
-    };
+    if let Some(relay) = relay {
+        builder = builder.relay(relay, access);
+    }
     let endpoint = builder.start()?;
     endpoint.online().await?;
     println!("{}", endpoint.addr());

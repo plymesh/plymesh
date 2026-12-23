@@ -5,8 +5,8 @@
 //! cargo run --release -p plymesh-example-file -- send <file> <address printed by the other one>
 //! ```
 //!
-//! A relay is given as `<node ID>@<host>:<port>`. Without one, both nodes must be on this
-//! computer.
+//! A relay is given as `<node ID>@<host>:<port>`. Without one, both nodes must be in the same
+//! network.
 
 use std::error::Error;
 use std::time::Instant;
@@ -42,16 +42,15 @@ async fn receive(
     // Fails if the file exists, instead of overwriting it.
     let mut file = File::create_new(path).await?;
     let mut builder = Endpoint::builder().protocol(PROTOCOL);
-    builder = match relay {
-        Some(relay) => builder.relay(relay, access),
-        None => builder.bind("127.0.0.1:0".parse()?),
-    };
+    if let Some(relay) = relay {
+        builder = builder.relay(relay, access);
+    }
     let endpoint = builder.start()?;
     endpoint.online().await?;
     println!("{}", endpoint.addr());
 
     let connection = endpoint.accept().await.ok_or("the endpoint was closed")?;
-    eprintln!("receiving from {}, {:?}", connection.peer(), connection.route());
+    eprintln!("receiving from {}", connection.peer());
     let (mut answer, mut recv) = connection.accept_bi().await?;
     let size = recv.read_u64().await?;
     let started = Instant::now();
@@ -60,7 +59,7 @@ async fn receive(
     if received != size {
         return Err(format!("only {received} of {size} bytes arrived").into());
     }
-    eprintln!("{size} bytes in {:.1?}", started.elapsed());
+    eprintln!("{size} bytes in {:.1?}, {:?}", started.elapsed(), connection.route());
     // Tells the sender that the file is complete.
     answer.write_u64(received).await?;
     answer.finish()?;
