@@ -175,6 +175,8 @@ impl Path {
         let newest = ack.ranges[0].end - 1;
         let mut bytes = 0;
         let mut sample = None;
+        // Otherwise something else was the limit, for example the peer's memory.
+        let window_used = !self.unused_window && self.in_flight >= self.cubic.window() / 2;
         for r in &ack.ranges {
             // New ones are few, even if the ranges are large.
             while let Some((&number, _)) = self.sent.range(r.clone()).next_back() {
@@ -184,7 +186,7 @@ impl Path {
                     sample = Some(now.saturating_sub(p.at));
                 }
                 out.acked.extend(p.content);
-                if self.event.as_ref().is_none_or(|e| p.at > e.start) && !self.unused_window {
+                if self.event.as_ref().is_none_or(|e| p.at > e.start) && window_used {
                     self.cubic.on_ack(p.size, self.rtt.get(), now);
                 }
             }

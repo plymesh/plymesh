@@ -2,6 +2,9 @@
 //!
 //! This crate must stay usable from an ordinary unprivileged process.
 
+// Acknowledgements are lists of ranges, often with only one.
+#![allow(clippy::single_range_in_vec_init)]
+
 mod addr;
 mod driver;
 mod endpoint;

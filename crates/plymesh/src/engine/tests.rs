@@ -472,9 +472,9 @@ fn both_connect_at_the_same_time() {
         w.transfer((1, b), (0, a), 50_000, |_, _| {});
         // There is no second connection.
         w.run(15 * SECOND);
-        for n in 0..2 {
-            assert!(w.nodes[n].accept(Waker::noop()).is_none(), "seed {seed}");
-            assert_eq!(w.nodes[n].connections.len(), 1, "seed {seed}");
+        for n in &mut w.nodes {
+            assert!(n.accept(Waker::noop()).is_none(), "seed {seed}");
+            assert_eq!(n.connections.len(), 1, "seed {seed}");
         }
         w.release((0, a));
         w.release((1, b));
@@ -694,6 +694,14 @@ fn a_relay_may_refuse() {
     let refusal = w.wait(SECOND, |w| w.nodes[0].refusal());
     assert_eq!(refusal, Refusal::NotAllowed);
     assert!(w.nodes[0].online_relays().is_empty());
+    let to: NodeAddr = new_key().node_id().into();
+    // Fails at once, now that this is known.
+    let started = w.now;
+    let refused = Err(ConnectError::RelayRefused(refusal));
+    assert_eq!(w.connect(0, to.clone()), refused);
+    let other = w.add(options(new_key(), vec![]));
+    assert_eq!(w.connect(other, to.with_relay(w.relay_addr())), refused);
+    assert!(w.now < started + SECOND);
     w.relay.refuse = false;
     w.wait(31 * SECOND, |w| w.nodes[0].online_relays().pop());
     assert_eq!(w.nodes[0].refusal(), None);

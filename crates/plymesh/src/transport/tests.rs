@@ -93,13 +93,15 @@ const CLEAN: Link = Link {
     queue: 256 * 1024,
 };
 
+/// Arrival, order, receiver, packet.
+type Travelling = (Time, u64, usize, Vec<u8>);
+
 struct Net {
     now: Time,
     link: Link,
     rng: Rng,
     order: u64,
-    /// Arrival, order, receiver, packet.
-    on_way: BinaryHeap<Reverse<(Time, u64, usize, Vec<u8>)>>,
+    on_way: BinaryHeap<Reverse<Travelling>>,
     /// When each direction has sent everything that waits.
     busy_until: [Time; 2],
     down: bool,
@@ -356,7 +358,7 @@ fn data_survives_anything() {
                 changes += 1;
                 change = now + MS * rng.below(3000) as u32;
             }
-            transfers.iter_mut().filter(|t| !t.done).fold(true, |done, t| t.step(ends) && done)
+            transfers.iter_mut().filter(|t| !t.done).map(|t| t.step(ends)).min().unwrap_or(true)
         });
         assert!(result.is_some(), "seed {seed} stuck: {ends:?}");
         assert_eq!((ends[0].error(), ends[1].error()), (None, None), "seed {seed}");

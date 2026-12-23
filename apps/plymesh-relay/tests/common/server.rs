@@ -1,0 +1,90 @@
+//! Runs a relay on real sockets.
+#![allow(dead_code)]
+
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::{env, fs, process, thread};
+
+use plymesh_proto::identity::{NodeId, SecretKey};
+use plymesh_relay::config::Config;
+use plymesh_relay::server::Server;
+use tokio::sync::oneshot;
+
+use crate::common::TOKEN;
+
+pub const ANY_PORT: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+
+/// A directory that is removed at the end.
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new() -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("plymesh-relay-test-{}-{n}", process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn config(dir: &Path, listen: SocketAddr, more: &str) -> String {
+    let token = str::from_utf8(TOKEN).unwrap();
+    let path = dir.join("config.toml");
+    let text = format!(
+        "state_dir = 'state'\nlisten = ['{listen}']\n[access]\ntokens = ['{token}']\n{more}"
+    );
+    fs::write(&path, text).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+/// A relay in a thread of its own.
+pub struct Relay {
+    pub addr: SocketAddr,
+    pub id: NodeId,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Relay {
+    pub fn start(dir: &TempDir, more: &str) -> Self {
+        Self::start_at(dir, ANY_PORT, more)
+    }
+
+    pub fn start_at(dir: &TempDir, listen: SocketAddr, more: &str) -> Self {
+        let config = Config::load(config(&dir.0, listen, more).as_ref()).unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let (started, addr) = std::sync::mpsc::channel();
+        let key_file = config.state_dir.join("relay.key");
+        let thread = thread::spawn(move || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async move {
+                let server = Server::new(&config).unwrap();
+                started.send(server.local_addrs().unwrap()[0]).unwrap();
+                server.run(async { drop(stopped.await) }).await;
+            });
+        });
+        let addr = addr.recv().unwrap();
+        let id = SecretKey::from_secret_str(&fs::read_to_string(key_file).unwrap()).unwrap();
+        Self { addr, id: id.node_id(), stop: Some(stop), thread: Some(thread) }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.take().map(|s| s.send(()));
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        if let Some(t) = self.thread.take() {
+            self.stop.take().map(|s| s.send(()));
+            let _ = t.join();
+        }
+    }
+}

@@ -91,9 +91,7 @@ struct Udp {
 
 impl Udp {
     fn send(&mut self, packet: Vec<u8>, to: SocketAddr) {
-        if self.waiting.is_empty() && !self.try_send(&packet, to) {
-            self.waiting.push_back((packet, to));
-        } else if !self.waiting.is_empty() {
+        if !self.waiting.is_empty() || !self.try_send(&packet, to) {
             self.waiting.push_back((packet, to));
         }
     }

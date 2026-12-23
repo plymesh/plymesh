@@ -56,7 +56,7 @@ pub enum ConnectError {
     TimedOut,
     /// There is no address for this node.
     NoAddress,
-    /// None of the node's relays lets this node in.
+    /// The node can only be reached through relays that do not let this node in.
     RelayRefused(Refusal),
     /// This is the node's own address.
     OwnAddress,
@@ -163,6 +163,8 @@ struct Peer {
     inbound: Vec<(AttemptId, Time)>,
     /// Calls that wait for the connection.
     connecting: usize,
+    /// Why the last attempt failed.
+    error: Option<ConnectError>,
 }
 
 impl Peer {
@@ -366,7 +368,8 @@ impl Engine {
                         .collect();
                     affected.into_iter().for_each(|id| self.touch(id));
                 }
-                Change::Offline | Change::Refused => {}
+                Change::Offline => {}
+                Change::Refused => self.end_refused(now),
                 Change::Found { node, local, peer } => {
                     let route = Remote::Relayed { relay, local, peer };
                     for (key, p) in &mut self.peers {
@@ -381,6 +384,22 @@ impl Engine {
             self.on_link_free();
             self.watching_relays.wake();
         }
+    }
+
+    /// Does not wait for nodes that can only be reached through relays that refuse access.
+    fn end_refused(&mut self, now: Time) {
+        let mut refused = Vec::new();
+        for (key, p) in &mut self.peers {
+            let Some(d) = p.dial.as_ref().filter(|d| d.addr.direct.is_empty()) else { continue };
+            let mut all = d.relays.iter().map(|i| self.relays.get(i)?.relay.refusal());
+            if let Some(Some(first)) = all.next()
+                && all.all(|r| r.is_some())
+            {
+                p.error = Some(ConnectError::RelayRefused(first));
+                refused.push(key.clone());
+            }
+        }
+        refused.iter().for_each(|key| self.end_dial(key, now));
     }
 
     /// Forgets what is no longer needed.
@@ -470,8 +489,10 @@ impl Engine {
         };
         let p = self.peers.entry(key.clone()).or_default();
         p.dial = Some(dial);
+        p.error = None;
         p.connecting += 1;
         self.watch_peer(key);
+        self.end_refused(now);
         Ok(())
     }
 
@@ -521,7 +542,8 @@ impl Engine {
             d.waiting.add(waker);
             return None;
         } else {
-            Err(ConnectError::TimedOut)
+            let error = self.peers.get(&key).and_then(|p| p.error);
+            Err(error.unwrap_or(ConnectError::TimedOut))
         };
         self.on_connect_done(&key);
         Some(result)

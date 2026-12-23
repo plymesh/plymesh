@@ -243,6 +243,7 @@ name = "plymesh-relay"
 version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
+ "plymesh",
  "plymesh-proto",
  "serde",
  "socket2",

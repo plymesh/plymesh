@@ -150,6 +150,9 @@ impl Relay {
 
     /// Why the relay does not let this node in, if it is connected but was refused.
     pub fn refusal(&self) -> Option<Refusal> {
+        if self.registrations.iter().any(|r| r.address.is_some()) {
+            return None;
+        }
         self.registrations.iter().find_map(|r| r.refused)
     }
 

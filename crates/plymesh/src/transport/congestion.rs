@@ -192,8 +192,7 @@ mod tests {
 
     #[test]
     fn window_follows_the_cubic_curve() {
-        let mut c = Cubic::default();
-        c.window = 1000.0 * MSS;
+        let mut c = Cubic { window: 1000.0 * MSS, ..Cubic::default() };
         c.on_loss();
         assert!((c.window / MSS - 700.0).abs() < 1.0);
         let k = (300.0_f64 / C).cbrt();

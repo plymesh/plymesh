@@ -1,15 +1,15 @@
 //! The relay on real sockets, and the program itself.
 
 mod common;
+#[path = "common/server.rs"]
+mod server;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use std::{env, fs, process, thread};
+use std::{env, fs, thread};
 
 use common::{Client, TOKEN, key, member};
 use plymesh_proto::RelayAddress;
@@ -17,81 +17,9 @@ use plymesh_proto::carrier::{FrameDecoder, encode_frame};
 use plymesh_proto::control::{Access, Document, Refusal, ToRelay};
 use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::membership::{NetworkKey, RevocationList};
-use plymesh_relay::config::Config;
-use plymesh_relay::server::Server;
-use tokio::sync::oneshot;
+use server::{ANY_PORT, Relay, TempDir, config};
 
 const LIMIT: Duration = Duration::from_secs(20);
-
-/// A directory that is removed at the end.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        let n = COUNT.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("plymesh-relay-test-{}-{n}", process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn config(dir: &Path, more: &str) -> String {
-    let token = str::from_utf8(TOKEN).unwrap();
-    let path = dir.join("config.toml");
-    let text = format!(
-        "state_dir = 'state'\nlisten = ['127.0.0.1:0']\n[access]\ntokens = ['{token}']\n{more}"
-    );
-    fs::write(&path, text).unwrap();
-    path.to_str().unwrap().to_owned()
-}
-
-/// A relay in a thread of its own.
-struct Relay {
-    addr: SocketAddr,
-    id: NodeId,
-    stop: Option<oneshot::Sender<()>>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Relay {
-    fn start(dir: &TempDir, more: &str) -> Self {
-        let config = Config::load(config(&dir.0, more).as_ref()).unwrap();
-        let (stop, stopped) = oneshot::channel();
-        let (started, addr) = std::sync::mpsc::channel();
-        let key_file = config.state_dir.join("relay.key");
-        let thread = thread::spawn(move || {
-            tokio::runtime::Runtime::new().unwrap().block_on(async move {
-                let server = Server::new(&config).unwrap();
-                started.send(server.local_addrs().unwrap()[0]).unwrap();
-                server.run(async { drop(stopped.await) }).await;
-            });
-        });
-        let addr = addr.recv().unwrap();
-        let id = SecretKey::from_secret_str(&fs::read_to_string(key_file).unwrap()).unwrap();
-        Self { addr, id: id.node_id(), stop: Some(stop), thread: Some(thread) }
-    }
-
-    fn stop(&mut self) {
-        self.stop.take().map(|s| s.send(()));
-        self.thread.take().unwrap().join().unwrap();
-    }
-}
-
-impl Drop for Relay {
-    fn drop(&mut self) {
-        if let Some(t) = self.thread.take() {
-            self.stop.take().map(|s| s.send(()));
-            let _ = t.join();
-        }
-    }
-}
 
 enum Carrier {
     Udp(UdpSocket),
@@ -359,7 +287,7 @@ fn the_log_contains_no_secrets() {
     let network = NetworkKey::generate().unwrap();
     let dir = TempDir::new();
     let more = format!("[log]\nfilter = 'trace'\n[[network]]\nid = '{}'", network.id());
-    let config = config(&dir.0, &more);
+    let config = config(&dir.0, ANY_PORT, &more);
     let id = program(&["id", &config]).output().unwrap();
     assert!(id.status.success());
     let id: NodeId = str::from_utf8(&id.stdout).unwrap().trim().parse().unwrap();
@@ -407,7 +335,7 @@ fn the_log_contains_no_secrets() {
 #[test]
 fn the_program_ends_in_order_when_asked_to() {
     let dir = TempDir::new();
-    let config = config(&dir.0, "");
+    let config = config(&dir.0, ANY_PORT, "");
     let mut child = Running(program(&["run", &config]).spawn().unwrap());
     let mut lines = BufReader::new(child.0.stderr.take().unwrap()).lines();
     let addr = loop {
@@ -434,7 +362,7 @@ fn the_program_ends_in_order_when_asked_to() {
 fn mistakes_end_the_program_with_a_message() {
     let dir = TempDir::new();
     let missing = dir.0.join("missing.toml");
-    let bad = config(&dir.0, "nonsense = 1");
+    let bad = config(&dir.0, ANY_PORT, "nonsense = 1");
     for (args, expected) in [
         (vec![], "Usage"),
         (vec!["run"], "Usage"),
