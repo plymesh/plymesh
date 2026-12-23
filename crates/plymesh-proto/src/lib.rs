@@ -14,6 +14,7 @@
 //! | [`session`] | Encrypted packets, replay protection and key updates |
 //! | [`simultaneous`] | Settles on one session when both sides connect at once |
 //! | [`carrier`] | Packet framing for stream carriers |
+//! | [`control`] | Messages to and from relays, and candidate addresses |
 //!
 //! The protocol has not been independently audited.
 
@@ -22,7 +23,11 @@
 pub mod attempt;
 mod auth;
 pub mod carrier;
+pub mod control;
 mod error;
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod handshake;
 pub mod identity;
 pub mod listener;

@@ -4,9 +4,10 @@
 use zeroize::Zeroizing;
 
 use super::*;
+use crate::auth::Role;
 use crate::identity::{MLDSA_PK, NodeId, PublicKeys};
 use crate::packet::{DataHeader, HandshakePacket, Kind, Reset};
-use crate::session::next_root;
+use crate::session::{self, Event, Session, Setup, next_root};
 
 const NODE_ID: &str = "pm1mqccadhs33lphpsgelaf4fgpa2a4fhymmds4q6pwgu6xeutxza3fyhi";
 const SECRET: &str = "pmsecret1aaaqeayeaudaocajbifqydiob4ibceqtcqkrmfyydenbwha5dypsaijcemsckjrhfausukzmfuxc6mbrgiztinjwg44dsor3hq6t4p3tym";
@@ -85,4 +86,41 @@ fn rekey_mixes_all_secrets() {
     let expected = "18be3124d7fe58cfec10f7de2492099bd559718f878d8ef4\
         b34bb9fbefb177840d43ef13c62b33e4e04434d915caf250";
     assert_eq!(hex, expected);
+}
+
+/// The expected packets come from a separate implementation of `docs/protocol.md`.
+#[test]
+fn data_packets() {
+    let session = |role, packets_per_key| {
+        let setup = Setup {
+            config: session::Config::for_test(packets_per_key, Time::from_secs(3600)),
+            transcript: [1; 32],
+            master: Zeroizing::new([2; 32]),
+            cipher_suite: 0x1302,
+            role,
+            local_id: if role == Role::Initiator { 3 } else { 4 },
+            peer_id: if role == Role::Initiator { 4 } else { 3 },
+            peer_reset_token: [0; 16],
+        };
+        Session::new(setup, NOW).unwrap()
+    };
+    let hex = |p: &[u8]| p.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    let (mut i, mut r) = (session(Role::Initiator, 100), session(Role::Responder, 2));
+    let path = i.open_path().unwrap();
+    let first = i.seal(path, b"hi", NOW).unwrap();
+    assert_eq!(
+        hex(&first),
+        "0400000000000000040000000000000000000000000000dcfa20bb03b5afb6b164dd46c30379ce25b94e"
+    );
+    assert_eq!(r.open(&first, NOW).unwrap().event, Event::Data(b"hi".to_vec()));
+
+    // The third packet uses the second step, on the second path.
+    let (p0, p1) = (r.open_path().unwrap(), r.open_path().unwrap());
+    r.seal(p0, b"", NOW).unwrap();
+    r.seal(p1, b"", NOW).unwrap();
+    assert_eq!(
+        hex(&r.seal(p1, b"hi", NOW).unwrap()),
+        "0400000000000000030001000000010000000000000001ae28491396783cac2e277cca31bddf484ad642"
+    );
 }

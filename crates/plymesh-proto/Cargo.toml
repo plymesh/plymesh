@@ -15,5 +15,7 @@ rustls.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# Verification with a context, which the NIST vectors use.
+aws-lc-rs = { workspace = true, features = ["unstable"] }
 # Lets the tests play a peer that offers TLS 1.2.
 rustls = { workspace = true, features = ["tls12"] }
