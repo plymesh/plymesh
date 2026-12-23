@@ -21,7 +21,7 @@
 | `crates/plymesh` | 核心 P2P 库，对外入口 | 骨架 |
 | `crates/plymesh-netstack` | 用户态网络栈、子网路由 | 未创建 |
 | `crates/plymesh-ffi` | 其他语言的绑定 | 未创建 |
-| `apps/plymesh-relay` | 自建中继服务端 | 骨架 |
+| `apps/plymesh-relay` | 自建中继服务端 | 开发中 |
 | `apps/plymesh-vpn` | 开箱即用的组网客户端 | 未创建 |
 
 ## 依赖规则

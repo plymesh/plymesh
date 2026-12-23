@@ -10,6 +10,9 @@ use crate::wire::{Reader, Writer};
 /// Largest packet this protocol sends, chosen to fit an IPv6 link with the
 /// minimum MTU.
 pub const MAX_PACKET: usize = 1200;
+/// Largest datagram or frame: a packet with the header for a relay. Still fits in
+/// an IPv6 link with the minimum MTU, which leaves 1232 bytes.
+pub const MAX_DATAGRAM: usize = MAX_PACKET + RELAYED_HEADER;
 const VERSION: u8 = 0;
 
 pub(crate) const COOKIE_LEN: usize = 20;
@@ -20,6 +23,8 @@ const NO_FRAGMENT: u8 = 255;
 /// Kind, session, generation, step, path and number.
 pub(crate) const DATA_HEADER: usize = 1 + 8 + 1 + 1 + 4 + 8;
 pub(crate) const TAG: usize = 16;
+/// Kind, destination and source.
+const RELAYED_HEADER: usize = 1 + 8 + 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -28,6 +33,7 @@ pub(crate) enum Kind {
     Cookie = 3,
     Data = 4,
     Reset = 5,
+    Relayed = 6,
 }
 
 impl Kind {
@@ -39,6 +45,7 @@ impl Kind {
             Some(3) => Ok(Kind::Cookie),
             Some(4) => Ok(Kind::Data),
             Some(5) => Ok(Kind::Reset),
+            Some(6) => Ok(Kind::Relayed),
             _ => Err(Error::Decode("unknown packet kind")),
         }
     }
@@ -201,4 +208,48 @@ fn reset_tag(token: &[u8; 16], path: u32, number: u64) -> [u8; 16] {
     let key = hmac::Key::new(hmac::HMAC_SHA256, token);
     let tag = hmac::sign(&key, &Writer::new().u32(path).u64(number).finish());
     tag.as_ref()[..16].try_into().expect("tag is 32 bytes")
+}
+
+/// Where a relay delivers packets for one node within one network. Assigned by the
+/// relay, and only meaningful to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RelayAddress(pub u64);
+
+/// A packet on its way through a relay, which passes it on unchanged.
+///
+/// The header is not encrypted. The relay checks that `source` belongs to the
+/// sender, but the packet inside proves by itself who sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Relayed<'a> {
+    pub destination: RelayAddress,
+    pub source: RelayAddress,
+    pub packet: &'a [u8],
+}
+
+impl<'a> Relayed<'a> {
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        if self.packet.is_empty() || self.packet.len() > MAX_PACKET {
+            return Err(Error::TooLarge);
+        }
+        Ok(Writer::new()
+            .u8(Kind::Relayed.byte())
+            .u64(self.destination.0)
+            .u64(self.source.0)
+            .fixed(self.packet)
+            .finish())
+    }
+
+    pub fn decode(datagram: &'a [u8]) -> Result<Self, Error> {
+        if Kind::of(datagram)? != Kind::Relayed {
+            return Err(Error::Decode("not a relayed packet"));
+        }
+        let mut r = Reader::new(&datagram[1..]);
+        let (destination, source) = (RelayAddress(r.u64()?), RelayAddress(r.u64()?));
+        match r.rest() {
+            packet if (1..=MAX_PACKET).contains(&packet.len()) => {
+                Ok(Self { destination, source, packet })
+            }
+            _ => Err(Error::Decode("bad relayed length")),
+        }
+    }
 }

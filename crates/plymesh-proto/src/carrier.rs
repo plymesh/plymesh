@@ -10,7 +10,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use crate::{Error, MAX_PACKET};
+use crate::{Error, MAX_DATAGRAM};
 
 /// Where a packet came from or goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -38,7 +38,7 @@ impl Remote {
 
     /// The part of the address one party typically controls: a whole IPv4 address,
     /// or an IPv6 /64.
-    pub(crate) fn group(&self) -> [u8; 8] {
+    pub fn group(&self) -> [u8; 8] {
         let mut group = [0xff; 8];
         match self.addr().ip().to_canonical() {
             IpAddr::V4(v4) => group[..4].copy_from_slice(&v4.octets()),
@@ -50,7 +50,7 @@ impl Remote {
 
 /// Prepares a packet for a stream carrier.
 pub fn encode_frame(packet: &[u8]) -> Result<Vec<u8>, Error> {
-    if packet.is_empty() || packet.len() > MAX_PACKET {
+    if packet.is_empty() || packet.len() > MAX_DATAGRAM {
         return Err(Error::TooLarge);
     }
     let mut out = Vec::with_capacity(2 + packet.len());
@@ -83,7 +83,7 @@ impl FrameDecoder {
             return Ok(None);
         };
         let len = usize::from(u16::from_be_bytes(*len));
-        if len == 0 || len > MAX_PACKET {
+        if len == 0 || len > MAX_DATAGRAM {
             return Err(Error::Decode("bad frame length"));
         }
         let Some(packet) = rest.get(..len) else { return Ok(None) };
@@ -99,7 +99,7 @@ mod tests {
 
     #[test]
     fn frames_survive_any_split() {
-        let packets = [vec![1], vec![2; MAX_PACKET], vec![3; 7]];
+        let packets = [vec![1], vec![2; MAX_DATAGRAM], vec![3; 7]];
         let stream: Vec<u8> = packets.iter().flat_map(|p| encode_frame(p).unwrap()).collect();
         for size in [1, 2, 3, 100, stream.len()] {
             let mut decoder = FrameDecoder::default();
@@ -117,8 +117,8 @@ mod tests {
     #[test]
     fn bad_lengths_are_rejected() {
         assert_eq!(encode_frame(&[]), Err(Error::TooLarge));
-        assert_eq!(encode_frame(&[0; MAX_PACKET + 1]), Err(Error::TooLarge));
-        for len in [0, MAX_PACKET as u16 + 1, u16::MAX] {
+        assert_eq!(encode_frame(&[0; MAX_DATAGRAM + 1]), Err(Error::TooLarge));
+        for len in [0, MAX_DATAGRAM as u16 + 1, u16::MAX] {
             let mut decoder = FrameDecoder::default();
             decoder.push(&len.to_be_bytes());
             assert!(decoder.next_packet().is_err());

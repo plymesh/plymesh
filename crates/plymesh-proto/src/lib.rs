@@ -13,6 +13,7 @@
 //! | [`listener`] | Accepts handshakes, with limits against abuse |
 //! | [`session`] | Encrypted packets, replay protection and key updates |
 //! | [`simultaneous`] | Settles on one session when both sides connect at once |
+//! | [`membership`] | Networks, certificates of their members and revocation |
 //! | [`carrier`] | Packet framing for stream carriers |
 //! | [`control`] | Messages to and from relays, and candidate addresses |
 //!
@@ -31,6 +32,7 @@ pub mod fuzzing;
 pub mod handshake;
 pub mod identity;
 pub mod listener;
+pub mod membership;
 mod packet;
 mod replay;
 pub mod session;
@@ -39,7 +41,7 @@ mod tls;
 mod wire;
 
 pub use error::Error;
-pub use packet::MAX_PACKET;
+pub use packet::{MAX_DATAGRAM, MAX_PACKET, RelayAddress, Relayed};
 
 /// Monotonic time since an arbitrary origin chosen by the caller.
 pub type Time = std::time::Duration;

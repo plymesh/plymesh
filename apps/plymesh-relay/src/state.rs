@@ -1,0 +1,84 @@
+//! Files the relay keeps: its key and the newest revocation lists.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use plymesh_proto::identity::SecretKey;
+
+use crate::core::{Core, NewRevocationList};
+
+const KEY_FILE: &str = "relay.key";
+const LISTS_DIR: &str = "revocations";
+
+pub struct StateDir(PathBuf);
+
+fn invalid(path: &Path, e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()))
+}
+
+/// Replaces the file in one step, so that a crash leaves the old or the new one.
+/// Only the owner can read it, except on Windows, where the directory decides.
+fn write(path: &Path, data: &[u8]) -> io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    match fs::remove_file(&temporary) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&temporary)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, path)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+impl StateDir {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let mut dir = fs::DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        dir.create(path.join(LISTS_DIR))
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        Ok(Self(path.to_owned()))
+    }
+
+    /// The key of the relay, which is generated the first time.
+    pub fn key(&self) -> io::Result<SecretKey> {
+        let path = self.0.join(KEY_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => SecretKey::from_secret_str(text.trim()).map_err(|e| invalid(&path, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let key = SecretKey::generate().map_err(io::Error::other)?;
+                write(&path, key.to_secret_string().as_bytes())?;
+                Ok(key)
+            }
+            Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        }
+    }
+
+    pub fn save(&self, list: &NewRevocationList) -> io::Result<()> {
+        write(&self.0.join(LISTS_DIR).join(list.network.to_string()), &list.signed)
+    }
+
+    /// Loads the saved revocation lists. A damaged one is an error, because ignoring
+    /// it would admit revoked nodes.
+    pub fn restore(&self, core: &mut Core) -> io::Result<()> {
+        for entry in fs::read_dir(self.0.join(LISTS_DIR))? {
+            let path = entry?.path();
+            if path.extension().is_none() {
+                core.restore(&fs::read(&path)?).map_err(|e| invalid(&path, e))?;
+            }
+        }
+        Ok(())
+    }
+}

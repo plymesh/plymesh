@@ -13,6 +13,12 @@ publish = false
 aws-lc-rs = "1.20"
 plymesh-proto = { path = "crates/plymesh-proto", version = "0.0.0" }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
+socket2 = "0.6"
+tokio = { version = "1.55", features = ["macros", "net", "io-util", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 zeroize = "1"
 
 [workspace.lints.rust]

@@ -1,0 +1,685 @@
+//! The logic of the relay, without I/O or a clock.
+//!
+//! A node opens an encrypted session to the relay, which proves its identity, and
+//! registers in one or more [`Group`]s. For each it gets an address. Packets between
+//! registered nodes of the same group are passed on as they are. Their contents are
+//! encrypted between the nodes, so the relay can neither read nor forge them.
+//!
+//! Relayed packets are not authenticated towards the relay; they only have to come
+//! from the network address of the session that registered their source. That address
+//! changes only after the node has proven to receive packets at the new one.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::rand::fill;
+use plymesh_proto::carrier::Remote;
+use plymesh_proto::control::{
+    Access, Assembler, Candidate, Document, FromRelay, Refusal, ToRelay, Transport, close,
+};
+use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
+use plymesh_proto::identity::{NodeId, SecretKey};
+use plymesh_proto::listener::{Accepted, Limits, Listener, reset};
+use plymesh_proto::membership::{Invalid, Member, NetworkId, RevocationList, claimed_network};
+use plymesh_proto::session::{Event, PathId, Session, destination};
+use plymesh_proto::{Error, RelayAddress, Relayed, Time};
+use tracing::{debug, info};
+
+use crate::bucket::Bucket;
+
+/// Names the protocol between nodes and relays.
+pub const PROTOCOL: &[u8] = b"plymesh-relay/0";
+
+/// A session ends if nothing arrives for this long. Nodes ping more often.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Time to register after connecting.
+pub const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Sessions that have not registered. The oldest makes room for a new one, so
+/// strangers cannot keep others out.
+const MAX_UNREGISTERED: usize = 512;
+const MAX_REGISTRATIONS_PER_NODE: usize = 16;
+/// Parts of a certificate, the only thing strangers may upload.
+const MAX_CERTIFICATE_PARTS: u8 = 8;
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+/// At most one address check per session in this time.
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Answers kept for repeated requests.
+const MAX_ANSWERS: usize = 8;
+
+/// Seconds since the Unix epoch, for certificates.
+pub type UnixTime = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupLimits {
+    pub nodes: usize,
+    /// Bytes per second, or zero for no limit.
+    pub rate: u64,
+}
+
+/// Who may use the relay, and how much.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// Whether anyone may register.
+    pub public: bool,
+    pub nodes: HashSet<NodeId>,
+    /// SHA-256 of each token.
+    pub tokens: HashSet<[u8; 32]>,
+    /// Limits for all nodes admitted by the three settings above.
+    pub access: GroupLimits,
+    pub networks: HashMap<NetworkId, GroupLimits>,
+    /// Bytes per second that each node may send, or zero for no limit.
+    pub node_rate: u64,
+    /// Registered nodes in total.
+    pub sessions: usize,
+}
+
+pub fn hash_token(token: &[u8]) -> [u8; 32] {
+    digest(&SHA256, token).as_ref().try_into().expect("SHA-256 is 32 bytes")
+}
+
+/// Nodes that can reach each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Group {
+    /// Admitted by token or by being listed.
+    Access,
+    Network(NetworkId),
+}
+
+impl Group {
+    fn scope(&self) -> &[u8] {
+        match self {
+            Group::Access => &[],
+            Group::Network(id) => id.as_bytes(),
+        }
+    }
+}
+
+impl fmt::Display for Group {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Group::Access => f.write_str("access"),
+            Group::Network(id) => id.fmt(f),
+        }
+    }
+}
+
+struct GroupState {
+    limits: GroupLimits,
+    bucket: Bucket,
+    members: HashSet<RelayAddress>,
+    /// Newest list seen for this network.
+    revoked: Option<RevocationList>,
+}
+
+/// One node in one group.
+struct Registration {
+    client: u64,
+    node: NodeId,
+    group: Group,
+    /// Serial number and expiry of the certificate.
+    certificate: Option<(u64, UnixTime)>,
+}
+
+/// A new network address that a node seems to have.
+struct Check {
+    remote: Remote,
+    nonce: u64,
+    started: Time,
+}
+
+struct Client {
+    session: Session,
+    path: PathId,
+    node: NodeId,
+    remote: Remote,
+    check: Option<Check>,
+    last_seen: Time,
+    /// Since when it has no registration.
+    unregistered: Option<Time>,
+    registered: HashSet<RelayAddress>,
+    bucket: Bucket,
+    messages: Bucket,
+    upload: Option<(u32, Document, Assembler)>,
+    answers: VecDeque<(u32, FromRelay)>,
+}
+
+/// Something to make persistent.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NewRevocationList {
+    pub network: NetworkId,
+    pub signed: Vec<u8>,
+}
+
+pub struct Core {
+    key: Arc<SecretKey>,
+    settings: Settings,
+    listener: Listener,
+    /// By the session ID that the node's packets carry.
+    clients: HashMap<u64, Client>,
+    /// There is one session per network address.
+    remotes: HashMap<Remote, u64>,
+    unregistered: BTreeSet<(Time, u64)>,
+    registrations: HashMap<RelayAddress, Registration>,
+    groups: HashMap<Group, GroupState>,
+    resets: Bucket,
+    next_sweep: Time,
+    outgoing: VecDeque<(Remote, Vec<u8>)>,
+    lists: Vec<NewRevocationList>,
+}
+
+impl Core {
+    pub fn new(
+        key: Arc<SecretKey>,
+        settings: Settings,
+        limits: Limits,
+        now: Time,
+    ) -> Result<Self, Error> {
+        let config = Config::new(key.clone(), Purpose::Relay, PROTOCOL)?;
+        let accept = Arc::new(|_, _: &NodeId| Decision::Accept(Standing::Idle));
+        let networks = settings.networks.iter().map(|(id, l)| (Group::Network(*id), *l));
+        let groups = networks.chain([(Group::Access, settings.access)]).map(|(group, limits)| {
+            let bucket = Bucket::bytes(limits.rate, now);
+            (group, GroupState { limits, bucket, members: HashSet::new(), revoked: None })
+        });
+        Ok(Self {
+            key,
+            groups: groups.collect(),
+            settings,
+            listener: Listener::new(config, limits, accept)?,
+            clients: HashMap::new(),
+            remotes: HashMap::new(),
+            unregistered: BTreeSet::new(),
+            registrations: HashMap::new(),
+            resets: Bucket::new(1000.0, 1000.0, now),
+            next_sweep: now + SWEEP_INTERVAL,
+            outgoing: VecDeque::new(),
+            lists: Vec::new(),
+        })
+    }
+
+    /// Restores a revocation list saved earlier.
+    pub fn restore(&mut self, signed: &[u8]) -> Result<(), Error> {
+        let network = claimed_network(signed)?;
+        let list = RevocationList::verify(signed, &network)?;
+        if let Some(g) = self.groups.get_mut(&Group::Network(network))
+            && g.revoked.as_ref().is_none_or(|old| old.sequence < list.sequence)
+        {
+            g.revoked = Some(list);
+        }
+        Ok(())
+    }
+
+    /// Revocation lists that arrived since the last call.
+    pub fn take_revocation_lists(&mut self) -> Vec<NewRevocationList> {
+        std::mem::take(&mut self.lists)
+    }
+
+    pub fn has_session(&self, remote: &Remote) -> bool {
+        self.remotes.contains_key(remote)
+    }
+
+    pub fn sessions(&self) -> usize {
+        self.clients.len()
+    }
+
+    pub fn registrations(&self) -> usize {
+        self.registrations.len()
+    }
+
+    /// Processes a datagram or frame. Whatever is not valid is ignored.
+    pub fn receive(&mut self, remote: Remote, datagram: &[u8], now: Time, unix: UnixTime) {
+        if let Ok(relayed) = Relayed::decode(datagram) {
+            if let Some(to) = self.route(&remote, &relayed, datagram.len(), now) {
+                self.outgoing.push_back((to, datagram.to_vec()));
+            }
+        } else if let Some(id) = destination(datagram) {
+            if self.clients.contains_key(&id) {
+                self.on_session_packet(id, remote, datagram, now, unix);
+            } else if self.resets.take(1, now) {
+                self.outgoing.extend(reset(&self.key, datagram).map(|p| (remote, p)));
+            }
+        } else if let Some(accepted) = self.listener.receive(remote, datagram, now) {
+            self.on_accepted(accepted, now);
+        }
+    }
+
+    /// Where a relayed packet goes, if it may be passed on.
+    fn route(&mut self, from: &Remote, r: &Relayed<'_>, len: usize, now: Time) -> Option<Remote> {
+        let sender = self.remotes.get(from)?;
+        let source = self.registrations.get(&r.source).filter(|s| s.client == *sender)?;
+        let target = self.registrations.get(&r.destination)?;
+        if source.group != target.group || r.source == r.destination {
+            return None;
+        }
+        let to = self.clients.get(&target.client)?.remote;
+        let group = &mut self.groups.get_mut(&source.group)?.bucket;
+        let node = &mut self.clients.get_mut(sender)?.bucket;
+        // Take from neither if one of them is empty.
+        (node.has(len, now) && group.take(len, now) && node.take(len, now)).then_some(to)
+    }
+
+    fn on_accepted(&mut self, a: Accepted, now: Time) {
+        let Accepted { remote, established, .. } = a;
+        let (node, mut session) = (established.peer, established.session);
+        let Ok(path) = session.open_path() else { return };
+        // The previous session at this address cannot be in use any more.
+        if let Some(old) = self.remotes.get(&remote).copied() {
+            self.remove(old, None, now);
+        }
+        while self.unregistered.len() >= MAX_UNREGISTERED {
+            let Some((_, oldest)) = self.unregistered.first().copied() else { break };
+            self.remove(oldest, Some(close::BUSY), now);
+        }
+        let id = session.local_id();
+        debug!(%node, remote = %remote.addr(), "connected");
+        let client = Client {
+            session,
+            path,
+            node,
+            remote,
+            check: None,
+            last_seen: now,
+            unregistered: Some(now),
+            registered: HashSet::new(),
+            bucket: Bucket::bytes(self.settings.node_rate, now),
+            messages: Bucket::new(100.0, 200.0, now),
+            upload: None,
+            answers: VecDeque::new(),
+        };
+        self.unregistered.insert((now, id));
+        self.remotes.insert(remote, id);
+        self.clients.insert(id, client);
+    }
+
+    fn on_session_packet(
+        &mut self,
+        id: u64,
+        remote: Remote,
+        packet: &[u8],
+        now: Time,
+        unix: UnixTime,
+    ) {
+        let Some(c) = self.clients.get_mut(&id) else { return };
+        let Ok(received) = c.session.open(packet, now) else {
+            if c.session.is_closed(now) {
+                self.remove(id, None, now);
+            }
+            return;
+        };
+        c.last_seen = now;
+        match received.event {
+            Event::Data(data) if c.messages.take(1, now) => {
+                if let Ok(Some(msg)) = ToRelay::decode(&data) {
+                    self.on_message(id, remote, msg, now, unix);
+                }
+            }
+            Event::Closed(_) => return self.remove(id, None, now),
+            _ => {}
+        }
+        self.check_address(id, remote, now);
+        self.flush(id, now);
+    }
+
+    fn on_message(&mut self, id: u64, remote: Remote, msg: ToRelay, now: Time, unix: UnixTime) {
+        match msg {
+            ToRelay::Ping { nonce } => {
+                let pong = FromRelay::Pong { nonce, observed: observed(&remote) };
+                self.send(id, &pong, now);
+            }
+            ToRelay::Pong { nonce } => self.on_checked(id, remote, nonce, now),
+            ToRelay::Register { request, access } => {
+                if !self.repeat_answer(id, request, now) {
+                    let allowed = self.clients.get(&id).is_some_and(|c| {
+                        self.settings.public
+                            || match &access {
+                                Access::Listed => self.settings.nodes.contains(&c.node),
+                                Access::Token(t) => self.settings.tokens.contains(&hash_token(t)),
+                            }
+                    });
+                    let answer = match allowed {
+                        true => self.register(id, request, Group::Access, None, now),
+                        false => refused(request, Refusal::NotAllowed),
+                    };
+                    self.answer(id, request, answer, now);
+                }
+            }
+            ToRelay::Lookup { request, from, node } => {
+                let source = self.registrations.get(&from).filter(|r| r.client == id);
+                let answer = match source {
+                    Some(r) => {
+                        let address = self.key.relay_address(r.group.scope(), &node);
+                        let known = self.registrations.get(&address).filter(|r| r.node == node);
+                        FromRelay::Found { request, address: known.map(|_| address) }
+                    }
+                    None => refused(request, Refusal::NotRegistered),
+                };
+                self.send(id, &answer, now);
+            }
+            ToRelay::Upload { request, document, index, count, data } => {
+                if self.repeat_answer(id, request, now) {
+                    return;
+                }
+                let Some(c) = self.clients.get_mut(&id) else { return };
+                if document == Document::RevocationList && c.registered.is_empty()
+                    || document == Document::Certificate && count > MAX_CERTIFICATE_PARTS
+                {
+                    let answer = refused(request, Refusal::NotAllowed);
+                    return self.answer(id, request, answer, now);
+                }
+                if c.upload.as_ref().is_none_or(|(r, d, _)| (*r, *d) != (request, document)) {
+                    c.upload = Some((request, document, Assembler::new(count)));
+                }
+                let Some((_, _, assembler)) = &mut c.upload else { return };
+                let Ok(Some(signed)) = assembler.add(index, count, data) else { return };
+                c.upload = None;
+                let answer = match document {
+                    Document::Certificate => self.on_certificate(id, request, &signed, now, unix),
+                    Document::RevocationList => self.on_revocation(id, request, signed, now),
+                };
+                self.answer(id, request, answer, now);
+            }
+        }
+    }
+
+    fn on_certificate(
+        &mut self,
+        id: u64,
+        request: u32,
+        certificate: &[u8],
+        now: Time,
+        unix: UnixTime,
+    ) -> FromRelay {
+        let network = claimed_network(certificate).ok();
+        let group = network.and_then(|n| self.groups.get(&Group::Network(n)).map(|g| (n, g)));
+        let (Some((network, group)), Some(c)) = (group, self.clients.get(&id)) else {
+            return refused(request, Refusal::NotAllowed);
+        };
+        match Member::verify(certificate, &network, &c.node, group.revoked.as_ref(), unix) {
+            Ok(m) => {
+                let certificate = Some((m.serial, m.expires()));
+                self.register(id, request, Group::Network(network), certificate, now)
+            }
+            Err(e) => {
+                debug!(node = %c.node, %network, error = %e, "certificate refused");
+                let reason = match e {
+                    Error::Certificate(Invalid::Expired | Invalid::NotYetValid) => {
+                        Refusal::NotValidNow
+                    }
+                    Error::Certificate(Invalid::Revoked) => Refusal::Revoked,
+                    _ => Refusal::NotAllowed,
+                };
+                refused(request, reason)
+            }
+        }
+    }
+
+    fn on_revocation(&mut self, id: u64, request: u32, signed: Vec<u8>, now: Time) -> FromRelay {
+        // Members may pass lists on; others have no reason to.
+        let member = claimed_network(&signed).ok().filter(|network| {
+            let ours = self.clients.get(&id).map(|c| &c.registered);
+            let group = Group::Network(*network);
+            ours.into_iter()
+                .flatten()
+                .any(|a| self.registrations.get(a).is_some_and(|r| r.group == group))
+        });
+        let list = member.and_then(|n| Some((n, RevocationList::verify(&signed, &n).ok()?)));
+        let Some((network, list)) = list else {
+            return refused(request, Refusal::NotAllowed);
+        };
+        let Some(group) = self.groups.get_mut(&Group::Network(network)) else {
+            return refused(request, Refusal::NotAllowed);
+        };
+        if group.revoked.as_ref().is_some_and(|old| old.sequence >= list.sequence) {
+            return FromRelay::Accepted { request };
+        }
+        info!(%network, sequence = list.sequence, nodes = list.revoked.len(), "revocation list");
+        let affected: Vec<_> = group
+            .members
+            .iter()
+            .filter(|a| {
+                self.registrations.get(a).is_some_and(|r| {
+                    r.certificate.is_some_and(|(serial, _)| list.covers(&r.node, serial))
+                })
+            })
+            .copied()
+            .collect();
+        group.revoked = Some(list);
+        self.lists.push(NewRevocationList { network, signed });
+        for address in affected {
+            self.unregister(address, Some(Refusal::Revoked), now);
+        }
+        FromRelay::Accepted { request }
+    }
+
+    fn register(
+        &mut self,
+        id: u64,
+        request: u32,
+        group: Group,
+        certificate: Option<(u64, UnixTime)>,
+        now: Time,
+    ) -> FromRelay {
+        let busy = refused(request, Refusal::Busy);
+        let Some(c) = self.clients.get(&id) else { return busy };
+        let node = c.node;
+        let address = self.key.relay_address(group.scope(), &node);
+        let previous = self.registrations.get(&address).map(|r| (r.client, r.node));
+        match previous {
+            // Two nodes with the same address, which will not happen in practice.
+            Some((_, other)) if other != node => return busy,
+            Some((client, _)) if client == id => {}
+            _ => {
+                let room = self
+                    .groups
+                    .get(&group)
+                    .is_some_and(|g| previous.is_some() || g.members.len() < g.limits.nodes);
+                let registered = self.clients.len() - self.unregistered.len();
+                let known = !c.registered.is_empty() || previous.is_some();
+                if !room
+                    || c.registered.len() >= MAX_REGISTRATIONS_PER_NODE
+                    || !known && registered >= self.settings.sessions
+                {
+                    info!(%node, %group, "refused, limit reached");
+                    return busy;
+                }
+                if let Some((old, _)) = previous {
+                    // The node reconnected. Its old session has no further use.
+                    self.remove(old, Some(close::REPLACED), now);
+                }
+                info!(%node, %group, "registered");
+            }
+        }
+        let Some(c) = self.clients.get_mut(&id) else { return busy };
+        c.registered.insert(address);
+        if let Some(since) = c.unregistered.take() {
+            self.unregistered.remove(&(since, id));
+        }
+        let observed = observed(&c.remote);
+        self.registrations.insert(address, Registration { client: id, node, group, certificate });
+        let mut revocations = 0;
+        if let Some(g) = self.groups.get_mut(&group) {
+            g.members.insert(address);
+            revocations = g.revoked.as_ref().map_or(0, |r| r.sequence);
+        }
+        FromRelay::Registered { request, address, observed, revocations }
+    }
+
+    /// Ends one registration, telling the node why if there is a reason.
+    fn unregister(&mut self, address: RelayAddress, reason: Option<Refusal>, now: Time) {
+        let Some(r) = self.registrations.remove(&address) else { return };
+        info!(node = %r.node, group = %r.group, ?reason, "unregistered");
+        if let Some(g) = self.groups.get_mut(&r.group) {
+            g.members.remove(&address);
+        }
+        let Some(c) = self.clients.get_mut(&r.client) else { return };
+        c.registered.remove(&address);
+        // Repeating an old request must not look like a registration.
+        c.answers.retain(
+            |(_, a)| !matches!(a, FromRelay::Registered { address: a, .. } if *a == address),
+        );
+        if c.registered.is_empty() && c.unregistered.is_none() {
+            c.unregistered = Some(now);
+            self.unregistered.insert((now, r.client));
+        }
+        if let Some(reason) = reason {
+            self.send(r.client, &FromRelay::Removed { address, reason }, now);
+        }
+    }
+
+    /// Ends a session, telling the node why if there is a code.
+    fn remove(&mut self, id: u64, code: Option<u16>, now: Time) {
+        if let Some(code) = code {
+            if let Some(c) = self.clients.get_mut(&id) {
+                c.session.close(code);
+            }
+            self.flush(id, now);
+        }
+        let Some(c) = self.clients.get(&id) else { return };
+        debug!(node = %c.node, code, "disconnected");
+        for address in c.registered.iter().copied().collect::<Vec<_>>() {
+            self.unregister(address, None, now);
+        }
+        let Some(c) = self.clients.remove(&id) else { return };
+        if let Some(since) = c.unregistered {
+            self.unregistered.remove(&(since, id));
+        }
+        if self.remotes.get(&c.remote) == Some(&id) {
+            self.remotes.remove(&c.remote);
+        }
+    }
+
+    // Network addresses
+
+    /// A valid packet came from `remote`. If that is new, ask there. Someone who
+    /// merely copied the packet and sent it from elsewhere cannot answer.
+    fn check_address(&mut self, id: u64, remote: Remote, now: Time) {
+        let Some(c) = self.clients.get_mut(&id) else { return };
+        let recent = c.check.as_ref().is_some_and(|k| now < k.started + CHECK_INTERVAL);
+        if c.remote == remote || recent {
+            return;
+        }
+        let mut nonce = [0; 8];
+        if fill(&mut nonce).is_err() {
+            return;
+        }
+        let nonce = u64::from_be_bytes(nonce);
+        c.check = Some(Check { remote, nonce, started: now });
+        let ping = FromRelay::Ping { nonce }.encode();
+        if let Ok(p) = c.session.seal(c.path, &ping, now) {
+            self.outgoing.push_back((remote, p));
+        }
+    }
+
+    fn on_checked(&mut self, id: u64, remote: Remote, nonce: u64, now: Time) {
+        let Some(c) = self.clients.get_mut(&id) else { return };
+        if c.check.take_if(|k| k.remote == remote && k.nonce == nonce).is_none() {
+            return;
+        }
+        let old = std::mem::replace(&mut c.remote, remote);
+        debug!(node = %c.node, from = %old.addr(), to = %remote.addr(), "address changed");
+        if self.remotes.get(&old) == Some(&id) {
+            self.remotes.remove(&old);
+        }
+        if let Some(other) = self.remotes.insert(remote, id) {
+            self.remove(other, None, now);
+            self.remotes.insert(remote, id);
+        }
+    }
+
+    /// A stream connection ended.
+    pub fn on_disconnect(&mut self, remote: &Remote, now: Time) {
+        if let Some(id) = self.remotes.get(remote).copied() {
+            self.remove(id, None, now);
+        }
+    }
+
+    // Output
+
+    fn send(&mut self, id: u64, msg: &FromRelay, now: Time) {
+        let Some(c) = self.clients.get_mut(&id) else { return };
+        if let Ok(p) = c.session.seal(c.path, &msg.encode(), now) {
+            self.outgoing.push_back((c.remote, p));
+        }
+    }
+
+    /// Answers a request, and remembers the answer in case it gets lost.
+    fn answer(&mut self, id: u64, request: u32, msg: FromRelay, now: Time) {
+        self.send(id, &msg, now);
+        let Some(c) = self.clients.get_mut(&id) else { return };
+        c.answers.push_back((request, msg));
+        if c.answers.len() > MAX_ANSWERS {
+            c.answers.pop_front();
+        }
+    }
+
+    fn repeat_answer(&mut self, id: u64, request: u32, now: Time) -> bool {
+        let Some(c) = self.clients.get(&id) else { return false };
+        let known = c.answers.iter().find(|(r, _)| *r == request).map(|(_, a)| a.clone());
+        if let Some(a) = &known {
+            self.send(id, a, now);
+        }
+        known.is_some()
+    }
+
+    /// Sends what the session itself wants to send.
+    fn flush(&mut self, id: u64, now: Time) {
+        let Some(c) = self.clients.get_mut(&id) else { return };
+        while let Ok(Some(p)) = c.session.poll(c.path, now) {
+            self.outgoing.push_back((c.remote, p));
+        }
+    }
+
+    /// Next datagram or frame to send. Call until it returns `None`, after every
+    /// [`receive`](Self::receive) and at [`next_wakeup`](Self::next_wakeup).
+    pub fn poll(&mut self, now: Time, unix: UnixTime) -> Option<(Remote, Vec<u8>)> {
+        if now >= self.next_sweep {
+            self.next_sweep = now + SWEEP_INTERVAL;
+            self.sweep(now, unix);
+        }
+        self.outgoing.pop_front().or_else(|| self.listener.poll(now))
+    }
+
+    pub fn next_wakeup(&self) -> Time {
+        self.listener.next_wakeup().unwrap_or(Time::MAX).min(self.next_sweep)
+    }
+
+    fn sweep(&mut self, now: Time, unix: UnixTime) {
+        let expired = self
+            .registrations
+            .iter()
+            .filter(|(_, r)| r.certificate.is_some_and(|(_, expires)| unix >= expires));
+        for address in expired.map(|(a, _)| *a).collect::<Vec<_>>() {
+            self.unregister(address, Some(Refusal::NotValidNow), now);
+        }
+        let idle = self.clients.iter().filter(|(_, c)| {
+            now >= c.last_seen + IDLE_TIMEOUT
+                || c.unregistered.is_some_and(|since| now >= since + REGISTER_TIMEOUT)
+                || c.session.is_closed(now)
+        });
+        for id in idle.map(|(id, _)| *id).collect::<Vec<_>>() {
+            self.remove(id, Some(close::IDLE), now);
+        }
+    }
+
+    /// Ends all sessions. The nodes can connect elsewhere at once.
+    pub fn shut_down(&mut self, now: Time) {
+        for id in self.clients.keys().copied().collect::<Vec<_>>() {
+            self.remove(id, Some(close::SHUTTING_DOWN), now);
+        }
+    }
+}
+
+fn refused(request: u32, reason: Refusal) -> FromRelay {
+    FromRelay::Refused { request, reason }
+}
+
+fn observed(remote: &Remote) -> Candidate {
+    let transport = match remote {
+        Remote::Udp(_) => Transport::Udp,
+        Remote::Stream { .. } => Transport::Tcp,
+    };
+    Candidate { transport, addr: remote.addr() }
+}

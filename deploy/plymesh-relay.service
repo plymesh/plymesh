@@ -1,0 +1,25 @@
+[Unit]
+Description=Plymesh relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# 配置含有令牌，只需 root 可读。需要 systemd 250 或更新的版本。
+LoadCredential=config.toml:/etc/plymesh-relay.toml
+ExecStart=/usr/local/bin/plymesh-relay run %d/config.toml
+DynamicUser=yes
+StateDirectory=plymesh-relay
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

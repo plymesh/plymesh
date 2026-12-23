@@ -1,0 +1,391 @@
+//! Connects the [`Core`] to sockets.
+//!
+//! One loop owns the core and the UDP sockets. Each TCP connection has a task that
+//! reads and one that writes. The loop never waits for either: if a connection does
+//! not take its packets fast enough, they are dropped, as in any congested network.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use plymesh_proto::carrier::{FrameDecoder, Remote, encode_frame};
+use plymesh_proto::listener::Limits;
+use plymesh_proto::{MAX_DATAGRAM, Time};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::{interval, sleep, sleep_until, timeout};
+use tracing::{debug, error, info, warn};
+
+use crate::config::{Config, default_listen};
+use crate::core::{Core, UnixTime};
+use crate::state::StateDir;
+
+/// Packets waiting for one TCP connection, about 150 kB.
+const WRITE_QUEUE: usize = 128;
+/// A connection ends if the peer accepts no data for this long.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time without a session after which a connection ends.
+const UNUSED_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections beyond the permitted number of registered nodes.
+const SPARE_CONNECTIONS: usize = 512;
+/// Connections from one IPv4 address or IPv6 /64.
+const MAX_PER_SOURCE: usize = 64;
+/// Packets handled before looking at other sockets.
+const BATCH: usize = 64;
+const SOCKET_BUFFER: usize = 4 << 20;
+/// Time to deliver the last packets when shutting down.
+const LINGER: Duration = Duration::from_secs(2);
+
+enum Input {
+    Connected(TcpStream, SocketAddr),
+    Packet(u64, Vec<u8>),
+    Disconnected(u64),
+}
+
+struct Connection {
+    remote: Remote,
+    writer: mpsc::Sender<Vec<u8>>,
+    reader: AbortHandle,
+    unused_since: Option<Time>,
+}
+
+impl Drop for Connection {
+    /// The writer finishes what is queued and then closes the connection.
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+pub struct Server {
+    core: Core,
+    state: StateDir,
+    udp: Vec<UdpSocket>,
+    listeners: Vec<TcpListener>,
+    connections: HashMap<u64, Connection>,
+    per_source: HashMap<[u8; 8], usize>,
+    max_connections: usize,
+    next_connection: u64,
+    writers: JoinSet<()>,
+    input: mpsc::Sender<Input>,
+    inputs: mpsc::Receiver<Input>,
+    start: Instant,
+}
+
+/// Binds the same port for UDP and TCP.
+fn bind(addr: SocketAddr) -> io::Result<(UdpSocket, TcpListener)> {
+    let open = |addr: SocketAddr, ty, protocol| {
+        let s = Socket::new(Domain::for_address(addr), ty, Some(protocol))?;
+        if addr.is_ipv6() {
+            s.set_only_v6(true)?;
+        }
+        s.set_nonblocking(true)?;
+        io::Result::Ok(s)
+    };
+    let tcp = open(addr, Type::STREAM, Protocol::TCP)?;
+    // On Unix this allows restarting at once. On Windows it would allow other
+    // programs to take over the port.
+    #[cfg(unix)]
+    tcp.set_reuse_address(true)?;
+    tcp.bind(&addr.into())?;
+    tcp.listen(1024)?;
+    let tcp = TcpListener::from_std(tcp.into())?;
+
+    let addr = tcp.local_addr()?;
+    let udp = open(addr, Type::DGRAM, Protocol::UDP)?;
+    // The system may grant less, which costs packets only under bursts.
+    let _ = udp.set_recv_buffer_size(SOCKET_BUFFER);
+    let _ = udp.set_send_buffer_size(SOCKET_BUFFER);
+    udp.bind(&addr.into())?;
+    Ok((UdpSocket::from_std(udp.into())?, tcp))
+}
+
+fn unix_time() -> UnixTime {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+impl Server {
+    pub fn new(config: &Config) -> io::Result<Self> {
+        let state = StateDir::open(&config.state_dir)?;
+        let key = Arc::new(state.key()?);
+        info!(node = %key.node_id(), "identity");
+        let settings = config.settings.clone();
+        if !settings.public
+            && settings.nodes.is_empty()
+            && settings.tokens.is_empty()
+            && settings.networks.is_empty()
+        {
+            warn!("the configuration allows no node to use this relay");
+        }
+        let max_connections = settings.sessions.saturating_add(SPARE_CONNECTIONS);
+        let mut core =
+            Core::new(key, settings, Limits::default(), Time::ZERO).map_err(io::Error::other)?;
+        state.restore(&mut core)?;
+
+        let named = |a: &SocketAddr, e: io::Error| io::Error::new(e.kind(), format!("{a}: {e}"));
+        let mut sockets = Vec::new();
+        match &config.listen {
+            Some(addrs) => {
+                for a in addrs {
+                    sockets.push(bind(*a).map_err(|e| named(a, e))?);
+                }
+            }
+            None => {
+                let [v4, v6] = default_listen();
+                sockets.push(bind(v4).map_err(|e| named(&v4, e))?);
+                match bind(v6) {
+                    Ok(s) => sockets.push(s),
+                    Err(error) => warn!(%error, "not listening on IPv6"),
+                }
+            }
+        }
+        for (udp, _) in &sockets {
+            info!(address = %udp.local_addr()?, "listening on UDP and TCP");
+        }
+        let (udp, listeners) = sockets.into_iter().unzip();
+        let (input, inputs) = mpsc::channel(1024);
+        Ok(Self {
+            core,
+            state,
+            udp,
+            listeners,
+            connections: HashMap::new(),
+            per_source: HashMap::new(),
+            max_connections,
+            next_connection: 0,
+            writers: JoinSet::new(),
+            input,
+            inputs,
+            start: Instant::now(),
+        })
+    }
+
+    pub fn local_addrs(&self) -> io::Result<Vec<SocketAddr>> {
+        self.udp.iter().map(UdpSocket::local_addr).collect()
+    }
+
+    fn now(&self) -> Time {
+        self.start.elapsed()
+    }
+
+    /// Serves until `shutdown` completes.
+    pub async fn run(mut self, shutdown: impl Future<Output = ()>) {
+        let mut accepting = JoinSet::new();
+        for listener in std::mem::take(&mut self.listeners) {
+            accepting.spawn(accept(listener, self.input.clone()));
+        }
+        let mut cleanup = interval(Duration::from_secs(1));
+        let mut shutdown = std::pin::pin!(shutdown);
+        loop {
+            self.send_all();
+            let wakeup = (self.start + self.core.next_wakeup()).into();
+            tokio::select! {
+                () = &mut shutdown => break,
+                Some(input) = self.inputs.recv() => {
+                    self.on_input(input);
+                    for _ in 1..BATCH {
+                        let Ok(input) = self.inputs.try_recv() else { break };
+                        self.on_input(input);
+                    }
+                }
+                () = readable(self.udp.first()) => self.receive(0).await,
+                () = readable(self.udp.get(1)) => self.receive(1).await,
+                Some(_) = self.writers.join_next() => {}
+                _ = cleanup.tick() => self.close_unused(),
+                () = sleep_until(wakeup) => {}
+            }
+        }
+        info!("shutting down");
+        accepting.shutdown().await;
+        self.core.shut_down(self.now());
+        self.send_all();
+        self.connections.clear();
+        let finish = async { while self.writers.join_next().await.is_some() {} };
+        let _ = timeout(LINGER, finish).await;
+    }
+
+    async fn receive(&mut self, socket: usize) {
+        let mut buf = [0; MAX_DATAGRAM + 1];
+        for _ in 0..BATCH {
+            match self.udp[socket].try_recv_from(&mut buf) {
+                Ok((len, from)) => {
+                    let now = self.now();
+                    self.core.receive(Remote::Udp(from), &buf[..len], now, unix_time());
+                    self.send_all();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                // Windows reports that an earlier packet could not be delivered.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                Err(error) => {
+                    debug!(%error, "receiving failed");
+                    // Do not use up the processor if this persists.
+                    return sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+    }
+
+    fn on_input(&mut self, input: Input) {
+        let now = self.now();
+        match input {
+            Input::Connected(stream, addr) => self.on_connected(stream, addr, now),
+            Input::Packet(id, packet) => {
+                // It may have been closed with packets still waiting here.
+                if let Some(c) = self.connections.get(&id) {
+                    self.core.receive(c.remote, &packet, now, unix_time());
+                    self.send_all();
+                }
+            }
+            Input::Disconnected(id) => {
+                if let Some(c) = self.disconnect(id) {
+                    self.core.on_disconnect(&c.remote, now);
+                }
+            }
+        }
+    }
+
+    fn on_connected(&mut self, stream: TcpStream, addr: SocketAddr, now: Time) {
+        let id = self.next_connection;
+        self.next_connection += 1;
+        let remote = Remote::Stream { addr, connection: id };
+        let count = self.per_source.get(&remote.group()).copied().unwrap_or_default();
+        if self.connections.len() >= self.max_connections || count >= MAX_PER_SOURCE {
+            debug!(%addr, "too many connections");
+            return;
+        }
+        self.per_source.insert(remote.group(), count + 1);
+        let _ = stream.set_nodelay(true);
+        let (read_half, write_half) = stream.into_split();
+        let (writer, queue) = mpsc::channel(WRITE_QUEUE);
+        self.writers.spawn(write(id, write_half, queue, self.input.clone()));
+        let reader = tokio::spawn(read(id, read_half, self.input.clone())).abort_handle();
+        let unused_since = Some(now);
+        self.connections.insert(id, Connection { remote, writer, reader, unused_since });
+    }
+
+    fn disconnect(&mut self, id: u64) -> Option<Connection> {
+        let c = self.connections.remove(&id)?;
+        let group = c.remote.group();
+        if let Some(count) = self.per_source.get_mut(&group) {
+            *count -= 1;
+            if *count == 0 {
+                self.per_source.remove(&group);
+            }
+        }
+        Some(c)
+    }
+
+    fn close_unused(&mut self) {
+        let now = self.now();
+        let mut unused = Vec::new();
+        for (id, c) in &mut self.connections {
+            if self.core.has_session(&c.remote) {
+                c.unused_since = None;
+            } else if now >= *c.unused_since.get_or_insert(now) + UNUSED_TIMEOUT {
+                unused.push(*id);
+            }
+        }
+        for id in unused {
+            self.disconnect(id);
+        }
+    }
+
+    fn send_all(&mut self) {
+        let now = self.now();
+        while let Some((remote, packet)) = self.core.poll(now, unix_time()) {
+            match remote {
+                Remote::Udp(to) => {
+                    let same_family =
+                        |s: &&UdpSocket| s.local_addr().is_ok_and(|a| a.is_ipv4() == to.is_ipv4());
+                    if let Some(s) = self.udp.iter().find(same_family) {
+                        // Dropped if the buffer is full.
+                        let _ = s.try_send_to(&packet, to);
+                    }
+                }
+                Remote::Stream { connection, .. } => {
+                    if let Some(c) = self.connections.get(&connection) {
+                        let _ = c.writer.try_send(packet);
+                    }
+                }
+            }
+        }
+        for list in self.core.take_revocation_lists() {
+            if let Err(error) = self.state.save(&list) {
+                error!(network = %list.network, %error, "could not save the revocation list");
+            }
+        }
+    }
+}
+
+async fn readable(socket: Option<&UdpSocket>) {
+    match socket {
+        // Errors show up when receiving.
+        Some(s) => drop(s.readable().await),
+        None => std::future::pending().await,
+    }
+}
+
+async fn accept(listener: TcpListener, input: mpsc::Sender<Input>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, addr)) => {
+                if input.send(Input::Connected(stream, addr)).await.is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                // For example, too many open files. Waiting may help.
+                warn!(%error, "accepting a connection failed");
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn read(id: u64, mut stream: OwnedReadHalf, input: mpsc::Sender<Input>) {
+    let mut decoder = FrameDecoder::default();
+    let mut buf = [0; 16 * 1024];
+    while let Ok(len @ 1..) = stream.read(&mut buf).await {
+        decoder.push(&buf[..len]);
+        loop {
+            match decoder.next_packet() {
+                Ok(Some(packet)) => {
+                    if input.send(Input::Packet(id, packet)).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = input.send(Input::Disconnected(id)).await;
+                    return;
+                }
+            }
+        }
+    }
+    let _ = input.send(Input::Disconnected(id)).await;
+}
+
+async fn write(
+    id: u64,
+    mut stream: OwnedWriteHalf,
+    mut queue: mpsc::Receiver<Vec<u8>>,
+    input: mpsc::Sender<Input>,
+) {
+    let mut packets = Vec::with_capacity(BATCH);
+    while queue.recv_many(&mut packets, BATCH).await > 0 {
+        let bytes: Vec<u8> =
+            packets.drain(..).filter_map(|p| encode_frame(&p).ok()).flatten().collect();
+        if !matches!(timeout(WRITE_TIMEOUT, stream.write_all(&bytes)).await, Ok(Ok(()))) {
+            // Nothing more can be sent. Without this, closing could take forever.
+            drop(queue);
+            let _ = input.send(Input::Disconnected(id)).await;
+            return;
+        }
+    }
+    let _ = stream.shutdown().await;
+}

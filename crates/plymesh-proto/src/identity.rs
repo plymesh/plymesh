@@ -1,17 +1,19 @@
 //! Node identity: an Ed25519 and an ML-DSA-65 key that always sign together.
 
 use std::fmt;
-use std::str::FromStr;
 
 use aws_lc_rs::digest::{Context, SHA256, digest};
 use aws_lc_rs::hmac;
 use aws_lc_rs::rand::fill;
 use aws_lc_rs::signature::{
-    ED25519, Ed25519KeyPair, KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
+    ED25519, Ed25519KeyPair, KeyPair as _, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair,
+    UnparsedPublicKey,
 };
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::Error;
+use crate::packet::RelayAddress;
+use crate::wire::Writer;
 
 /// Suite 1: Ed25519 + ML-DSA-65.
 pub(crate) const SUITE: u16 = 1;
@@ -21,43 +23,53 @@ pub(crate) const MLDSA_PK: usize = 1952;
 pub(crate) const MLDSA_SIG: usize = 3309;
 const SEED: usize = 32;
 
-const NODE_ID_PREFIX: &str = "pm1";
 const SECRET_PREFIX: &str = "pmsecret1";
 
-/// Identifies a node by a hash of its public keys.
-///
-/// The text form is `pm1` followed by lowercase base32 with a checksum.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeId([u8; 32]);
+/// Defines an identifier that is a hash of public keys, with a text form.
+macro_rules! key_id {
+    ($(#[$doc:meta])* $name:ident, $prefix:expr) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name([u8; 32]);
 
-impl NodeId {
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
+        impl $name {
+            pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+                Self(bytes)
+            }
 
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
+            pub const fn as_bytes(&self) -> &[u8; 32] {
+                &self.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&$crate::identity::encode_text($prefix, &self.0))
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                std::fmt::Display::fmt(self, f)
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = $crate::Error;
+
+            fn from_str(s: &str) -> Result<Self, $crate::Error> {
+                Ok(Self(*$crate::identity::decode_text::<32>($prefix, s)?))
+            }
+        }
+    };
 }
+pub(crate) use key_id;
 
-impl fmt::Display for NodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&encode_text(NODE_ID_PREFIX, &self.0))
-    }
-}
-
-impl fmt::Debug for NodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
-
-impl FromStr for NodeId {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self, Error> {
-        Ok(Self(*decode_text::<32>(NODE_ID_PREFIX, s)?))
-    }
+key_id! {
+    /// Identifies a node by a hash of its public keys.
+    ///
+    /// The text form is `pm1` followed by lowercase base32 with a checksum.
+    NodeId, "pm1"
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -68,12 +80,16 @@ pub(crate) struct PublicKeys {
 
 impl PublicKeys {
     pub fn node_id(&self) -> NodeId {
+        NodeId(self.fingerprint(b"plymesh-node-id-v1"))
+    }
+
+    pub fn fingerprint(&self, label: &[u8]) -> [u8; 32] {
         let mut h = Context::new(&SHA256);
-        h.update(b"plymesh-node-id-v1");
+        h.update(label);
         h.update(&SUITE.to_be_bytes());
         h.update(&self.ed25519);
         h.update(digest(&SHA256, &self.mldsa).as_ref());
-        NodeId(h.finish().as_ref().try_into().expect("SHA-256 is 32 bytes"))
+        h.finish().as_ref().try_into().expect("SHA-256 is 32 bytes")
     }
 
     /// Both signatures must be valid.
@@ -92,19 +108,16 @@ pub(crate) struct Signatures {
     pub mldsa: [u8; MLDSA_SIG],
 }
 
-/// The private half of a node identity.
-///
-/// Do not use one key on several running nodes: besides being indistinguishable
-/// to peers, each could be used to reset the other's sessions.
-pub struct SecretKey {
+/// An Ed25519 and an ML-DSA-65 key that always sign together. Only the seeds are
+/// ever stored.
+pub(crate) struct KeyPair {
     seeds: Zeroizing<[u8; 2 * SEED]>,
     ed25519: Ed25519KeyPair,
     mldsa: PqdsaKeyPair,
-    public: PublicKeys,
-    reset_key: hmac::Key,
+    pub public: PublicKeys,
 }
 
-impl SecretKey {
+impl KeyPair {
     pub fn generate() -> Result<Self, Error> {
         let mut seeds = Zeroizing::new([0; 2 * SEED]);
         fill(&mut seeds[..])?;
@@ -119,31 +132,18 @@ impl SecretKey {
             ed25519: ed25519.public_key().as_ref().try_into().map_err(|_| Error::Crypto)?,
             mldsa: mldsa.public_key().as_ref().try_into().map_err(|_| Error::Crypto)?,
         };
-        // Derived rather than random, so that a restarted node can still reset the
-        // sessions it has forgotten.
-        let salt = hmac::Key::new(hmac::HMAC_SHA256, b"plymesh-reset-key-v1");
-        let reset_key = hmac::Key::new(hmac::HMAC_SHA256, hmac::sign(&salt, &seeds[..]).as_ref());
-        Ok(Self { seeds, ed25519, mldsa, public, reset_key })
+        Ok(Self { seeds, ed25519, mldsa, public })
     }
 
-    /// Text form for storage. Anyone who has it can impersonate this node.
-    pub fn to_secret_string(&self) -> Zeroizing<String> {
-        Zeroizing::new(encode_text(SECRET_PREFIX, &self.seeds[..]))
+    pub fn to_text(&self, prefix: &str) -> Zeroizing<String> {
+        Zeroizing::new(encode_text(prefix, &self.seeds[..]))
     }
 
-    pub fn from_secret_str(s: &str) -> Result<Self, Error> {
-        Self::from_seeds(decode_text(SECRET_PREFIX, s)?)
+    pub fn from_text(prefix: &str, s: &str) -> Result<Self, Error> {
+        Self::from_seeds(decode_text(prefix, s)?)
     }
 
-    pub fn node_id(&self) -> NodeId {
-        self.public.node_id()
-    }
-
-    pub(crate) fn public(&self) -> &PublicKeys {
-        &self.public
-    }
-
-    pub(crate) fn sign(&self, msg: &[u8]) -> Result<Signatures, Error> {
+    pub fn sign(&self, msg: &[u8]) -> Result<Signatures, Error> {
         let mut mldsa = [0; MLDSA_SIG];
         if self.mldsa.sign(msg, &mut mldsa)? != MLDSA_SIG {
             return Err(Error::Crypto);
@@ -152,10 +152,67 @@ impl SecretKey {
         Ok(Signatures { ed25519: ed25519.as_ref().try_into().map_err(|_| Error::Crypto)?, mldsa })
     }
 
+    /// A key for another use, which reveals nothing about the seeds.
+    fn derive(&self, label: &[u8]) -> hmac::Key {
+        let salt = hmac::Key::new(hmac::HMAC_SHA256, label);
+        hmac::Key::new(hmac::HMAC_SHA256, hmac::sign(&salt, &self.seeds[..]).as_ref())
+    }
+}
+
+/// The private half of a node identity.
+///
+/// Do not use one key on several running nodes: besides being indistinguishable
+/// to peers, each could be used to reset the other's sessions.
+pub struct SecretKey {
+    pair: KeyPair,
+    reset_key: hmac::Key,
+}
+
+impl SecretKey {
+    pub fn generate() -> Result<Self, Error> {
+        Ok(Self::new(KeyPair::generate()?))
+    }
+
+    fn new(pair: KeyPair) -> Self {
+        // Derived rather than random, so that a restarted node can still reset the
+        // sessions it has forgotten.
+        let reset_key = pair.derive(b"plymesh-reset-key-v1");
+        Self { pair, reset_key }
+    }
+
+    /// Text form for storage. Anyone who has it can impersonate this node.
+    pub fn to_secret_string(&self) -> Zeroizing<String> {
+        self.pair.to_text(SECRET_PREFIX)
+    }
+
+    pub fn from_secret_str(s: &str) -> Result<Self, Error> {
+        Ok(Self::new(KeyPair::from_text(SECRET_PREFIX, s)?))
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.public().node_id()
+    }
+
+    pub(crate) fn public(&self) -> &PublicKeys {
+        &self.pair.public
+    }
+
+    pub(crate) fn sign(&self, msg: &[u8]) -> Result<Signatures, Error> {
+        self.pair.sign(msg)
+    }
+
     /// Proves to a peer that this node no longer knows `session_id`.
     pub(crate) fn reset_token(&self, session_id: u64) -> [u8; 16] {
         let tag = hmac::sign(&self.reset_key, &session_id.to_be_bytes());
         tag.as_ref()[..16].try_into().expect("tag is 32 bytes")
+    }
+
+    /// The address of `node` within `scope` when this node acts as a relay. It stays
+    /// the same after restarts, and only those told about it can know it.
+    pub fn relay_address(&self, scope: &[u8], node: &NodeId) -> RelayAddress {
+        let msg = Writer::new().fixed(node.as_bytes()).var(scope).finish();
+        let tag = hmac::sign(&self.pair.derive(b"plymesh-relay-address-v1"), &msg);
+        RelayAddress(u64::from_be_bytes(tag.as_ref()[..8].try_into().expect("tag is 32 bytes")))
     }
 }
 
@@ -175,7 +232,7 @@ fn checksum(prefix: &str, data: &[u8]) -> [u8; CHECKSUM] {
     h.finish().as_ref()[..CHECKSUM].try_into().expect("SHA-256 is 32 bytes")
 }
 
-fn encode_text(prefix: &str, data: &[u8]) -> String {
+pub(crate) fn encode_text(prefix: &str, data: &[u8]) -> String {
     let mut out = String::with_capacity(prefix.len() + (data.len() + CHECKSUM) * 8 / 5 + 1);
     out.push_str(prefix);
     let (mut acc, mut bits) = (0u32, 0);
@@ -193,7 +250,10 @@ fn encode_text(prefix: &str, data: &[u8]) -> String {
     out
 }
 
-fn decode_text<const N: usize>(prefix: &str, s: &str) -> Result<Zeroizing<[u8; N]>, Error> {
+pub(crate) fn decode_text<const N: usize>(
+    prefix: &str,
+    s: &str,
+) -> Result<Zeroizing<[u8; N]>, Error> {
     let body = s.strip_prefix(prefix).ok_or(Error::Decode("wrong prefix"))?;
     let total = N + CHECKSUM;
     if body.len() != (total * 8).div_ceil(5) {

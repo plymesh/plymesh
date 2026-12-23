@@ -1,0 +1,38 @@
+# plymesh-relay 示例配置。默认不允许任何节点使用，至少启用 [access] 或 [[network]] 之一。
+# 修改后需要重启。
+
+# 保存中继私钥和吊销名单的目录。相对路径以本文件所在目录为准。
+state_dir = "/var/lib/plymesh-relay"
+
+# UDP 和 TCP 使用同一端口。每种 IP 版本最多一个地址。
+listen = ["0.0.0.0:9749", "[::]:9749"]
+
+# 不属于任何网络的节点。它们之间可以互相访问。
+[access]
+# 用 `plymesh-relay token` 生成，每个 16 到 256 字节。
+# tokens = ["…"]
+# 允许不带令牌的节点。
+# nodes = ["pm1…"]
+# 允许任何人使用。
+# public = false
+# 同时在线的节点数。
+# max_nodes = 256
+# 所有节点合计的转发速率，单位 Mbit/s，0 表示不限。
+# rate_mbit = 0
+
+# 允许持有该网络成员证明的节点。可以有多个，网络之间互相隔离。
+# [[network]]
+# id = "pn1…"
+# max_nodes = 256
+# rate_mbit = 0
+
+[limits]
+# 整个中继同时在线的节点数。
+# max_nodes = 4096
+# 每个节点的发送速率，单位 Mbit/s，0 表示不限。
+# node_rate_mbit = 100
+
+[log]
+# error、warn、info、debug 或 trace。debug 会记录节点的网络地址。
+# filter = "info"
+# json = false

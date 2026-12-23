@@ -6,7 +6,8 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::auth::Role;
 use crate::identity::{MLDSA_PK, NodeId, PublicKeys};
-use crate::packet::{DataHeader, HandshakePacket, Kind, Reset};
+use crate::membership::NetworkId;
+use crate::packet::{DataHeader, HandshakePacket, Kind, RelayAddress, Relayed, Reset};
 use crate::session::{self, Event, Session, Setup, next_root};
 
 const NODE_ID: &str = "pm1mqccadhs33lphpsgelaf4fgpa2a4fhymmds4q6pwgu6xeutxza3fyhi";
@@ -17,6 +18,21 @@ fn node_id() {
     let keys = PublicKeys { ed25519: [0x11; 32], mldsa: [0x22; MLDSA_PK] };
     assert_eq!(keys.node_id().to_string(), NODE_ID);
     assert_eq!(NODE_ID.parse::<NodeId>().unwrap(), keys.node_id());
+}
+
+#[test]
+fn network_id() {
+    let keys = PublicKeys { ed25519: [0x11; 32], mldsa: [0x22; MLDSA_PK] };
+    let id = NetworkId::from_bytes(keys.fingerprint(b"plymesh-network-id-v1"));
+    assert_eq!(id.to_string(), "pn1kic3caiujusca5nthstpfiuaq4fu3lzp7poakl4wm4gj5gqo457eypy");
+}
+
+#[test]
+fn relay_addresses() {
+    let key = SecretKey::from_secret_str(SECRET).unwrap();
+    let node = NodeId::from_bytes([7; 32]);
+    assert_eq!(key.relay_address(b"ab", &node), RelayAddress(0xc9558e8670902d37));
+    assert_ne!(key.relay_address(b"ac", &node), key.relay_address(b"ab", &node));
 }
 
 #[test]
@@ -76,6 +92,17 @@ fn packet_headers() {
     ];
     assert_eq!(reset.encode(), expected);
     assert_eq!(Reset::decode(&expected).unwrap(), reset);
+
+    let (destination, source) = (RelayAddress(1), RelayAddress(2));
+    let relayed = Relayed { destination, source, packet: b"xy" };
+    let expected = [6, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, b'x', b'y'];
+    assert_eq!(relayed.encode().unwrap(), expected);
+    assert_eq!(Relayed::decode(&expected).unwrap(), relayed);
+    for len in [0, crate::MAX_PACKET + 1] {
+        let packet = &vec![0; len][..];
+        assert!(Relayed { destination, source, packet }.encode().is_err());
+        assert!(Relayed::decode(&[&expected[..17], packet].concat()).is_err());
+    }
 }
 
 /// Both sides run the same code, so only a fixed value shows that every input counts.
