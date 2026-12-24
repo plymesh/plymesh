@@ -113,6 +113,15 @@ impl Quotas {
         Ok(())
     }
 
+    /// For a packet that has nothing to do with the nodes of this relay.
+    pub fn has_room(&mut self, len: usize, now: Time) -> bool {
+        self.relay.has(len, now)
+    }
+
+    pub fn take_for_relay(&mut self, len: usize, now: Time) {
+        self.relay.take(len, now);
+    }
+
     /// Forgets nodes that have left, unless they could gain something by coming back.
     pub fn sweep(&mut self, is_registered: impl Fn(&NodeId) -> bool, now: Time) {
         self.nodes.retain(|node, q| {

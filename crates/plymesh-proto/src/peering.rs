@@ -12,15 +12,20 @@ use std::fmt;
 use crate::control::{MAX_PARTS, check_part, read_flag, read_padding};
 use crate::identity::NodeId;
 use crate::membership::NetworkId;
-use crate::packet::GroupTag;
+use crate::mesh::{LinkReport, MAX_BETWEEN, MAX_RELAYS, read_tags, write_tags};
+use crate::packet::{GroupTag, RelayTag};
 use crate::session::MAX_PAYLOAD;
 use crate::wire::{Reader, Writer};
 use crate::{Error, RelayAddress};
 
 /// Application protocol of sessions between relays.
 pub const PROTOCOL: &[u8] = b"plymesh-peer/0";
-/// Data in every part of a revocation list except the last.
-pub const PART_SIZE: usize = MAX_PAYLOAD - 1 - 32 - 8 - 2;
+/// Kind, and both lists of relays.
+const ROUTED_HEADER: usize = 1 + 2 + 3 * MAX_PASSED;
+/// Data in every part of a document except the last. Leaves room for [`Message::Routed`].
+pub const PART_SIZE: usize = MAX_PAYLOAD - 1 - 32 - 8 - 2 - ROUTED_HEADER;
+/// Relays that a message can visit after the one that sends it.
+pub const MAX_PASSED: usize = MAX_BETWEEN + 1;
 
 /// Nodes that can reach each other through relays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -114,6 +119,29 @@ pub enum Message {
         request: u32,
         address: Option<RelayAddress>,
     },
+    /// A message to a relay that this one may have no session with. Relays in between pass
+    /// it on.
+    Routed {
+        /// Where it goes after the receiver. If there is nothing left, it is for the receiver.
+        ahead: Vec<RelayTag>,
+        /// Where it has been before the sender, beginning with the first one.
+        behind: Vec<RelayTag>,
+        /// Any other message, encoded.
+        message: Vec<u8>,
+    },
+    /// To the controller: the plan that is used, see [`plan_id`](crate::mesh::plan_id), and
+    /// the state of all links in it. Answered with a plan if there is another one.
+    Report {
+        plan: u64,
+        links: Vec<LinkReport>,
+    },
+    /// Part of a [`Plan`](crate::mesh::Plan) for the receiver.
+    Plan {
+        id: u64,
+        index: u8,
+        count: u8,
+        data: Vec<u8>,
+    },
 }
 
 mod kind {
@@ -125,6 +153,9 @@ mod kind {
     pub const LIST: u8 = 6;
     pub const LOOKUP: u8 = 7;
     pub const FOUND: u8 = 8;
+    pub const ROUTED: u8 = 9;
+    pub const REPORT: u8 = 10;
+    pub const PLAN: u8 = 11;
 }
 
 impl Message {
@@ -151,6 +182,24 @@ impl Message {
                     Some(a) => w.u8(1).u64(a.0),
                     None => w.u8(0),
                 }
+            }
+            Message::Routed { ahead, behind, message } => {
+                let is_long = ahead.len() + behind.len() > MAX_PASSED;
+                if is_long || message.is_empty() || message.len() > MAX_PAYLOAD - ROUTED_HEADER {
+                    return Err(Error::TooLarge);
+                }
+                write_tags(write_tags(w.u8(ROUTED), ahead), behind).fixed(message)
+            }
+            Message::Report { plan, links } => {
+                if links.len() > MAX_RELAYS {
+                    return Err(Error::TooLarge);
+                }
+                let w = w.u8(REPORT).u64(*plan).u8(links.len() as u8);
+                links.iter().fold(w, |w, l| l.write(w))
+            }
+            Message::Plan { id, index, count, data } => {
+                check_part(*index, *count, data.len(), PART_SIZE)?;
+                w.u8(PLAN).u64(*id).u8(*index).u8(*count).fixed(data)
             }
         }
         .finish())
@@ -182,6 +231,29 @@ impl Message {
                 let address = is_found.then(|| r.u64().map(RelayAddress)).transpose()?;
                 Message::Found { request, address }
             }
+            ROUTED => {
+                let ahead = read_tags(&mut r, MAX_PASSED)?;
+                let behind = read_tags(&mut r, MAX_PASSED - ahead.len())?;
+                let message = r.rest().to_vec();
+                if message.is_empty() || message.len() > MAX_PAYLOAD - ROUTED_HEADER {
+                    return Err(Error::Decode("bad routed length"));
+                }
+                Message::Routed { ahead, behind, message }
+            }
+            REPORT => {
+                let (plan, count) = (r.u64()?, usize::from(r.u8()?));
+                if count > MAX_RELAYS {
+                    return Err(Error::Decode("too many links"));
+                }
+                let links = (0..count).map(|_| LinkReport::read(&mut r));
+                Message::Report { plan, links: links.collect::<Result<_, _>>()? }
+            }
+            PLAN => {
+                let (id, index, count) = (r.u64()?, r.u8()?, r.u8()?);
+                let data = r.rest().to_vec();
+                check_part(index, count, data.len(), PART_SIZE)?;
+                Message::Plan { id, index, count, data }
+            }
             _ => return Ok(None),
         };
         r.finish()?;
@@ -191,29 +263,41 @@ impl Message {
     /// Divides a signed revocation list. The sender repeats all parts until the other relay
     /// has it.
     pub fn list(network: NetworkId, sequence: u64, signed: &[u8]) -> Result<Vec<Self>, Error> {
-        let parts = signed.chunks(PART_SIZE);
-        if signed.is_empty() || parts.len() > MAX_PARTS {
-            return Err(Error::TooLarge);
-        }
-        let count = parts.len() as u8;
-        let part = |(i, data): (usize, &[u8])| {
-            let (index, data) = (i as u8, data.to_vec());
-            Message::List { network, sequence, index, count, data }
-        };
-        Ok(parts.enumerate().map(part).collect())
+        divide(signed, |index, count, data| Message::List { network, sequence, index, count, data })
     }
+
+    /// Divides an encoded plan.
+    pub fn plan(id: u64, plan: &[u8]) -> Result<Vec<Self>, Error> {
+        divide(plan, |index, count, data| Message::Plan { id, index, count, data })
+    }
+}
+
+fn divide(
+    document: &[u8],
+    message: impl Fn(u8, u8, Vec<u8>) -> Message,
+) -> Result<Vec<Message>, Error> {
+    let parts = document.chunks(PART_SIZE);
+    if document.is_empty() || parts.len() > MAX_PARTS {
+        return Err(Error::TooLarge);
+    }
+    let count = parts.len() as u8;
+    Ok(parts.zip(0..).map(|(data, index)| message(index, count, data.to_vec())).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::control::Assembler;
+    use crate::mesh::Quality;
 
     #[test]
     fn messages_survive_round_trips() {
         let (node, address) = (NodeId::from_bytes([7; 32]), RelayAddress(5));
         let network = NetworkId::from_bytes([8; 32]);
         let (access, group) = (Group::Access, Group::Network(network));
+        let (a, b) = (RelayTag([1; 3]), RelayTag([2; 3]));
+        let up = LinkReport { relay: a, quality: Some(Quality { micros: 6, loss: 10_000 }) };
+        let down = LinkReport { relay: b, quality: None };
         for m in [
             Message::Ping { nonce: 1, padding: 0 },
             Message::Pong { nonce: 2 },
@@ -224,6 +308,8 @@ mod tests {
             Message::Lookup { request: 4, group, node },
             Message::Found { request: 5, address: Some(address) },
             Message::Found { request: 5, address: None },
+            Message::Report { plan: 1, links: vec![] },
+            Message::Report { plan: 1, links: vec![up, down] },
         ] {
             let bytes = m.encode().unwrap();
             assert_eq!(Message::decode(&bytes), Ok(Some(m)));
@@ -233,7 +319,47 @@ mod tests {
             assert!(Message::decode(&[&bytes[..], &[1]].concat()).is_err());
         }
         assert_eq!(Message::decode(&[99, 1]), Ok(None));
+        let bad = LinkReport { relay: a, quality: Some(Quality { micros: 6, loss: 10_001 }) };
+        assert!(
+            Message::decode(&Message::Report { plan: 1, links: vec![bad] }.encode().unwrap())
+                .is_err()
+        );
         assert_eq!((access.tag(), group.tag()), (GroupTag(0), GroupTag(0x0808080808080808)));
+    }
+
+    #[test]
+    fn everything_fits_on_the_longest_way() {
+        let network = NetworkId::from_bytes([8; 32]);
+        let all = [
+            Message::list(network, 1, &[1; 3 * PART_SIZE]).unwrap(),
+            Message::plan(1, &[1; 3 * PART_SIZE]).unwrap(),
+            vec![Message::Report {
+                plan: 1,
+                links: vec![
+                    LinkReport {
+                        relay: RelayTag([1; 3]),
+                        quality: Some(Quality { micros: 1, loss: 2 }),
+                    };
+                    MAX_RELAYS
+                ],
+            }],
+        ];
+        for message in all.concat() {
+            let message = message.encode().unwrap();
+            for ahead in 0..=MAX_PASSED {
+                let tags = |count| vec![RelayTag([9; 3]); count];
+                let behind = tags(MAX_PASSED - ahead);
+                let m = Message::Routed { ahead: tags(ahead), behind, message: message.clone() };
+                let bytes = m.encode().unwrap();
+                assert!(bytes.len() <= MAX_PAYLOAD);
+                assert_eq!(Message::decode(&bytes), Ok(Some(m)));
+            }
+            let tags = vec![RelayTag([9; 3]); 2];
+            let m = Message::Routed { ahead: tags.clone(), behind: tags, message };
+            assert!(m.encode().is_err());
+        }
+        assert!(Message::decode(&[9, 2, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 1]).is_err());
+        assert!(Message::decode(&[9, 0, 0]).is_err());
     }
 
     #[test]

@@ -1,15 +1,18 @@
-//! Files the relay keeps: its key and the newest revocation lists.
+//! Files the relay keeps: its key and the newest revocation lists, and the plan of its mesh.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use plymesh_proto::Time;
 use plymesh_proto::identity::SecretKey;
+use tracing::warn;
 
 use crate::core::{Core, NewRevocationList};
 
 const KEY_FILE: &str = "relay.key";
 const LISTS_DIR: &str = "revocations";
+const PLAN_FILE: &str = "mesh";
 
 pub struct StateDir(PathBuf);
 
@@ -70,6 +73,10 @@ impl StateDir {
         write(&self.0.join(LISTS_DIR).join(list.network.to_string()), &list.signed)
     }
 
+    pub fn save_plan(&self, plan: &[u8]) -> io::Result<()> {
+        write(&self.0.join(PLAN_FILE), plan)
+    }
+
     /// Loads the saved revocation lists. A damaged one is an error, because ignoring
     /// it would admit revoked nodes.
     pub fn restore(&self, core: &mut Core) -> io::Result<()> {
@@ -78,6 +85,16 @@ impl StateDir {
             if path.extension().is_none() {
                 core.restore(&fs::read(&path)?).map_err(|e| invalid(&path, e))?;
             }
+        }
+        // The controller will send another one if this is missing.
+        match fs::read(self.0.join(PLAN_FILE)) {
+            Ok(plan) => {
+                if let Err(error) = core.restore_plan(&plan, Time::ZERO) {
+                    warn!(%error, "ignored the saved plan of the mesh");
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         Ok(())
     }

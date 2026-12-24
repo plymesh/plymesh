@@ -9,10 +9,14 @@ use std::{fmt, fs, io};
 use plymesh_proto::control::MAX_TOKEN;
 use plymesh_proto::identity::NodeId;
 use plymesh_proto::membership::NetworkId;
+use plymesh_proto::mesh::{MAX_HOSTS, MAX_RELAYS};
 use serde::Deserialize;
 use toml::Value;
 
-use crate::core::{Group, GroupLimits, PeerSettings, Settings, hash_token};
+use crate::core::{
+    ControllerSettings, Group, GroupLimits, MeshLink, MeshRelay, MeshSettings, PeerSettings,
+    Settings, hash_token,
+};
 
 /// Where metrics are served by default. Only programs on the same computer can get them.
 pub const METRICS: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9750));
@@ -45,6 +49,8 @@ struct File {
     networks: Vec<Network>,
     #[serde(default, rename = "peer")]
     peers: Vec<Peer>,
+    mesh: Option<Mesh>,
+    controller: Option<Controller>,
     #[serde(default)]
     limits: Limits,
     metrics: Option<Metrics>,
@@ -106,28 +112,132 @@ struct Peer {
 
 const MAX_PEER_NAME: usize = 32;
 
+fn check_name(name: &str) -> Result<(), String> {
+    let is_simple = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    if !(1..=MAX_PEER_NAME).contains(&name.len()) || !name.chars().all(is_simple) {
+        return Err(format!("the name needs 1 to {MAX_PEER_NAME} letters, digits or -_."));
+    }
+    Ok(())
+}
+
+/// Reads who a relay is, and where.
+fn relay(address: Option<&str>, id: Option<&str>) -> Result<(NodeId, Vec<String>), String> {
+    let (id, hosts) = match (address, id) {
+        (Some(address), None) => address.split_once('@').ok_or("the address needs an `@`")?,
+        (None, Some(id)) => (id, ""),
+        _ => return Err("either address or id is needed".into()),
+    };
+    let node = id.parse().map_err(|_| format!("{id:?} is not a node ID"))?;
+    if address.is_none() {
+        return Ok((node, Vec::new()));
+    }
+    if hosts.len() > MAX_HOSTS {
+        return Err(format!("the address is longer than {MAX_HOSTS} bytes"));
+    }
+    let hosts: Vec<_> = hosts.split(',').map(str::to_owned).collect();
+    for host in &hosts {
+        let port = host.rsplit_once(':').filter(|(name, _)| !name.is_empty());
+        let is_valid = host.bytes().all(|b| b.is_ascii_graphic() && !b"@&?".contains(&b));
+        if port.is_none_or(|(_, port)| port.parse::<u16>().is_err()) || !is_valid {
+            return Err(format!("{host:?} is not a host name with a port"));
+        }
+    }
+    Ok((node, hosts))
+}
+
+/// Several relays that pass on packets for each other.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mesh {
+    /// Where the controller is, unless this relay has a `[controller]` itself.
+    controller: Option<String>,
+    #[serde(default)]
+    access: bool,
+}
+
+/// Tells the relays of a mesh what to do.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Controller {
+    #[serde(default, rename = "relay")]
+    relays: Vec<ControlledRelay>,
+    #[serde(default, rename = "link")]
+    links: Vec<ControlledLink>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlledRelay {
+    name: String,
+    /// One of these, as for a [`Peer`].
+    address: Option<String>,
+    id: Option<String>,
+    #[serde(default)]
+    transit_mbit: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlledLink {
+    between: [String; 2],
+    #[serde(default)]
+    rate_mbit: u64,
+    #[serde(default)]
+    cost: u32,
+}
+
+/// In milliseconds. More would be mistaken for a link that does not work.
+const MAX_COST: u32 = 1000;
+
+impl Controller {
+    fn read(&self) -> Result<ControllerSettings, String> {
+        if !(2..=MAX_RELAYS).contains(&self.relays.len()) {
+            return Err(format!("2 to {MAX_RELAYS} relays are needed"));
+        }
+        let mut relays: Vec<MeshRelay> = Vec::new();
+        for r in &self.relays {
+            let error = |e| format!("relay {:?}: {e}", r.name);
+            check_name(&r.name).map_err(error)?;
+            let address = relay(r.address.as_deref(), r.id.as_deref());
+            let (node, hosts) = address.map_err(error)?;
+            if relays.iter().any(|other| other.name == r.name || other.node == node) {
+                return Err(error("there is another one with this name or ID".into()));
+            }
+            let transit_rate = rate(r.transit_mbit);
+            relays.push(MeshRelay { name: r.name.clone(), node, hosts, transit_rate });
+        }
+        let mut links: Vec<MeshLink> = Vec::new();
+        for l in &self.links {
+            let error =
+                |e: String| format!("link between {:?} and {:?}: {e}", l.between[0], l.between[1]);
+            let find = |name: &String| {
+                let found = relays.iter().position(|r| r.name == *name);
+                found.ok_or_else(|| error(format!("there is no relay {name:?}")))
+            };
+            let (a, b) = (find(&l.between[0])?, find(&l.between[1])?);
+            if a == b {
+                return Err(error("these are the same".into()));
+            }
+            if relays[a].hosts.is_empty() && relays[b].hosts.is_empty() {
+                return Err(error("one of them needs an address".into()));
+            }
+            let is_same = |other: &MeshLink| [(a, b), (b, a)].contains(&other.between);
+            if links.iter().any(is_same) {
+                return Err(error("it is listed twice".into()));
+            }
+            if l.cost > MAX_COST {
+                return Err(error(format!("the cost can be at most {MAX_COST}")));
+            }
+            links.push(MeshLink { between: (a, b), rate: rate(l.rate_mbit), cost: l.cost });
+        }
+        Ok(ControllerSettings { relays, links })
+    }
+}
+
 impl Peer {
     fn read(&self, networks: &HashMap<NetworkId, GroupLimits>) -> Result<PeerSettings, String> {
-        let is_simple = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-        if !(1..=MAX_PEER_NAME).contains(&self.name.len()) || !self.name.chars().all(is_simple) {
-            return Err(format!("the name needs 1 to {MAX_PEER_NAME} letters, digits or -_."));
-        }
-        let (id, hosts) = match (&self.address, &self.id) {
-            (Some(address), None) => {
-                let (id, hosts) = address.split_once('@').ok_or("the address needs an `@`")?;
-                (id, hosts.split(',').map(str::to_owned).collect())
-            }
-            (None, Some(id)) => (id.as_str(), Vec::new()),
-            _ => return Err("either address or id is needed".into()),
-        };
-        let node = id.parse().map_err(|_| format!("{id:?} is not a node ID"))?;
-        for host in &hosts {
-            let port = host.rsplit_once(':').filter(|(name, _)| !name.is_empty());
-            let is_valid = host.bytes().all(|b| b.is_ascii_graphic() && !b"@&?".contains(&b));
-            if port.is_none_or(|(_, port)| port.parse::<u16>().is_err()) || !is_valid {
-                return Err(format!("{host:?} is not a host name with a port"));
-            }
-        }
+        check_name(&self.name)?;
+        let (node, hosts) = relay(self.address.as_deref(), self.id.as_deref())?;
         let mut groups = Vec::new();
         for text in &self.networks {
             let id = text.parse().map_err(|_| format!("{text:?} is not a network ID"))?;
@@ -338,6 +448,20 @@ impl Config {
             }
             peers.push(peer);
         }
+        let controller = file.controller.as_ref().map(Controller::read).transpose();
+        let controller = controller.map_err(|e| Invalid(format!("controller: {e}")))?;
+        let mesh = match &file.mesh {
+            Some(m) => {
+                let controller = m.controller.as_deref().map(|a| relay(Some(a), None)).transpose();
+                let controller =
+                    controller.map_err(|e| Invalid(format!("mesh.controller: {e}")))?;
+                let mut groups: Vec<_> = networks.keys().copied().map(Group::Network).collect();
+                groups.sort_by_key(Group::to_string);
+                groups.extend(m.access.then_some(Group::Access));
+                Some(MeshSettings { controller, groups })
+            }
+            None => None,
+        };
         Ok(Self {
             listen: file.listen,
             state_dir: file.state_dir,
@@ -356,6 +480,8 @@ impl Config {
                 total_rate: rate(file.limits.total_rate_mbit),
                 sessions: file.limits.max_nodes,
                 peers,
+                mesh,
+                controller,
             },
             metrics: file.metrics.map(|m| m.listen),
             log: file.log,
@@ -378,6 +504,7 @@ mod tests {
         let s = &c.settings;
         assert!(!s.public && s.nodes.is_empty() && s.tokens.is_empty() && s.networks.is_empty());
         assert_eq!((c.listen, c.tls, c.metrics), (None, None, None));
+        assert_eq!((&s.mesh, &s.controller), (&None, &None));
     }
 
     #[test]
@@ -468,7 +595,8 @@ mod tests {
 
         // Everything that is commented out shows the default, except for TLS and access.
         let network = NetworkKey::generate().unwrap().id();
-        let [a, b] = [(); 2].map(|()| SecretKey::generate().unwrap().node_id());
+        let ids = [(); 6].map(|()| SecretKey::generate().unwrap().node_id());
+        let [a, b, c1, c2, c3, c4] = ids;
         let all: String = text
             .lines()
             .map(|l| {
@@ -477,9 +605,10 @@ mod tests {
                     .unwrap_or(l)
             })
             .map(|l| l.replace("pn1…", &network.to_string()))
-            .map(|l| l.replacen("pm1…", &a.to_string(), 1).replace("pm1…", &b.to_string()))
-            .map(|l| l.replacen('…', TOKEN, 1).replace('…', "another-secret-token") + "\n")
+            .map(|l| l + "\n")
             .collect();
+        let all = ids.iter().fold(all, |all, id| all.replacen("pm1…", &id.to_string(), 1));
+        let all = all.replacen('…', TOKEN, 1).replace('…', "another-secret-token");
         let expected = format!(
             "state_dir = 'x'
             [tls]
@@ -493,12 +622,135 @@ mod tests {
             node_rate_mbit = 100
             [[peer]]
             name = 'hk'
-            address = '{a}@hk.example.com:443'
-            networks = ['{network}']"
+            address = '{c1}@hk.example.com:443'
+            networks = ['{network}']
+            [mesh]
+            controller = '{c2}@gz.example.com:443'
+            [controller]
+            relay = [
+                {{ name = 'gz', address = '{c3}@gz.example.com:443' }},
+                {{ name = 'hk', address = '{c4}@hk.example.com:443' }},
+            ]
+            link = [{{ between = ['gz', 'hk'] }}]"
         );
         let (all, expected) = (Config::parse(&all).unwrap(), Config::parse(&expected).unwrap());
         assert_eq!(all.settings, expected.settings);
         assert_eq!((all.tls, all.log), (expected.tls, expected.log));
+    }
+
+    #[test]
+    fn reads_a_mesh() {
+        let ids @ [a, b, c] = [(); 3].map(|()| SecretKey::generate().unwrap().node_id());
+        let network = NetworkKey::generate().unwrap().id();
+        let controller = format!(
+            "state_dir = 'x'
+            [controller]
+            [[controller.relay]]
+            name = 'gz'
+            address = '{a}@gz.example.com:443,[::1]:9'
+            transit_mbit = 8
+            [[controller.relay]]
+            name = 'hk'
+            id = '{b}'
+            [[controller.relay]]
+            name = 'sg'
+            address = '{c}@sg:1'
+            [[controller.link]]
+            between = ['hk', 'gz']
+            rate_mbit = 16
+            cost = 5
+            [[controller.link]]
+            between = ['gz', 'sg']"
+        );
+        let s = Config::parse(&controller).unwrap().settings;
+        assert_eq!(s.mesh, None);
+        let c = s.controller.clone().unwrap();
+        let hosts = [vec!["gz.example.com:443", "[::1]:9"], vec![], vec!["sg:1"]];
+        for (i, (name, rate)) in [("gz", 1_000_000), ("hk", 0), ("sg", 0)].iter().enumerate() {
+            let r = &c.relays[i];
+            assert_eq!((&r.name[..], r.node, r.transit_rate), (*name, ids[i], *rate));
+            assert_eq!(r.hosts, hosts[i]);
+        }
+        let links = [
+            MeshLink { between: (1, 0), rate: 2_000_000, cost: 5 },
+            MeshLink { between: (0, 2), rate: 0, cost: 0 },
+        ];
+        assert_eq!(c.links, links);
+
+        let mesh = |more: &str| {
+            let text = format!("state_dir = 'x'\n[[network]]\nid = '{network}'\n[mesh]\n{more}");
+            Config::parse(&text).unwrap().settings
+        };
+        let member = mesh(&format!("controller = '{a}@gz:1'\naccess = true"));
+        let expected = MeshSettings {
+            controller: Some((a, vec!["gz:1".into()])),
+            groups: vec![Group::Network(network), Group::Access],
+        };
+        assert_eq!((member.mesh.as_ref(), &member.controller), (Some(&expected), &None));
+        let own = mesh("");
+        let expected = MeshSettings { controller: None, groups: vec![Group::Network(network)] };
+        assert_eq!(own.mesh.as_ref(), Some(&expected));
+
+        // Who is who only becomes clear with the ID of the relay.
+        let both = |mesh: &Settings| Settings { controller: s.controller.clone(), ..mesh.clone() };
+        let stranger = NetworkKey::generate().map(|_| SecretKey::generate().unwrap().node_id());
+        let stranger = stranger.unwrap();
+        for (settings, id, problem) in [
+            (&s, stranger, ""),
+            (&member, b, ""),
+            (&both(&own), a, ""),
+            (&s, a, "which has no [mesh]"),
+            (&member, a, "names this relay itself"),
+            (&own, a, "needs a controller"),
+            (&both(&member), b, "although this relay is one itself"),
+            (&both(&own), stranger, "does not list this relay"),
+        ] {
+            let result = settings.check(&id).err().unwrap_or_default();
+            assert!(
+                result.contains(problem) && result.is_empty() == problem.is_empty(),
+                "{result}"
+            );
+        }
+    }
+
+    #[test]
+    fn mistakes_in_a_mesh_are_reported() {
+        let relay = |name: &str, host: &str| {
+            let id = SecretKey::generate().unwrap().node_id();
+            match host {
+                "" => format!("{{ name = '{name}', id = '{id}' }}"),
+                _ => format!("{{ name = '{name}', address = '{id}@{host}' }}"),
+            }
+        };
+        let (a, b, c) = (relay("a", "a:1"), relay("b", ""), relay("c", ""));
+        let relays = |all: &[&String]| {
+            let all: Vec<_> = all.iter().map(|r| r.as_str()).collect();
+            format!("[controller]\nrelay = [{}]\n", all.join(", "))
+        };
+        let links = |all: &str| relays(&[&a, &b, &c]) + "link = [" + all + "]";
+        let many: Vec<_> = (0..=MAX_RELAYS).map(|i| relay(&format!("r{i}"), "")).collect();
+        let long = relay("d", &format!("{}:1", "d".repeat(MAX_HOSTS)));
+        for (text, expected) in [
+            (relays(&[&a]), "2 to 64 relays are needed"),
+            (relays(&many.iter().collect::<Vec<_>>()), "2 to 64 relays are needed"),
+            (relays(&[&a, &a]), "relay \"a\": there is another one"),
+            (relays(&[&a, &relay("a", "")]), "relay \"a\": there is another one"),
+            (relays(&[&a, &relay("b c", "")]), "relay \"b c\": the name needs"),
+            (relays(&[&a, &relay("b", "b")]), "\"b\" is not a host name with a port"),
+            (relays(&[&a, &long]), "is longer than 512 bytes"),
+            (links("{ between = ['a', 'x'] }"), "between \"a\" and \"x\": there is no relay \"x\""),
+            (links("{ between = ['a', 'a'] }"), "these are the same"),
+            (links("{ between = ['b', 'c'] }"), "one of them needs an address"),
+            (links("{ between = ['a', 'b'] }, { between = ['b', 'a'] }"), "listed twice"),
+            (links("{ between = ['a', 'b'], cost = 1001 }"), "at most 1000"),
+            (
+                "[mesh]\ncontroller = 'pm1x@a:1'".into(),
+                "mesh.controller: \"pm1x\" is not a node ID",
+            ),
+        ] {
+            let e = Config::parse(&format!("state_dir = 'x'\n{text}")).unwrap_err().to_string();
+            assert!(e.contains(expected), "{text}: {e}");
+        }
     }
 
     #[test]

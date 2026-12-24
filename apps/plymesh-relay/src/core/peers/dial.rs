@@ -5,11 +5,11 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use plymesh_proto::Time;
 use plymesh_proto::attempt::Attempt;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::handshake::{Config, Established};
 use plymesh_proto::identity::NodeId;
+use plymesh_proto::{RelayTag, Time};
 
 /// Time UDP has before TCP is tried, too, and TCP before WebSocket.
 const HEAD_START: Duration = Duration::from_secs(1);
@@ -30,11 +30,11 @@ const RENEW_AFTER: Duration = Duration::from_secs(12 * 3600);
 pub enum Task {
     /// Find the IP addresses of these hosts. See [`Core::on_resolved`](crate::core::Core).
     Resolve {
-        peer: usize,
+        peer: RelayTag,
         hosts: Vec<String>,
     },
     Connect {
-        peer: usize,
+        peer: RelayTag,
         target: Target,
         websocket: bool,
     },
@@ -68,7 +68,6 @@ enum State {
 }
 
 pub struct Dial {
-    peer: usize,
     node: NodeId,
     hosts: Vec<String>,
     config: Config,
@@ -83,11 +82,11 @@ pub struct Dial {
 }
 
 impl Dial {
-    pub fn new(peer: usize, node: NodeId, hosts: Vec<String>, config: Config, now: Time) -> Self {
-        let mut out = Self {
-            peer,
+    /// Does nothing until there are hosts.
+    pub fn new(node: NodeId, config: Config) -> Self {
+        Self {
             node,
-            hosts,
+            hosts: Vec::new(),
             config,
             state: State::Idle,
             attempts: Vec::new(),
@@ -95,9 +94,21 @@ impl Dial {
             failures: 0,
             is_renewal: false,
             udp_pause: MIN_UDP_PAUSE,
-        };
-        out.on_lost(now);
-        out
+        }
+    }
+
+    /// Where to find the other relay. If there is a session, it stays.
+    pub fn set_hosts(&mut self, hosts: Vec<String>, has_session: bool, now: Time) {
+        if self.hosts == hosts {
+            return;
+        }
+        self.hosts = hosts;
+        match has_session {
+            // Used once that has ended.
+            true if !self.hosts.is_empty() => {}
+            true => self.schedule(now, true),
+            false => self.on_lost(now),
+        }
     }
 
     /// There is no session.
@@ -208,35 +219,36 @@ impl Dial {
         }
     }
 
-    /// Returns whether it is worth telling the operator that this does not work.
+    /// Returns what to do, and whether it is worth telling the operator that connecting does
+    /// not work.
     pub fn on_timers(
         &mut self,
         now: Time,
         out: &mut VecDeque<(Remote, Vec<u8>)>,
-        tasks: &mut VecDeque<Task>,
-    ) -> bool {
+    ) -> (Vec<Task>, bool) {
+        let mut tasks = Vec::new();
         self.attempts.retain(|(_, a)| !a.is_expired(now));
-        let peer = self.peer;
+        let peer = RelayTag::from(&self.node);
         let mut start = Vec::new();
         match &mut self.state {
             State::Waiting { until } if now >= *until => {
                 self.state = State::Resolving { until: now + TIMEOUT };
-                tasks.push_back(Task::Resolve { peer, hosts: self.hosts.clone() });
+                tasks.push(Task::Resolve { peer, hosts: self.hosts.clone() });
             }
-            State::Resolving { until } if now >= *until => return self.fail(now),
+            State::Resolving { until } if now >= *until => return (tasks, self.fail(now)),
             State::Connecting { until, steps } => {
                 while let Some((_, step)) = steps.pop_front_if(|(at, _)| now >= *at) {
                     match step {
                         Step::Udp(addr) => start.push(Remote::Udp(addr)),
                         Step::Stream { target, websocket } => {
                             self.opening += 1;
-                            tasks.push_back(Task::Connect { peer, target, websocket });
+                            tasks.push(Task::Connect { peer, target, websocket });
                         }
                     }
                 }
                 let is_over = steps.is_empty() && self.opening == 0;
                 if now >= *until || is_over && self.attempts.is_empty() && start.is_empty() {
-                    return self.fail(now);
+                    return (tasks, self.fail(now));
                 }
             }
             _ => {}
@@ -245,7 +257,7 @@ impl Dial {
         for (remote, a) in &mut self.attempts {
             out.extend(std::iter::from_fn(|| a.poll(now)).map(|p| (*remote, p)));
         }
-        false
+        (tasks, false)
     }
 
     pub fn next_wakeup(&self) -> Time {

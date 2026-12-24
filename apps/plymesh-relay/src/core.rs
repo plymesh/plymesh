@@ -10,9 +10,9 @@
 //! from the network address of the session that registered their source. That address
 //! changes only after the node has proven to receive packets at the new one.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -51,10 +51,17 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Answers kept for repeated requests.
 const MAX_ANSWERS: usize = 8;
 
+mod controller;
+mod link;
+mod mesh;
 mod peers;
+mod routes;
 mod searches;
 mod ways;
 
+pub use controller::{Controller, ControllerSettings, LinkState, MeshLink, MeshRelay};
+use mesh::Mesh;
+pub use mesh::{MeshSettings, Transit};
 use peers::Peer;
 pub use peers::{PeerInfo, PeerSettings, PeerUsage, Target, Task};
 use searches::Searches;
@@ -92,6 +99,10 @@ pub struct Settings {
     pub sessions: usize,
     /// Other relays whose nodes can be reached, too.
     pub peers: Vec<PeerSettings>,
+    /// If this relay belongs to a mesh.
+    pub mesh: Option<MeshSettings>,
+    /// If it is the controller of one.
+    pub controller: Option<ControllerSettings>,
 }
 
 impl Settings {
@@ -107,7 +118,36 @@ impl Settings {
                 return Err(format!("cannot tell {:?} from {other:?}: {text}", p.name));
             }
         }
-        Ok(())
+        let has_controller = self.mesh.as_ref().is_some_and(|m| m.controller.is_some());
+        match (&self.mesh, &self.controller) {
+            (Some(_), Some(_)) if has_controller => {
+                Err("[mesh] names a controller, although this relay is one itself".into())
+            }
+            (Some(_), None) if !has_controller => Err("[mesh] needs a controller".into()),
+            (Some(MeshSettings { controller: Some((id, _)), .. }), _) if id == own => {
+                Err("[mesh] names this relay itself, which has no [controller]".into())
+            }
+            (mesh, Some(c)) => {
+                let mut tags = HashMap::new();
+                for r in &c.relays {
+                    if let Some(other) = tags.insert(RelayTag::from(&r.node), &r.name) {
+                        let text =
+                            "by chance, their IDs begin in the same way. One needs a new key";
+                        return Err(format!("cannot tell {:?} from {other:?}: {text}", r.name));
+                    }
+                }
+                match (mesh, c.relays.iter().any(|r| r.node == *own)) {
+                    (Some(_), false) => {
+                        Err("[controller] does not list this relay, which has a [mesh]".into())
+                    }
+                    (None, true) => {
+                        Err("[controller] lists this relay, which has no [mesh]".into())
+                    }
+                    _ => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -213,7 +253,12 @@ pub struct Core {
     groups: HashMap<Group, GroupState>,
     quotas: Quotas,
     tag: RelayTag,
-    peers: Vec<Peer>,
+    /// Ordered, so that tests can be repeated.
+    peers: BTreeMap<RelayTag, Peer>,
+    peer_config: Config,
+    /// Relays that may connect.
+    accepted: Arc<RwLock<HashSet<NodeId>>>,
+    mesh: Mesh,
     /// When one of them has something to do, at the earliest.
     peers_due: Time,
     searches: Searches,
@@ -236,16 +281,13 @@ impl Core {
         let mut secret = [0; 32];
         fill(&mut secret)?;
         let own = key.node_id();
-        let peers = Self::new_peers(
-            &settings.peers,
-            &own,
-            &Config::new(key.clone(), Purpose::Relay, peering::PROTOCOL)?,
-            now,
-        );
+        let peer_config = Config::new(key.clone(), Purpose::Relay, peering::PROTOCOL)?;
         let config = config.accepting(vec![RELAY_PROTOCOL.to_vec(), peering::PROTOCOL.to_vec()])?;
-        let known: HashSet<_> = settings.peers.iter().map(|p| p.node).collect();
+        let accepted = Arc::new(RwLock::new(HashSet::new()));
+        let known = accepted.clone();
         let accept = Arc::new(move |_, node: &NodeId, protocol: &[u8]| {
-            if protocol == peering::PROTOCOL && !known.contains(node) {
+            let is_known = || known.read().unwrap_or_else(PoisonError::into_inner).contains(node);
+            if protocol == peering::PROTOCOL && !is_known() {
                 info!(%node, "refused another relay, which is not in the configuration");
                 return Decision::Reject;
             }
@@ -264,10 +306,11 @@ impl Core {
             };
             (group, state)
         });
-        Ok(Self {
+        let mut core = Self {
             key,
             groups: groups.collect(),
             quotas: Quotas::new(settings.total_rate, now),
+            mesh: Mesh::new(settings.controller.as_ref(), now),
             settings,
             listener: Listener::new(config, limits, accept)?,
             clients: HashMap::new(),
@@ -278,7 +321,9 @@ impl Core {
             secret,
             misdirected: 0,
             tag: (&own).into(),
-            peers,
+            peers: BTreeMap::new(),
+            peer_config,
+            accepted,
             peers_due: now,
             searches: Searches::default(),
             tasks: VecDeque::new(),
@@ -286,7 +331,9 @@ impl Core {
             next_sweep: now + SWEEP_INTERVAL,
             outgoing: VecDeque::new(),
             lists: Vec::new(),
-        })
+        };
+        core.update_peers(now);
+        Ok(core)
     }
 
     /// Restores a revocation list saved earlier.
@@ -308,7 +355,7 @@ impl Core {
 
     pub fn has_session(&self, remote: &Remote) -> bool {
         let client = self.remotes.get(remote).and_then(|id| self.clients.get(id));
-        client.is_some_and(|c| c.remote == *remote) || self.peers.iter().any(|p| p.uses(remote))
+        client.is_some_and(|c| c.remote == *remote) || self.peers.values().any(|p| p.uses(remote))
     }
 
     pub fn sessions(&self) -> usize {
@@ -363,9 +410,15 @@ impl Core {
         };
         let Some(source) = self.registrations.get(&source) else { return };
         let Some(group) = self.groups.get_mut(&source.group) else { return };
-        let peer = match end {
+        let peer = match &end {
             End::Node(_) => None,
-            End::Peer(i, _) => Some(&mut self.peers[i]),
+            End::Peer { target, first, .. } => {
+                let routes = self.peers.get_mut(target).and_then(|p| p.routes.as_mut());
+                if routes.is_some_and(|r| r.on_used(now)) {
+                    self.peers_due = Time::ZERO;
+                }
+                self.peers.get_mut(first)
+            }
         };
         let (len, node) = (datagram.len(), Some((&source.node, source.limit.is_shared)));
         let (outgoing, sent) = peer.map(|p| (&mut p.outgoing, &mut p.usage.sent)).unzip();
@@ -380,8 +433,8 @@ impl Core {
         }
         match end {
             End::Node(to) => self.outgoing.push_back((to, datagram.to_vec())),
-            End::Peer(_, to) => {
-                let f = Forwarded { route: Vec::new(), group: source.group.tag(), inner: *r };
+            End::Peer { to, route, .. } => {
+                let f = Forwarded { route, group: source.group.tag(), inner: *r };
                 self.outgoing.extend(f.encode().ok().map(|packet| (to, packet)));
             }
         }
@@ -394,8 +447,10 @@ impl Core {
         let from = self.registrations.get(&source).filter(|s| s.client == *sender)?;
         let relay = r.destination.relay();
         if relay != self.tag {
-            let i = self.peers.iter().position(|p| p.tag == relay && p.shares(&from.group))?;
-            return Some((source, End::Peer(i, self.peers[i].remote()?)));
+            self.peers.get(&relay).filter(|p| p.shares(&from.group))?;
+            let (first, route) = self.way_to(relay)?;
+            let to = self.peers.get(&first)?.remote()?;
+            return Some((source, End::Peer { target: relay, first, route, to }));
         }
         let (target, to) = self.find(&r.destination)?;
         let target = self.registrations.get(&target)?;
@@ -877,11 +932,17 @@ impl Core {
 }
 
 /// Where a packet goes next.
-#[derive(Clone, Copy)]
 enum End {
     Node(Remote),
-    /// Another relay, by its position.
-    Peer(usize, Remote),
+    /// Another relay.
+    Peer {
+        target: RelayTag,
+        /// The first one on the way, which may be the target, and its address.
+        first: RelayTag,
+        to: Remote,
+        /// Those between the two.
+        route: Vec<RelayTag>,
+    },
 }
 
 fn refused(request: u32, reason: Refusal) -> FromRelay {

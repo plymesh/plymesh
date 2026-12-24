@@ -116,9 +116,9 @@ pub struct PathInfo {
     /// Packets are sent here now. Others are kept in case this one fails.
     pub in_use: bool,
     pub round_trip_time: Duration,
-    /// The other node is connected to another relay than this one, and the two relays exchange
-    /// packets.
-    pub through_two_relays: bool,
+    /// The other node is connected to another relay than this one. Packets pass both, and maybe
+    /// others between them.
+    pub through_several_relays: bool,
     /// How many megabits per second the relay lets this node send, with all connections
     /// together. `None` if there is no limit, or the relay does not tell.
     pub max_mbit: Option<f64>,
@@ -1066,7 +1066,7 @@ impl Engine {
                 interface: nic.map(|n| n.name.clone()),
                 in_use: p.in_use,
                 round_trip_time: p.round_trip_time,
-                through_two_relays: self.relay_nodes.is_forwarded(&p.remote),
+                through_several_relays: self.relay_nodes.is_forwarded(&p.remote),
                 max_mbit: self.relay_nodes.limit(&p.remote).map(|rate| rate * 8e-6),
                 sent_packets: p.sent_packets,
                 lost_packets: p.lost_packets,

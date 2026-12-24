@@ -38,6 +38,8 @@ fn settings() -> Settings {
         total_rate: 0,
         sessions: 100,
         peers: Vec::new(),
+        mesh: None,
+        controller: None,
     }
 }
 

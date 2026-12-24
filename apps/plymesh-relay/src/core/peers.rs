@@ -3,15 +3,18 @@
 //!
 //! Every relay address begins with a tag of the relay that has assigned it. So a packet
 //! shows by itself which relay it has to go to, and no relay can claim an address that
-//! belongs to another one. A packet from another relay only goes to nodes that are connected
-//! here, and never on to a third relay.
+//! belongs to another one.
 //!
-//! Both relays have to be configured to share a group. The newest revocation lists of the
-//! networks they share are kept the same.
+//! There are two kinds of other relays. Those in the configuration may belong to somebody
+//! else. Both have to share a group, and packets from there only go to nodes that are
+//! connected here. Those of a [`mesh`](super::mesh) belong together and also pass on packets
+//! for each other.
+//!
+//! The newest revocation lists of the networks that two relays share are kept the same.
 
 mod dial;
 
-use std::collections::VecDeque;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use plymesh_proto::carrier::Remote;
@@ -20,10 +23,12 @@ use plymesh_proto::handshake::{Config, Established};
 use plymesh_proto::identity::NodeId;
 use plymesh_proto::membership::{NetworkId, RevocationList};
 use plymesh_proto::peering::Message;
-use plymesh_proto::session::{Event, PathId, Session, destination};
+use plymesh_proto::session::{Event, destination};
 use plymesh_proto::{Forwarded, RelayTag, Relayed, Time};
 use tracing::{debug, info, warn};
 
+use super::link::{Link, Outgoing};
+use super::routes::Routes;
 use super::{Core, Count, Group};
 use crate::bucket::Bucket;
 use crate::limits::Packet;
@@ -31,9 +36,8 @@ use dial::Dial;
 pub use dial::{Target, Task};
 
 const PING_INTERVAL: Duration = Duration::from_secs(5);
-/// While waiting for the answer.
-const PING_AGAIN: Duration = Duration::from_secs(1);
-const MAX_PINGS: u32 = 4;
+/// Links of a mesh are measured.
+const MEASURE_INTERVAL: Duration = Duration::from_millis(200);
 /// If both relays connect at the same time, both keep the session that was started by the
 /// one with the lower ID.
 const RACE: Duration = Duration::from_secs(10);
@@ -64,63 +68,19 @@ pub struct PeerUsage {
     pub received: Count,
 }
 
-/// The state of the session with another relay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The state of another relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo<'a> {
     pub name: &'a str,
+    /// Of the session, if there is one.
     pub remote: Option<Remote>,
+    /// Whether packets can get there, maybe through others.
+    pub is_up: bool,
     pub round_trip_time: Option<Duration>,
     pub rate: u64,
     pub usage: PeerUsage,
-}
-
-struct Link {
-    session: Session,
-    path: PathId,
-    remote: Remote,
-    /// By this relay.
-    initiated: bool,
-    since: Time,
-    next_ping: Time,
-    /// Without an answer.
-    pings: u32,
-    nonce: u64,
-    asked: Time,
-}
-
-impl Link {
-    fn new(remote: Remote, e: Established, initiated: bool, now: Time) -> Option<Self> {
-        let mut session = e.session;
-        let path = session.open_path().ok()?;
-        Some(Self {
-            session,
-            path,
-            remote,
-            initiated,
-            since: now,
-            next_ping: now,
-            pings: 0,
-            nonce: 0,
-            asked: now,
-        })
-    }
-
-    fn send(&mut self, msg: &Message, now: Time, out: &mut VecDeque<(Remote, Vec<u8>)>) {
-        let sealed = msg.encode().and_then(|m| self.session.seal(self.path, &m, now));
-        out.extend(sealed.ok().map(|p| (self.remote, p)));
-    }
-
-    /// Sends what the session itself wants to send.
-    fn flush(&mut self, now: Time, out: &mut VecDeque<(Remote, Vec<u8>)>) {
-        while let Ok(Some(p)) = self.session.poll(self.path, now) {
-            out.push_back((self.remote, p));
-        }
-    }
-
-    fn close(mut self, code: u16, now: Time, out: &mut VecDeque<(Remote, Vec<u8>)>) {
-        self.session.close(code);
-        self.flush(now, out);
-    }
+    /// Names of the relays in between, if it belongs to the mesh.
+    pub between: Option<Vec<&'a str>>,
 }
 
 /// What the other relay said about a group.
@@ -134,55 +94,113 @@ struct Share {
     list: Option<(u64, Assembler)>,
 }
 
+/// How another relay should be connected.
+pub(super) struct Wanted {
+    pub settings: PeerSettings,
+    /// If it belongs to the mesh.
+    pub routes: Option<Vec<Vec<RelayTag>>>,
+    /// Whether there should be a session with it.
+    pub is_linked: bool,
+}
+
 pub(super) struct Peer {
-    settings: PeerSettings,
-    pub tag: RelayTag,
+    pub settings: PeerSettings,
     /// Sessions that this relay has started win over others.
     prefers_own: bool,
-    link: Option<Link>,
+    pub is_linked: bool,
+    pub link: Option<Link>,
     /// Accepted, but the other relay has not used it yet.
     waiting: Option<Link>,
     previous: Option<(Remote, Time)>,
     dial: Dial,
+    /// Of the mesh.
+    pub routes: Option<Routes>,
+    was_reachable: bool,
     shares: Vec<Share>,
     pub outgoing: Bucket,
     pub incoming: Bucket,
     messages: Bucket,
     lookups: Bucket,
-    round_trip_time: Option<Duration>,
     pub usage: PeerUsage,
 }
 
+/// Where an answer goes.
+pub(super) enum Back {
+    /// To the relay on the other end of the session.
+    Link(RelayTag),
+    /// First to one relay, and then to others.
+    Way(RelayTag, Vec<RelayTag>),
+}
+
 impl Peer {
-    fn new(i: usize, settings: PeerSettings, own: &NodeId, config: &Config, now: Time) -> Self {
-        let share =
-            |g: &Group| Share { group: *g, theirs: None, refused: false, due: now, list: None };
-        let (node, hosts) = (settings.node, settings.hosts.clone());
-        Self {
-            tag: (&node).into(),
+    fn new(wanted: Wanted, own: &NodeId, config: &Config, now: Time) -> Self {
+        let settings =
+            PeerSettings { hosts: Vec::new(), groups: Vec::new(), ..wanted.settings.clone() };
+        let node = settings.node;
+        let mut out = Self {
             prefers_own: *own < node,
+            is_linked: false,
             link: None,
             waiting: None,
             previous: None,
-            dial: Dial::new(i, node, hosts, config.clone(), now),
-            shares: settings.groups.iter().map(share).collect(),
+            dial: Dial::new(node, config.clone()),
+            routes: None,
+            was_reachable: false,
+            shares: Vec::new(),
             outgoing: Bucket::bytes(settings.rate, now),
             incoming: Bucket::bytes_received(settings.rate, now),
             messages: Bucket::new(2000.0, 4000.0, now),
             lookups: Bucket::new(500.0, 1000.0, now),
-            round_trip_time: None,
             usage: PeerUsage::default(),
             settings,
+        };
+        out.update(wanted, now, &mut Outgoing::new());
+        out
+    }
+
+    fn update(&mut self, wanted: Wanted, now: Time, out: &mut Outgoing) {
+        let Wanted { settings, routes, is_linked } = wanted;
+        if settings.rate != self.settings.rate {
+            self.outgoing.set_rate(settings.rate, now);
+            self.incoming = Bucket::bytes_received(settings.rate, now);
         }
+        self.shares.retain(|s| settings.groups.contains(&s.group));
+        for group in &settings.groups {
+            if !self.shares(group) {
+                let new =
+                    Share { group: *group, theirs: None, refused: false, due: now, list: None };
+                self.shares.push(new);
+            }
+        }
+        match (routes, &mut self.routes) {
+            (Some(new), Some(routes)) => routes.set(&new, now),
+            (Some(new), empty) => empty.insert(Routes::default()).set(&new, now),
+            (None, routes) => *routes = None,
+        }
+        self.is_linked = is_linked;
+        if !is_linked {
+            self.close(close::SHUTTING_DOWN, now, out);
+        }
+        self.dial.set_hosts(settings.hosts.clone(), self.link.is_some(), now);
+        self.settings = settings;
     }
 
     pub fn shares(&self, group: &Group) -> bool {
-        self.settings.groups.contains(group)
+        self.shares.iter().any(|s| s.group == *group)
+    }
+
+    pub fn is_in_mesh(&self) -> bool {
+        self.routes.is_some()
     }
 
     /// Where to send packets.
     pub fn remote(&self) -> Option<Remote> {
         self.link.as_ref().map(|l| l.remote)
+    }
+
+    /// Whether packets can get there, maybe through others.
+    pub fn is_reachable(&self) -> bool {
+        self.routes.as_ref().map_or(self.link.is_some(), Routes::is_up)
     }
 
     /// Whether packets from this address come from the other relay.
@@ -201,129 +219,146 @@ impl Peer {
     /// Whether to ask the other relay for nodes of this group now.
     pub fn can_find(&mut self, group: &Group, now: Time) -> bool {
         let shares = self.shares.iter().any(|s| s.group == *group && !s.refused);
-        self.link.is_some() && shares && self.lookups.take(1, now)
-    }
-
-    pub fn send(&mut self, msg: &Message, now: Time, out: &mut VecDeque<(Remote, Vec<u8>)>) {
-        if let Some(l) = &mut self.link {
-            l.send(msg, now, out);
-        }
+        self.is_reachable() && shares && self.lookups.take(1, now)
     }
 
     /// There is a new session. Returns whether it is used.
-    fn adopt(&mut self, new: Link, now: Time, out: &mut VecDeque<(Remote, Vec<u8>)>) -> bool {
+    fn adopt(&mut self, new: Link, now: Time, out: &mut Outgoing) -> bool {
         let is_race = |old: &Link| now < old.since + RACE && old.initiated != new.initiated;
-        if self.link.as_ref().is_some_and(is_race) && new.initiated != self.prefers_own {
+        if !self.is_linked
+            || self.link.as_ref().is_some_and(is_race) && new.initiated != self.prefers_own
+        {
             new.close(close::REPLACED, now, out);
             return false;
         }
-        let is_first = self.link.is_none();
-        let old = self.link.replace(new);
-        let name = &self.settings.name;
-        if let Some(l) = &mut self.link {
-            self.dial.on_session(&l.remote, l.initiated, now);
-            l.ping(now, out);
-            match is_first {
-                true => info!(peer = %name, remote = %l.remote, "connected to the other relay"),
-                false => debug!(peer = %name, remote = %l.remote, "new session with the relay"),
+        let (name, remote) = (&self.settings.name, new.remote);
+        self.dial.on_session(&remote, new.initiated, now);
+        match self.link.replace(new) {
+            None => info!(peer = %name, %remote, "connected to the other relay"),
+            Some(old) => {
+                debug!(peer = %name, %remote, "new session with the relay");
+                self.previous = Some((old.remote, now + OVERLAP));
+                old.close(close::REPLACED, now, out);
             }
         }
-        if let Some(old) = old {
-            self.previous = Some((old.remote, now + OVERLAP));
-            old.close(close::REPLACED, now, out);
-        }
+        self.link.iter_mut().for_each(|l| l.on_timers(now, out));
+        self.ask(now);
+        true
+    }
+
+    /// Asks again what the other relay shares.
+    fn ask(&mut self, now: Time) {
         for s in &mut self.shares {
             (s.theirs, s.due) = (None, now);
         }
-        true
     }
 
     fn lose(&mut self, now: Time) {
         if self.link.take().is_some() {
             info!(peer = %self.settings.name, "lost the other relay");
-            self.round_trip_time = None;
             self.dial.on_lost(now);
         }
     }
 
+    fn close(&mut self, code: u16, now: Time, out: &mut Outgoing) {
+        for l in [self.link.take(), self.waiting.take()].into_iter().flatten() {
+            l.close(code, now, out);
+        }
+    }
+
+    /// Returns messages for the other relay, which may have to go through others.
     fn on_timers(
         &mut self,
         newest: impl Fn(&Group) -> (u64, Vec<Message>),
-        out: &mut VecDeque<(Remote, Vec<u8>)>,
-        tasks: &mut VecDeque<Task>,
         now: Time,
-    ) {
+        out: &mut Outgoing,
+    ) -> (Vec<Message>, Vec<Task>) {
         self.waiting.take_if(|l| now >= l.since + RACE);
         self.previous.take_if(|(_, until)| now >= *until);
-        let is_dead =
-            |l: &Link| l.session.is_closed(now) || now >= l.next_ping && l.pings >= MAX_PINGS;
-        if self.link.as_ref().is_some_and(is_dead) {
-            self.lose(now);
-        }
         if let Some(l) = &mut self.link {
-            if now >= l.next_ping {
-                l.ping(now, out);
-            }
-            l.flush(now, out);
-            for s in self.shares.iter_mut().filter(|s| now >= s.due) {
-                let (ours, list) = newest(&s.group);
-                if s.theirs.is_some_and(|theirs| theirs < ours) {
-                    list.iter().for_each(|m| l.send(m, now, out));
-                    s.due = now + ASK_AGAIN;
-                    continue;
-                }
-                l.send(&Message::Ask { group: s.group }, now, out);
-                let is_known = s.theirs.is_some() || s.refused;
-                s.due = now + if is_known { ASK_ANYWAY } else { ASK_AGAIN };
-            }
+            l.on_timers(now, out);
         }
-        if self.dial.on_timers(now, out, tasks) {
+        let mut messages = Vec::new();
+        let is_reachable = self.is_reachable();
+        if is_reachable && !std::mem::replace(&mut self.was_reachable, is_reachable) {
+            self.ask(now);
+        }
+        self.was_reachable = is_reachable;
+        for s in self.shares.iter_mut().filter(|s| is_reachable && now >= s.due) {
+            let (ours, list) = newest(&s.group);
+            if s.theirs.is_some_and(|theirs| theirs < ours) {
+                messages.extend(list);
+                s.due = now + ASK_AGAIN;
+                continue;
+            }
+            messages.push(Message::Ask { group: s.group });
+            let is_known = s.theirs.is_some() || s.refused;
+            s.due = now + if is_known { ASK_ANYWAY } else { ASK_AGAIN };
+        }
+        let (tasks, has_failed) = self.dial.on_timers(now, out);
+        if has_failed {
             let peer = &self.settings.name;
             warn!(%peer, "cannot reach the other relay, or it does not list this one");
         }
+        (messages, tasks)
     }
 
     fn next_wakeup(&self) -> Time {
-        let link = self.link.iter().flat_map(|l| {
-            let shares = self.shares.iter().map(|s| s.due);
-            shares.chain([l.next_ping]).chain(l.session.next_wakeup())
-        });
+        let link = self.link.iter().map(Link::next_wakeup);
+        let shares = self.shares.iter().filter(|_| self.is_reachable()).map(|s| s.due);
+        let routes = self.routes.iter().map(Routes::next_wakeup);
         let others = self.waiting.iter().map(|l| l.since + RACE);
         let others = others.chain(self.previous.map(|(_, until)| until));
-        link.chain(others).fold(self.dial.next_wakeup(), Time::min)
-    }
-}
-
-impl Link {
-    fn ping(&mut self, now: Time, out: &mut VecDeque<(Remote, Vec<u8>)>) {
-        self.nonce += 1;
-        self.asked = now;
-        self.pings += 1;
-        self.next_ping = now + PING_AGAIN;
-        self.send(&Message::Ping { nonce: self.nonce, padding: 0 }, now, out);
+        link.chain(shares).chain(routes).chain(others).fold(self.dial.next_wakeup(), Time::min)
     }
 }
 
 impl Core {
-    pub(super) fn new_peers(
-        settings: &[PeerSettings],
-        own: &NodeId,
-        config: &Config,
-        now: Time,
-    ) -> Vec<Peer> {
-        let all = settings.iter().cloned().enumerate();
-        all.map(|(i, s)| Peer::new(i, s, own, config, now)).collect()
+    /// Connects to these other relays, and to no others.
+    pub(super) fn set_peers(&mut self, all: Vec<Wanted>, now: Time) {
+        let mut old = std::mem::take(&mut self.peers);
+        for wanted in all {
+            let tag = RelayTag::from(&wanted.settings.node);
+            let peer = match old.remove(&tag) {
+                Some(mut known) => {
+                    known.update(wanted, now, &mut self.outgoing);
+                    known
+                }
+                None => Peer::new(wanted, &self.key.node_id(), &self.peer_config, now),
+            };
+            self.peers.insert(tag, peer);
+        }
+        for (tag, mut gone) in old {
+            info!(peer = %gone.settings.name, "the other relay is not in the plan any more");
+            gone.close(close::SHUTTING_DOWN, now, &mut self.outgoing);
+            self.searches.forget(tag);
+        }
+        let linked = self.peers.values().filter(|p| p.is_linked).map(|p| p.settings.node);
+        *self.accepted.write().unwrap_or_else(PoisonError::into_inner) = linked.collect();
+        self.peers_due = Time::ZERO;
     }
 
-    /// Other relays, in the order of the configuration.
-    pub fn peers(&self) -> impl Iterator<Item = PeerInfo<'_>> {
-        self.peers.iter().map(|p| PeerInfo {
-            name: &p.settings.name,
-            remote: p.remote(),
-            round_trip_time: p.round_trip_time,
-            rate: p.settings.rate,
-            usage: p.usage,
-        })
+    /// Other relays, sorted by name.
+    pub fn peers(&self) -> Vec<PeerInfo<'_>> {
+        let name = |tag: &RelayTag| self.peers.get(tag).map_or("?", |p| p.settings.name.as_str());
+        let all = self.peers.values().map(|p| {
+            let between = p.routes.as_ref().and_then(Routes::current);
+            PeerInfo {
+                name: &p.settings.name,
+                remote: p.remote(),
+                is_up: p.is_reachable(),
+                round_trip_time: match &p.routes {
+                    Some(routes) => routes.round_trip_time(),
+                    None => p.link.as_ref().and_then(Link::round_trip_time),
+                },
+                rate: p.settings.rate,
+                usage: p.usage,
+                between: between.map(|b| b.iter().map(name).collect()),
+            }
+        });
+        let mut all: Vec<_> = all.collect();
+        all.sort_by_key(|p| p.name);
+        all
     }
 
     /// Something to do for the I/O layer. Call after [`poll`](Self::poll).
@@ -332,40 +367,54 @@ impl Core {
     }
 
     /// The result of [`Task::Resolve`], which is empty if it failed.
-    pub fn on_resolved(&mut self, peer: usize, targets: Vec<Target>, now: Time) {
-        self.peers[peer].dial.on_resolved(targets, now);
+    pub fn on_resolved(&mut self, peer: RelayTag, targets: Vec<Target>, now: Time) {
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.dial.on_resolved(targets, now);
+        }
         self.peers_due = Time::ZERO;
     }
 
     /// The I/O layer has started with [`Task::Connect`]. If the connection cannot be made, it
     /// calls [`on_disconnect`](Self::on_disconnect).
-    pub fn on_connecting(&mut self, peer: usize, remote: Remote, now: Time) {
-        self.peers[peer].dial.on_connecting(remote, now);
-        self.peers_due = Time::ZERO;
-    }
-
-    pub(super) fn on_peer_accepted(&mut self, remote: Remote, e: Established, now: Time) {
-        let Some(p) = self.peers.iter_mut().find(|p| p.settings.node == e.peer) else { return };
-        p.waiting = Link::new(remote, e, false, now);
-        self.peers_due = Time::ZERO;
-    }
-
-    pub(super) fn on_peer_disconnect(&mut self, remote: &Remote, now: Time) {
-        for i in 0..self.peers.len() {
-            let p = &mut self.peers[i];
-            p.dial.on_disconnect(remote);
-            p.waiting.take_if(|l| l.remote == *remote);
-            p.previous.take_if(|(r, _)| r == remote);
-            if p.remote() == Some(*remote) {
-                self.lose_peer(i, now);
-            }
+    pub fn on_connecting(&mut self, peer: RelayTag, remote: Remote, now: Time) {
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.dial.on_connecting(remote, now);
         }
         self.peers_due = Time::ZERO;
     }
 
-    fn lose_peer(&mut self, i: usize, now: Time) {
-        self.peers[i].lose(now);
-        self.searches.forget(self.peers[i].tag);
+    pub(super) fn on_peer_accepted(&mut self, remote: Remote, e: Established, now: Time) {
+        let Some(p) = self.peers.get_mut(&(&e.peer).into()) else { return };
+        if p.settings.node == e.peer {
+            p.waiting = Link::new(remote, e, false, now);
+            self.peers_due = Time::ZERO;
+        }
+    }
+
+    pub(super) fn on_peer_disconnect(&mut self, remote: &Remote, now: Time) {
+        let mut lost = Vec::new();
+        for (tag, p) in &mut self.peers {
+            p.dial.on_disconnect(remote);
+            p.waiting.take_if(|l| l.remote == *remote);
+            p.previous.take_if(|(r, _)| r == remote);
+            if p.remote() == Some(*remote) {
+                lost.push(*tag);
+            }
+        }
+        lost.into_iter().for_each(|tag| self.lose_peer(tag, now));
+        self.peers_due = Time::ZERO;
+    }
+
+    fn lose_peer(&mut self, tag: RelayTag, now: Time) {
+        if let Some(p) = self.peers.get_mut(&tag) {
+            p.lose(now);
+        }
+        self.on_link_changed(tag, now);
+        for (other, p) in &self.peers {
+            if !p.is_reachable() {
+                self.searches.forget(*other);
+            }
+        }
         self.peers_due = Time::ZERO;
     }
 
@@ -373,39 +422,44 @@ impl Core {
     /// make one.
     pub(super) fn receive_from_peer(&mut self, remote: Remote, packet: &[u8], now: Time) -> bool {
         if let Some(id) = destination(packet) {
-            let has = |l: &Option<Link>| l.as_ref().is_some_and(|l| l.session.local_id() == id);
-            let Some(i) = self.peers.iter().position(|p| has(&p.link) || has(&p.waiting)) else {
+            let has = |l: &Option<Link>| l.as_ref().is_some_and(|l| l.is_for(id));
+            let mut all = self.peers.iter();
+            let Some((tag, p)) = all.find(|(_, p)| has(&p.link) || has(&p.waiting)) else {
                 return false;
             };
-            self.on_peer_packet(i, has(&self.peers[i].waiting), packet, now);
+            self.on_peer_packet(*tag, has(&p.waiting), packet, now);
             self.peers_due = Time::ZERO;
             return true;
         }
-        for i in 0..self.peers.len() {
-            let p = &mut self.peers[i];
-            if p.link.as_mut().is_some_and(|l| l.session.on_reset(packet)) {
+        let mut changed = None;
+        for (tag, p) in &mut self.peers {
+            if p.link.as_mut().is_some_and(|l| l.on_reset(packet)) {
                 // It has restarted.
-                self.lose_peer(i, now);
+                let tag = *tag;
+                self.lose_peer(tag, now);
                 return true;
             }
             if p.dial.uses(&remote) {
                 let done = p.dial.receive(remote, packet, now, &mut self.outgoing);
-                if let Some(link) = done.and_then(|e| Link::new(remote, e, true, now)) {
-                    p.adopt(link, now, &mut self.outgoing);
+                if let Some(link) = done.and_then(|e| Link::new(remote, e, true, now))
+                    && p.adopt(link, now, &mut self.outgoing)
+                {
+                    changed = Some(*tag);
                 }
                 self.peers_due = Time::ZERO;
                 // It may be connecting to this one from the same address, too.
             }
         }
+        changed.into_iter().for_each(|tag| self.on_link_changed(tag, now));
         false
     }
 
-    fn on_peer_packet(&mut self, i: usize, is_waiting: bool, packet: &[u8], now: Time) {
-        let p = &mut self.peers[i];
+    fn on_peer_packet(&mut self, tag: RelayTag, is_waiting: bool, packet: &[u8], now: Time) {
+        let Some(p) = self.peers.get_mut(&tag) else { return };
         let Some(l) = (if is_waiting { &mut p.waiting } else { &mut p.link }) else { return };
-        let Ok(received) = l.session.open(packet, now) else {
-            if !is_waiting && l.session.is_closed(now) {
-                self.lose_peer(i, now);
+        let Some(received) = l.open(packet, now) else {
+            if !is_waiting && l.is_closed(now) {
+                self.lose_peer(tag, now);
             }
             return;
         };
@@ -414,81 +468,109 @@ impl Core {
             if !p.adopt(link, now, &mut self.outgoing) {
                 return;
             }
+            self.on_link_changed(tag, now);
         }
+        let Some(p) = self.peers.get_mut(&tag) else { return };
         match received.event {
             Event::Data(data) if p.messages.take(1, now) => {
                 if let Ok(Some(msg)) = Message::decode(&data) {
-                    self.on_peer_message(i, msg, now);
+                    self.on_link_message(tag, msg, now);
                 }
             }
             Event::Closed(code) => match p.waiting.take_if(|_| code == close::REPLACED) {
                 Some(next) => drop(p.adopt(next, now, &mut self.outgoing)),
-                None => self.lose_peer(i, now),
+                None => self.lose_peer(tag, now),
             },
             _ => {}
         }
-        if let Some(l) = &mut self.peers[i].link {
+        if let Some(l) = self.peers.get_mut(&tag).and_then(|p| p.link.as_mut()) {
             l.flush(now, &mut self.outgoing);
         }
     }
 
-    fn sequence(&self, group: &Group) -> u64 {
+    /// A message from the other end of a session.
+    fn on_link_message(&mut self, tag: RelayTag, msg: Message, now: Time) {
+        match msg {
+            Message::Pong { nonce } => {
+                let Some(p) = self.peers.get_mut(&tag) else { return };
+                let interval = if p.is_in_mesh() { MEASURE_INTERVAL } else { PING_INTERVAL };
+                let Some(l) = &mut p.link else { return };
+                let is_new = l.quality().is_none();
+                l.on_pong(nonce, interval, now);
+                if is_new {
+                    self.on_link_changed(tag, now);
+                }
+            }
+            Message::Routed { ahead, behind, message } => {
+                self.on_routed(tag, (ahead, behind), message, now);
+            }
+            Message::Report { plan, links } => self.on_report(tag, plan, &links, now),
+            Message::Plan { id, index, count, data } => {
+                self.on_plan_part(tag, id, (index, count, data), now);
+            }
+            msg => self.on_peer_message(tag, &Back::Link(tag), msg, now),
+        }
+    }
+
+    pub(super) fn sequence(&self, group: &Group) -> u64 {
         let revoked = self.groups.get(group).and_then(|g| g.revoked.as_ref());
         revoked.map_or(0, |r| r.sequence)
     }
 
-    fn on_peer_message(&mut self, i: usize, msg: Message, now: Time) {
+    /// A message from another relay, which may have come through others.
+    pub(super) fn on_peer_message(&mut self, tag: RelayTag, back: &Back, msg: Message, now: Time) {
+        let Some(p) = self.peers.get_mut(&tag) else { return };
         let answer = match msg {
             Message::Ping { nonce, .. } => Message::Pong { nonce },
-            Message::Pong { nonce } => {
-                let p = &mut self.peers[i];
-                if let Some(l) = p.link.as_mut().filter(|l| l.nonce == nonce && l.pings > 0) {
-                    p.round_trip_time = Some(now.saturating_sub(l.asked));
-                    (l.pings, l.next_ping) = (0, l.asked + PING_INTERVAL);
-                }
-                return;
-            }
             Message::Ask { group } => {
-                let sequence = self.sequence(&group);
-                match self.peers[i].shares.iter_mut().find(|s| s.group == group) {
+                let answer = match p.shares.iter_mut().find(|s| s.group == group) {
                     Some(s) => {
                         if s.refused {
                             s.due = now;
                         }
-                        Message::Shares { group, sequence }
+                        Message::Shares { group, sequence: self.sequence(&group) }
                     }
                     None => Message::Refuses { group },
-                }
+                };
+                self.peers_due = Time::ZERO;
+                answer
             }
             Message::Shares { group, sequence } => {
                 let ours = self.sequence(&group);
-                let p = &mut self.peers[i];
+                let Some(p) = self.peers.get_mut(&tag) else { return };
                 let Some(s) = p.shares.iter_mut().find(|s| s.group == group) else { return };
                 if s.refused {
                     info!(peer = %p.settings.name, %group, "the other relay shares this group now");
                 }
                 (s.theirs, s.refused) = (Some(sequence), false);
                 s.due = if sequence < ours { now } else { now + ASK_ANYWAY };
+                self.peers_due = Time::ZERO;
                 return;
             }
             Message::Refuses { group } => {
-                let p = &mut self.peers[i];
+                let is_in_mesh = p.is_in_mesh();
                 let Some(s) = p.shares.iter_mut().find(|s| s.group == group) else { return };
                 if !s.refused {
                     let peer = &p.settings.name;
-                    warn!(%peer, %group, "the other relay is not configured to share this group");
+                    match is_in_mesh {
+                        // Not every relay of a mesh has to have every network.
+                        true => debug!(%peer, %group, "the other relay does not have this group"),
+                        false => {
+                            warn!(%peer, %group, "the other relay is not configured to share this group");
+                        }
+                    }
                 }
                 (s.theirs, s.refused, s.due) = (None, true, now + ASK_ANYWAY);
                 return;
             }
             Message::List { network, sequence, index, count, data } => {
-                match self.on_peer_list(i, network, sequence, (index, count, data), now) {
+                match self.on_peer_list(tag, network, sequence, (index, count, data), now) {
                     Some(answer) => answer,
                     None => return,
                 }
             }
             Message::Lookup { request, group, node } => {
-                if !self.peers[i].shares(&group) {
+                if !p.shares(&group) {
                     Message::Refuses { group }
                 } else {
                     // Only nodes that are here. Questions do not travel further.
@@ -498,17 +580,17 @@ impl Core {
             }
             Message::Found { request, address } => {
                 // It can only speak for its own addresses.
-                let tag = self.peers[i].tag;
                 let address = address.filter(|a| a.relay() == tag);
-                return self.on_found(i, request, address, now);
+                return self.on_found(tag, request, address, now);
             }
+            _ => return,
         };
-        self.peers[i].send(&answer, now, &mut self.outgoing);
+        self.answer_peer(back, &answer, now);
     }
 
     fn on_peer_list(
         &mut self,
-        i: usize,
+        tag: RelayTag,
         network: NetworkId,
         sequence: u64,
         (index, count, data): (u8, u8, Vec<u8>),
@@ -516,7 +598,7 @@ impl Core {
     ) -> Option<Message> {
         let group = Group::Network(network);
         let ours = self.sequence(&group);
-        let s = self.peers[i].shares.iter_mut().find(|s| s.group == group)?;
+        let s = self.peers.get_mut(&tag)?.shares.iter_mut().find(|s| s.group == group)?;
         if ours >= sequence {
             return Some(Message::Shares { group, sequence: ours });
         }
@@ -534,7 +616,7 @@ impl Core {
 
     /// There is a newer list, which others should get at once.
     pub(super) fn tell_peers(&mut self, group: &Group, sequence: u64, now: Time) {
-        let shares = self.peers.iter_mut().flat_map(|p| &mut p.shares);
+        let shares = self.peers.values_mut().flat_map(|p| &mut p.shares);
         for s in shares.filter(|s| s.group == *group) {
             if s.theirs.is_some_and(|theirs| theirs < sequence) {
                 s.due = now;
@@ -543,15 +625,34 @@ impl Core {
         self.peers_due = Time::ZERO;
     }
 
-    /// A packet from another relay for a node that is connected here.
+    /// A packet from another relay, for a node that is connected here or elsewhere.
     pub(super) fn on_forwarded(&mut self, from: &Remote, f: &Forwarded<'_>, now: Time) {
-        let Some((i, group, to)) = self.end_of(from, f, now) else {
-            self.misdirected += 1;
-            return;
+        let mut all = self.peers.iter();
+        let hop = all.find(|(_, p)| p.sends_from(from, now)).map(|(tag, _)| *tag);
+        let is_done = hop.is_some_and(|hop| match f.inner.destination.relay() == self.tag {
+            true => self.deliver(hop, f, now),
+            false => self.pass_on(hop, f, now),
+        });
+        self.misdirected += u64::from(!is_done);
+    }
+
+    /// Returns whether the packet was allowed.
+    fn deliver(&mut self, hop: RelayTag, f: &Forwarded<'_>, now: Time) -> bool {
+        let source = f.inner.source.relay();
+        let Some((target, to)) = self.find(&f.inner.destination) else { return false };
+        let Some(group) = self.registrations.get(&target).map(|r| r.group) else { return false };
+        let may_send = |p: &Peer| p.shares(&group);
+        let is_valid = f.route.is_empty()
+            && group.tag() == f.group
+            && self.peers.get(&source).is_some_and(may_send)
+            && (source == hop || self.is_in_mesh(&source) && self.is_in_mesh(&hop));
+        let (Some(g), Some(p)) = (self.groups.get_mut(&group), self.peers.get_mut(&hop)) else {
+            return false;
         };
-        let Some(g) = self.groups.get_mut(&group) else { return };
+        if !is_valid {
+            return false;
+        }
         let len = Relayed::OVERHEAD + f.inner.packet.len();
-        let p = &mut self.peers[i];
         // The limit of the node counts where it is connected.
         let group = (&group, &mut g.bucket);
         let packet = Packet { node: None, group, peer: Some(&mut p.incoming) };
@@ -563,31 +664,18 @@ impl Core {
             }
             Err(reached) => g.usage.over_limit[reached as usize].add(len),
         }
-    }
-
-    fn end_of(
-        &self,
-        from: &Remote,
-        f: &Forwarded<'_>,
-        now: Time,
-    ) -> Option<(usize, Group, Remote)> {
-        let i = self.peers.iter().position(|p| p.sends_from(from, now))?;
-        let p = &self.peers[i];
-        let (target, to) = self.find(&f.inner.destination)?;
-        let group = self.registrations.get(&target)?.group;
-        let is_valid = f.route.is_empty()
-            && f.inner.source.relay() == p.tag
-            && group.tag() == f.group
-            && p.shares(&group);
-        is_valid.then_some((i, group, to))
+        true
     }
 
     pub(super) fn on_peer_timers(&mut self, now: Time) {
         if now < self.peers_due {
             return;
         }
-        for i in 0..self.peers.len() {
-            let had_link = self.peers[i].link.is_some();
+        let is_dead = |p: &Peer| p.link.as_ref().is_some_and(|l| l.is_dead(now));
+        let dead: Vec<_> = self.peers.iter().filter(|(_, p)| is_dead(p)).map(|(t, _)| *t).collect();
+        dead.into_iter().for_each(|tag| self.lose_peer(tag, now));
+        let mut messages = Vec::new();
+        for (tag, p) in &mut self.peers {
             let groups = &self.groups;
             let newest = |group: &Group| {
                 let g = groups.get(group).and_then(|g| Some((g.revoked.as_ref()?, &g.signed)));
@@ -597,19 +685,20 @@ impl Core {
                 let parts = Message::list(*id, list.sequence, signed);
                 (list.sequence, parts.unwrap_or_default())
             };
-            self.peers[i].on_timers(newest, &mut self.outgoing, &mut self.tasks, now);
-            if had_link && self.peers[i].link.is_none() {
-                self.lose_peer(i, now);
-            }
+            let (new, tasks) = p.on_timers(newest, now, &mut self.outgoing);
+            messages.extend(new.into_iter().map(|m| (*tag, m)));
+            self.tasks.extend(tasks);
         }
-        self.peers_due = self.peers.iter().map(Peer::next_wakeup).fold(Time::MAX, Time::min);
+        messages.into_iter().for_each(|(tag, m)| self.send_to_peer(tag, &m, now));
+        self.on_route_timers(now);
+        self.on_mesh_timers(now);
+        let all = self.peers.values().map(Peer::next_wakeup);
+        self.peers_due = all.fold(self.next_mesh_wakeup(), Time::min);
     }
 
     pub(super) fn leave_peers(&mut self, now: Time) {
-        for p in &mut self.peers {
-            for l in [p.link.take(), p.waiting.take()].into_iter().flatten() {
-                l.close(close::SHUTTING_DOWN, now, &mut self.outgoing);
-            }
+        for p in self.peers.values_mut() {
+            p.close(close::SHUTTING_DOWN, now, &mut self.outgoing);
         }
     }
 }

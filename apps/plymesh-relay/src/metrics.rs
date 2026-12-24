@@ -6,13 +6,14 @@ use std::fmt::{Display, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
+use plymesh_proto::Time;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, warn};
 
-use crate::core::{Core, Count};
+use crate::core::{Core, Count, LinkState};
 
 const MAX_REQUEST: usize = 8192;
 const MAX_CONNECTIONS: usize = 8;
@@ -51,7 +52,7 @@ impl Page {
     }
 }
 
-pub fn render(core: &Core, transport: &Transport) -> String {
+pub fn render(core: &Core, transport: &Transport, now: Time) -> String {
     let mut page = Page(String::new());
     let p = &mut page;
     p.describe("info", "gauge", "Version of the program.");
@@ -111,18 +112,19 @@ pub fn render(core: &Core, transport: &Transport) -> String {
         }
     }
     peers(core, p);
+    mesh(core, p, now);
     page.0
 }
 
 /// Connections to other relays.
 fn peers(core: &Core, p: &mut Page) {
-    let peers: Vec<_> = core.peers().collect();
+    let peers = core.peers();
     if peers.is_empty() {
         return;
     }
-    p.describe("peer_up", "gauge", "Whether this relay is connected to the other one.");
+    p.describe("peer_up", "gauge", "Whether packets can get to the other relay.");
     for peer in &peers {
-        p.value("peer_up", &[("peer", &peer.name)], u8::from(peer.remote.is_some()));
+        p.value("peer_up", &[("peer", &peer.name)], u8::from(peer.is_up));
     }
     let help = "Time for an answer from the other relay.";
     p.describe("peer_round_trip_seconds", "gauge", help);
@@ -147,6 +149,62 @@ fn peers(core: &Core, p: &mut Page) {
                     [("peer", &peer.name), ("direction", &direction)];
                 p.value(&name, &labels, of(&count));
             }
+        }
+    }
+}
+
+/// Relays that pass on packets for each other.
+fn mesh(core: &Core, p: &mut Page, now: Time) {
+    if let Some(transit) = core.transit() {
+        let help = "Relays that packets for the other relay pass on their way.";
+        p.describe("peer_route", "gauge", help);
+        for peer in core.peers() {
+            if let Some(between) = &peer.between {
+                let labels: [(&str, &dyn Display); 2] =
+                    [("peer", &peer.name), ("through", &between.join(","))];
+                p.value("peer_route", &labels, between.len());
+            }
+        }
+        let help = "What this relay passes on between others at most, or 0 for no limit.";
+        p.single("transit_limit_bytes_per_second", "gauge", help, transit.rate);
+        let parts: [Part; 2] = [("packets", |c| c.packets), ("bytes", |c| c.bytes)];
+        for (unit, of) in parts {
+            let name = format!("transit_{unit}_total");
+            p.single(&name, "counter", "Passed on between other relays.", of(&transit.passed));
+            let name = format!("transit_over_limit_{unit}_total");
+            let help = "Dropped between other relays because of a limit.";
+            p.single(&name, "counter", help, of(&transit.over_limit));
+        }
+    }
+    let Some(c) = core.controller() else { return };
+    let name = |i: usize| c.relays()[i].name.as_str();
+    p.describe("mesh_relay_up", "gauge", "Whether the relay reports to this controller.");
+    for (relay, is_up) in c.seen(now) {
+        p.value("mesh_relay_up", &[("relay", &relay.name)], u8::from(is_up));
+    }
+    let links = c.links(now);
+    let mut values = |metric: &str, help: &str, of: &dyn Fn(&LinkState) -> Option<f64>| {
+        p.describe(metric, "gauge", help);
+        for l in &links {
+            let labels: [(&str, &dyn Display); 2] =
+                [("from", &name(l.between.0)), ("to", &name(l.between.1))];
+            of(l).into_iter().for_each(|value| p.value(metric, &labels, value));
+        }
+    };
+    let help = "Whether the two relays are connected.";
+    values("mesh_link_up", help, &|l| Some(f64::from(u8::from(l.is_up))));
+    let help = "Time for an answer between the two relays.";
+    values("mesh_link_round_trip_seconds", help, &|l| Some(f64::from(l.quality?.micros) / 1e6));
+    let help = "Part of the packets that get lost on the way there and back.";
+    values("mesh_link_loss_ratio", help, &|l| Some(f64::from(l.quality?.loss) / 1e4));
+    let help = "Relays between the two. The first route is used, the second one if that fails.";
+    p.describe("mesh_route", "gauge", help);
+    for ((from, to), routes) in c.routes() {
+        for (between, kind) in routes.iter().zip(["main", "backup"]) {
+            let through = between.iter().map(|i| name(*i)).collect::<Vec<_>>().join(",");
+            let labels: [(&str, &dyn Display); 4] =
+                [("from", &name(from)), ("to", &name(to)), ("kind", &kind), ("through", &through)];
+            p.value("mesh_route", &labels, between.len());
         }
     }
 }

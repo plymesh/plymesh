@@ -18,7 +18,7 @@ use plymesh::{
     Access, ConnectError, Connection, Endpoint, Line, MAX_DATAGRAM, Policy, Protection, Proxy,
     Refusal, RelayAddr, Route, SecretKey, StreamError, Tier,
 };
-use server::{Relay, TempDir};
+use server::{Relay, TempDir, free_port};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{sleep, timeout};
@@ -339,7 +339,7 @@ async fn at_different_relays(relays: [&Relay; 2]) -> ([Endpoint; 2], [Connection
     let ba = ends[1].accept().await.unwrap();
     for (connection, relay) in [&ab, &ba].into_iter().zip(relays) {
         assert_eq!(connection.route(), Route::Relay(relay.id));
-        assert!(connection.paths()[0].through_two_relays);
+        assert!(connection.paths()[0].through_several_relays);
     }
     (ends, [ab, ba])
 }
@@ -377,6 +377,44 @@ async fn connections_survive_restarts_of_relays_that_are_connected() {
         sleep(Duration::from_millis(500)).await;
         relays[i] = Relay::start_at(&dirs[i], relays[i].addr, &settings[i]);
         timeout(LIMIT, transferring).await.unwrap().unwrap();
+    }
+}
+
+/// Four relays in a square, and a controller that has no nodes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mesh_connects_nodes_at_relays_that_are_not_connected() {
+    let dirs = [(); 5].map(|()| TempDir::new());
+    let ids = dirs.each_ref().map(Relay::id_in);
+    let addrs = [(); 5].map(|()| free_port());
+    let of = |i: usize| format!("{}@{}", ids[i], addrs[i]);
+    let relay = |i| format!("[[controller.relay]]\nname = 'r{i}'\naddress = '{}'\n", of(i));
+    let link = |(a, b)| format!("[[controller.link]]\nbetween = ['r{a}', 'r{b}']\n");
+    let links = [(0, 1), (1, 2), (2, 3), (3, 0)].map(link).concat();
+    let controller = format!("[controller]\n{}{links}", (0..4).map(relay).collect::<String>());
+    let member = format!("{NO_LIMIT}\n[mesh]\ncontroller = '{}'\naccess = true", of(4));
+    let start = |i: usize| {
+        let more = if i == 4 { &controller } else { &member };
+        Relay::start_at(&dirs[i], addrs[i], more)
+    };
+    let mut relays = [0, 1, 2, 3, 4].map(start);
+    let (_ends, [ab, ba]) = at_different_relays([&relays[0], &relays[2]]).await;
+    tokio::join!(transfer(&ab, &ba, 20_000_000), transfer(&ba, &ab, 20_000_000));
+    let hello = vec![7; MAX_DATAGRAM];
+    ab.send_datagram(&hello).unwrap();
+    assert_eq!(timeout(LIMIT, ba.read_datagram()).await.unwrap().unwrap(), hello);
+
+    // Each of the two in between can fail, even while the controller is away.
+    relays[4].stop();
+    for i in [1, 3] {
+        let (ab, ba) = (ab.clone(), ba.clone());
+        let transferring = tokio::spawn(async move { transfer(&ab, &ba, 60_000_000).await });
+        sleep(Duration::from_millis(100)).await;
+        relays[i].stop();
+        assert!(!transferring.is_finished());
+        timeout(LIMIT, transferring).await.unwrap().unwrap();
+        relays[i] = start(i);
+        // Until the others are connected with it again, which they try from time to time.
+        sleep(Duration::from_secs(5)).await;
     }
 }
 
@@ -432,7 +470,9 @@ async fn the_own_relay_helps_to_reach_nodes_at_others() {
     let ab = timeout(LIMIT, a.connect(b.addr(), PROTOCOL)).await.unwrap().unwrap();
     let ba = b.accept().await.unwrap();
     transfer(&ab, &ba, 1_000_000).await;
-    assert!(ab.paths().iter().any(|p| p.route == Route::Relay(first.id) && p.through_two_relays));
+    assert!(
+        ab.paths().iter().any(|p| p.route == Route::Relay(first.id) && p.through_several_relays)
+    );
 }
 
 /// Run with `cargo test --release -- --ignored --nocapture large`.

@@ -1,7 +1,7 @@
 //! Runs a relay on real sockets.
 #![allow(dead_code)]
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::{env, fs, process, thread};
@@ -33,6 +33,13 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// An address that is free now. Better than [`ANY_PORT`] if others have to know it before.
+pub fn free_port() -> SocketAddr {
+    let is_free = |addr: &SocketAddr| UdpSocket::bind(addr).is_ok();
+    let next = || TcpListener::bind(ANY_PORT).unwrap().local_addr().unwrap();
+    std::iter::repeat_with(next).find(is_free).unwrap()
 }
 
 pub fn config(dir: &Path, listen: SocketAddr, more: &str) -> String {

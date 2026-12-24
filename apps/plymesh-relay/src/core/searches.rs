@@ -28,7 +28,7 @@ enum State {
     Asking {
         again: Time,
         /// Relays that have not answered yet.
-        open: Vec<usize>,
+        open: Vec<RelayTag>,
         /// Sessions of nodes, with their request.
         waiting: Vec<(u64, u32)>,
     },
@@ -110,15 +110,18 @@ impl Core {
         if self.peers.is_empty() || !may_ask || self.searches.all.len() >= MAX_SEARCHES {
             return found(None);
         }
-        let open: Vec<_> =
-            (0..self.peers.len()).filter(|i| self.peers[*i].can_find(&key.0, now)).collect();
+        let open: Vec<_> = self
+            .peers
+            .iter_mut()
+            .filter_map(|(t, p)| p.can_find(&key.0, now).then_some(*t))
+            .collect();
         if open.is_empty() {
             return found(None);
         }
         let number = self.searches.last.wrapping_add(1);
         self.searches.last = number;
         let question = Message::Lookup { request: number, group: key.0, node: key.1 };
-        open.iter().for_each(|i| self.peers[*i].send(&question, now, &mut self.outgoing));
+        open.iter().for_each(|tag| self.send_to_peer(*tag, &question, now));
         let state = State::Asking { again: now + ASK_AGAIN, open, waiting: vec![(id, request)] };
         self.searches.all.insert(number, Search { key, state, until: now + TIMEOUT });
         self.searches.keys.insert(key, number);
@@ -129,7 +132,7 @@ impl Core {
     /// Another relay has answered.
     pub(super) fn on_found(
         &mut self,
-        peer: usize,
+        peer: RelayTag,
         number: u32,
         address: Option<RelayAddress>,
         now: Time,
@@ -158,7 +161,7 @@ impl Core {
             return;
         }
         self.searches.due = None;
-        let mut late = Vec::new();
+        let (mut late, mut questions) = (Vec::new(), Vec::new());
         for (number, s) in &mut self.searches.all {
             let State::Asking { again, open, .. } = &mut s.state else { continue };
             if now >= s.until {
@@ -168,13 +171,12 @@ impl Core {
             if now >= *again {
                 *again = now + ASK_AGAIN;
                 let question = Message::Lookup { request: *number, group: s.key.0, node: s.key.1 };
-                for i in open {
-                    self.peers[*i].send(&question, now, &mut self.outgoing);
-                }
+                questions.extend(open.iter().map(|tag| (*tag, question.clone())));
             }
             let next = (*again).min(s.until);
             self.searches.due = Some(self.searches.due.map_or(next, |due| due.min(next)));
         }
+        questions.into_iter().for_each(|(tag, q)| self.send_to_peer(tag, &q, now));
         late.into_iter().for_each(|number| self.finish(number, None, now));
     }
 

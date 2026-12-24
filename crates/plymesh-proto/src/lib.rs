@@ -18,6 +18,7 @@
 //! | [`websocket`] | A stream carrier that looks like HTTPS |
 //! | [`control`] | Messages to and from relays, and candidate addresses |
 //! | [`peering`] | Messages between relays |
+//! | [`mesh`] | Plans for many relays that work together |
 //!
 //! The protocol has not been independently audited.
 
@@ -35,6 +36,7 @@ pub mod handshake;
 pub mod identity;
 pub mod listener;
 pub mod membership;
+pub mod mesh;
 mod packet;
 pub mod peering;
 pub mod proxy;

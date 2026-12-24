@@ -686,7 +686,7 @@ fn at_two_relays(seed: u64, direct: bool) -> (World, [usize; 2]) {
 fn forwarded(w: &World, (node, id): (usize, ConnectionId)) -> Vec<bool> {
     let paths = w.nodes[node].paths(id);
     let relayed = paths.iter().filter(|p| relay_of_path(p).is_some());
-    relayed.map(|p| p.through_two_relays).collect()
+    relayed.map(|p| p.through_several_relays).collect()
 }
 
 #[test]

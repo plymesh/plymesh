@@ -45,6 +45,32 @@ listen = ["0.0.0.0:443", "[::]:443"]
 # access = false
 # rate_mbit = 0
 
+# 多个中继组成网状：数据可以经过中间的中继，线路变差或中断时自动改走别的路。
+# 每个成员都要有这一节，用来接收调度器的安排。本机的所有 [[network]] 会自动与其他成员互通。
+# access 表示 [access] 中的节点也互通。调度器就在本中继上时，不写 controller。
+# [mesh]
+# controller = "pm1…@gz.example.com:443"
+# access = false
+
+# 调度器，整个网状里只有一个中继有这一节。它决定哪些中继互相连接，以及数据走哪条路。
+# 调度器停止时，其他中继按最后一次的安排继续工作。
+# [controller]
+# 所有成员。调度器自己也转发时，要把自己列进来，并写上 [mesh]。
+# 其他中继连不到的成员，用 id 代替 address。transit_mbit 是它为其他中继转发的速率，0 表示不限。
+# [[controller.relay]]
+# name = "gz"
+# address = "pm1…@gz.example.com:443"
+# transit_mbit = 0
+# [[controller.relay]]
+# name = "hk"
+# address = "pm1…@hk.example.com:443"
+# 只连接列出的这些中继。一条都不写时，所有中继两两连接。
+# cost 是额外的代价，单位毫秒，用来少走某条线路，例如按流量收费的。
+# [[controller.link]]
+# between = ["gz", "hk"]
+# rate_mbit = 0
+# cost = 0
+
 [limits]
 # 整个中继同时在线的节点数。
 # max_nodes = 4096

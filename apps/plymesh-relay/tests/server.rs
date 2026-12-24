@@ -22,7 +22,7 @@ use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
-use server::{ANY_PORT, Relay, TempDir, config};
+use server::{ANY_PORT, Relay, TempDir, config, free_port};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -242,6 +242,67 @@ fn metrics_tell_what_passes_between_relays() {
     wait_for(&first, "packets_total{peer=\"gz\",direction=\"received", "0");
     drop(second);
     wait_for(&first, "up{peer=\"gz", "0");
+}
+
+#[test]
+fn metrics_show_the_state_of_a_mesh() {
+    let dirs = [(); 3].map(|()| TempDir::new());
+    let ids = dirs.each_ref().map(Relay::id_in);
+    let addrs = [(); 3].map(|()| free_port());
+    let relay = |i: usize| {
+        let (id, addr) = (ids[i], addrs[i]);
+        format!("[[controller.relay]]\nname = 'r{i}'\naddress = '{id}@{addr}'\n")
+    };
+    let link = |between| format!("[[controller.link]]\nbetween = {between}\n");
+    let controller = (0..3).map(relay).collect::<String>();
+    let controller = controller + &link("['r0', 'r1']") + &link("['r1', 'r2']");
+    let metrics = "access = true\n[metrics]\nlisten = '127.0.0.1:0'\n";
+    let member = format!("[mesh]\ncontroller = '{}@{}'\n{metrics}", ids[0], addrs[0]);
+    let first = Relay::start_at(&dirs[0], addrs[0], &format!("[mesh]\n{metrics}{controller}"));
+    let others = [1, 2].map(|i| Relay::start_at(&dirs[i], addrs[i], &member));
+    let get = |r: &Relay| ask_for_metrics(r.metrics.unwrap(), b"GET /metrics HTTP/1.1\r\n\r\n");
+    let wait_for = |relay: &Relay, lines: &[&str]| {
+        for line in lines {
+            let line = format!("plymesh_relay_{line}");
+            let started = Instant::now();
+            while !get(relay).lines().any(|l| l == line) {
+                assert!(started.elapsed() < LIMIT, "{line} is not in\n{}", get(relay));
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    let state = [
+        "peer_up{peer=\"r2\"} 1",
+        "peer_route{peer=\"r1\",through=\"\"} 0",
+        "peer_route{peer=\"r2\",through=\"r1\"} 1",
+        "transit_limit_bytes_per_second 0",
+        "mesh_relay_up{relay=\"r0\"} 1",
+        "mesh_relay_up{relay=\"r2\"} 1",
+        "mesh_link_up{from=\"r0\",to=\"r1\"} 1",
+        "mesh_link_up{from=\"r1\",to=\"r2\"} 1",
+        "mesh_link_loss_ratio{from=\"r1\",to=\"r2\"} 0",
+        "mesh_route{from=\"r0\",to=\"r2\",kind=\"main\",through=\"r1\"} 1",
+    ];
+    wait_for(&first, &state);
+    assert!(!get(&others[0]).contains("relay_mesh_"));
+    let mut a = Node::udp(key(), first.id, first.addr);
+    let mut b = Node::udp(key(), others[1].id, others[1].addr);
+    let (at_a, at_b) = (a.token(), b.token());
+    a.relay(at_a, at_b, &[0; 1200]);
+    b.run("receiving", |c| !c.relayed.is_empty());
+    let bytes = 1200 + plymesh_proto::Relayed::OVERHEAD;
+    let passed = [format!("transit_bytes_total {bytes}"), "transit_packets_total 1".into()];
+    wait_for(&others[0], &passed.each_ref().map(String::as_str));
+    wait_for(&first, &["transit_packets_total 0"]);
+    // Its plan is on disk now.
+    let [middle, last] = others;
+    drop((first, last));
+    wait_for(&middle, &["peer_up{peer=\"r0\"} 0", "peer_up{peer=\"r2\"} 0"]);
+    drop(middle);
+    let middle = Relay::start_at(&dirs[1], addrs[1], &member);
+    let last = Relay::start_at(&dirs[2], addrs[2], &member);
+    wait_for(&middle, &["peer_up{peer=\"r2\"} 1"]);
+    drop(last);
 }
 
 #[test]

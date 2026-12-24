@@ -5,6 +5,7 @@ use crate::carrier::Framing;
 use crate::control::{Candidates, FromRelay, ToRelay};
 use crate::identity::{NodeId, SecretKey};
 use crate::membership::{Member, NetworkId, RevocationList, claimed_network};
+use crate::mesh::Plan;
 use crate::packet::{DataHeader, Forwarded, HandshakePacket, Relayed, Reset};
 use crate::peering::Message;
 use crate::websocket::{self, Request, Side};
@@ -30,6 +31,9 @@ pub fn parsers(data: &[u8]) {
     }
     if let Ok(Some(m)) = Message::decode(data) {
         assert_eq!(m.encode().unwrap(), data);
+    }
+    if let Ok(p) = Plan::decode(data) {
+        assert_eq!(p.encode().unwrap(), data);
     }
     // A signature cannot be guessed, but everything before it must hold up.
     if let Ok(network) = claimed_network(data) {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use plymesh_proto::carrier::{Framing, Remote};
 use plymesh_proto::listener::Limits;
-use plymesh_proto::{MAX_DATAGRAM, Time};
+use plymesh_proto::{MAX_DATAGRAM, RelayTag, Time};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
@@ -52,7 +52,7 @@ enum Input {
     Packet(u64, Vec<u8>),
     Disconnected(u64),
     /// The addresses of another relay.
-    Resolved(usize, Vec<Target>),
+    Resolved(RelayTag, Vec<Target>),
 }
 
 struct Connection {
@@ -246,7 +246,7 @@ impl Server {
                 Some(question) = asked.recv() => {
                     let connections = self.connections.len();
                     let transport = Transport { connections, congested: self.congested };
-                    let _ = question.send(metrics::render(&self.core, &transport));
+                    let _ = question.send(metrics::render(&self.core, &transport, self.now()));
                 }
                 _ = cleanup.tick() => self.close_unused(),
                 () = sleep_until(wakeup) => {}
@@ -431,6 +431,11 @@ impl Server {
                 // all interfaces.
                 Remote::Relayed { .. } | Remote::UdpFrom { .. } => {}
             }
+        }
+        if let Some(plan) = self.core.take_plan()
+            && let Err(error) = self.state.save_plan(&plan)
+        {
+            error!(%error, "could not save the plan of the mesh");
         }
         for list in self.core.take_revocation_lists() {
             if let Err(error) = self.state.save(&list) {
