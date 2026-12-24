@@ -12,12 +12,20 @@ pub(super) struct Line {
     pub loss: f64,
     /// Nothing gets through during this time after the start.
     pub down: Option<(Duration, Duration)>,
+    /// Nothing waits. What exceeds the rate is dropped, except for so much at once.
+    pub burst: Option<f64>,
 }
 
 /// The queue takes what is sent in this time.
 pub(super) fn line(mbit: f64, queue: Duration) -> Line {
     let rate = mbit * 1e6 / 8.0;
-    Line { rate, queue: rate * queue.as_secs_f64(), loss: 0.0, down: None }
+    Line { rate, queue: rate * queue.as_secs_f64(), loss: 0.0, down: None, burst: None }
+}
+
+/// Like a relay with a limit.
+pub(super) fn limiter(mbit: f64) -> Line {
+    let line = line(mbit, Duration::ZERO);
+    Line { burst: Some(line.rate / 4.0), ..line }
 }
 
 /// The link a path leads over, and its round trip time.
@@ -71,6 +79,8 @@ pub(super) struct World {
     pub on_way: BinaryHeap<Reverse<Travelling>>,
     pub timers: Vec<[Option<Time>; 2]>,
     pub from: Time,
+    /// Packets that did not fit into a queue or a limit.
+    pub dropped: u64,
 }
 
 /// The application sends the beginning of this again and again.
@@ -123,6 +133,7 @@ impl World {
             on_way: BinaryHeap::new(),
             timers: Vec::new(),
             from: START,
+            dropped: 0,
         }
     }
 
@@ -234,13 +245,20 @@ impl World {
         let mut at = self.now;
         // Acknowledgements only meet the delay and the loss.
         if end == 0 {
+            let unused = Duration::from_secs_f64(line.burst.unwrap_or(0.0) / line.rate);
             let busy = &mut self.busy_until[l];
-            *busy = (*busy).max(self.now);
-            if (*busy - self.now).as_secs_f64() * line.rate > line.queue {
+            *busy = (*busy).max(self.now - unused);
+            let time = Duration::from_secs_f64(packet.len() as f64 / line.rate);
+            let is_full = match line.burst {
+                Some(_) => *busy + time > self.now,
+                None => (*busy - self.now).as_secs_f64() * line.rate > line.queue,
+            };
+            if is_full {
+                self.dropped += 1;
                 return;
             }
-            *busy += Duration::from_secs_f64(packet.len() as f64 / line.rate);
-            at = *busy;
+            *busy += time;
+            at = at.max(*busy);
             if self.now >= self.from {
                 self.flows[i].used[path] += packet.len() as u64;
             }

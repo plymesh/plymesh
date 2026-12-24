@@ -227,6 +227,9 @@ pub struct Relayed<'a> {
 }
 
 impl<'a> Relayed<'a> {
+    /// Bytes that are added to the packet.
+    pub const OVERHEAD: usize = 1 + 8 + 8;
+
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         if self.packet.is_empty() || self.packet.len() > MAX_PACKET {
             return Err(Error::TooLarge);

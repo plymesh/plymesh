@@ -106,7 +106,7 @@ pub enum Route {
 }
 
 /// One of the ways to a node, and how well it works.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct PathInfo {
     pub route: Route,
@@ -116,6 +116,9 @@ pub struct PathInfo {
     /// Packets are sent here now. Others are kept in case this one fails.
     pub in_use: bool,
     pub round_trip_time: Duration,
+    /// How many megabits per second the relay lets this node send, with all connections
+    /// together. `None` if there is no limit, or the relay does not tell.
+    pub max_mbit: Option<f64>,
     /// Packets that this node expected an answer to, and how many of them got lost.
     pub sent_packets: u64,
     pub lost_packets: u64,
@@ -583,6 +586,9 @@ impl Engine {
                     self.update_candidates(now);
                 }
                 Change::Offline => {}
+                Change::Limited { local, limit } => {
+                    self.relay_nodes.set_limit(relay, local, limit);
+                }
                 Change::Observed => self.update_candidates(now),
                 Change::Refused => self.end_refused(now),
                 Change::Found { node, local, peer } => {
@@ -1025,6 +1031,7 @@ impl Engine {
                 interface: nic.map(|n| n.name.clone()),
                 in_use: p.in_use,
                 round_trip_time: p.round_trip_time,
+                max_mbit: self.relay_nodes.limit(&p.remote).map(|rate| rate * 8e-6),
                 sent_packets: p.sent_packets,
                 lost_packets: p.lost_packets,
             })

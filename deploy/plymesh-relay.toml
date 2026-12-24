@@ -15,10 +15,10 @@ listen = ["0.0.0.0:443", "[::]:443"]
 
 # 不属于任何网络的节点。它们之间可以互相访问。
 [access]
-# 用 `plymesh-relay token` 生成，每个 16 到 256 字节。
-# tokens = ["…"]
-# 允许不带令牌的节点。
-# nodes = ["pm1…"]
+# 用 `plymesh-relay token` 生成，每个 16 到 256 字节。可以限制用它接入的每个节点的发送速率：
+# tokens = ["…", { token = "…", rate_mbit = 4 }]
+# 允许不带令牌的节点。可以限制它的发送速率，在各个网络中也有效：
+# nodes = ["pm1…", { id = "pm1…", rate_mbit = 50 }]
 # 允许任何人使用。
 # public = false
 # 同时在线的节点数。
@@ -27,15 +27,19 @@ listen = ["0.0.0.0:443", "[::]:443"]
 # rate_mbit = 0
 
 # 允许持有该网络成员证明的节点。可以有多个，网络之间互相隔离。
+# node_rate_mbit 是其中每个节点的发送速率，默认与 [limits] 中的相同。
 # [[network]]
 # id = "pn1…"
 # max_nodes = 256
 # rate_mbit = 0
+# node_rate_mbit = 100
 
 [limits]
 # 整个中继同时在线的节点数。
 # max_nodes = 4096
-# 每个节点的发送速率，单位 Mbit/s，0 表示不限。
+# 整个中继合计的转发速率，单位 Mbit/s，0 表示不限。
+# total_rate_mbit = 0
+# 每个节点的发送速率，单位 Mbit/s，0 表示不限。令牌、节点或网络另有设置时以那里的为准。
 # node_rate_mbit = 100
 
 [log]

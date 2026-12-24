@@ -20,7 +20,8 @@ use std::time::Duration;
 use plymesh_proto::attempt::Attempt;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{
-    self, Candidate, Document, FromRelay, Refusal, ToRelay, Transport, close, padding_for, split,
+    self, Candidate, Document, FromRelay, Limit, Refusal, ToRelay, Transport, close, feature,
+    padding_for, split,
 };
 use plymesh_proto::handshake::{Config, Purpose};
 use plymesh_proto::identity::{NodeId, SecretKey};
@@ -94,6 +95,11 @@ pub enum Change {
     /// The relay sees this node at another address than before.
     Observed,
     Refused,
+    /// How much this node may send from one of its addresses.
+    Limited {
+        local: RelayAddress,
+        limit: Limit,
+    },
     /// A node that was looked up is connected to the relay.
     Found {
         node: NodeId,
@@ -272,7 +278,8 @@ impl Relay {
         });
         Ok(Self {
             node,
-            config: Config::new(key, Purpose::Relay, control::RELAY_PROTOCOL)?,
+            config: Config::new(key, Purpose::Relay, control::RELAY_PROTOCOL)?
+                .with_params(&[feature::LIMITS])?,
             nics,
             scouts: true,
             registrations: registrations.collect(),
@@ -710,10 +717,13 @@ impl Relay {
     fn on_message(&mut self, msg: FromRelay, now: Time) {
         let State::Online(o) = &mut self.state else { return };
         match msg {
-            FromRelay::Registered { request, address, observed, .. } => {
+            FromRelay::Registered { request, address, observed, limit, .. } => {
                 let waiting = |r: &&mut Registration| r.request == request && r.due.is_some();
                 let Some(r) = self.registrations.iter_mut().find(waiting) else { return };
                 (r.due, r.address, r.refused) = (None, Some(address), None);
+                // Earlier versions do not tell.
+                let limit = limit.unwrap_or(Limit { rate: 0, is_shared: false });
+                self.changes.push_back(Change::Limited { local: address, limit });
                 self.failures = 0;
                 o.observed = Some(observed);
                 if !o.announced {

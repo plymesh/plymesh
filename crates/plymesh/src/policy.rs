@@ -1,6 +1,5 @@
 //! Which paths the application's data takes.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,8 +11,13 @@ use plymesh_proto::identity::NodeId;
 
 use crate::nics::{Nics, in_network};
 
+mod budget;
+mod relays;
 #[cfg(feature = "toml")]
 mod text;
+
+use budget::Budget;
+pub use relays::Relays;
 
 /// Lines that need no definition.
 const BUILT_IN: [&str; 3] = ["direct", "relay", "all"];
@@ -319,24 +323,6 @@ impl fmt::Display for InvalidPolicy {
 
 impl std::error::Error for InvalidPolicy {}
 
-/// The nodes that relays are, by their numbers.
-#[derive(Debug, Default)]
-pub struct Relays(Mutex<BTreeMap<u64, NodeId>>);
-
-impl Relays {
-    pub fn add(&self, relay: u64, node: NodeId) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(relay, node);
-    }
-
-    pub fn remove(&self, relay: u64) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&relay);
-    }
-
-    fn get(&self, relay: u64) -> Option<NodeId> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).get(&relay).copied()
-    }
-}
-
 /// A set of lines.
 pub type LineSet = u64;
 
@@ -535,53 +521,26 @@ impl Rules {
 
     /// When a packet may be sent on a path that belongs to these lines, if there is a limit.
     /// Nobody else gets this time.
-    pub fn reserve(&self, lines: LineSet, size: usize, now: Time) -> Option<Time> {
-        self.budgets(lines).map(|b| lock(b).reserve(size, now)).max()
+    pub fn reserve(&self, to: (&Remote, LineSet), size: usize, now: Time) -> Option<Time> {
+        let lines = self.budgets(to.1).map(|b| lock(b).reserve(size, now)).max();
+        lines.max(self.relays.reserve(to.0, size, now))
     }
 
     /// More, or less, was sent than reserved.
-    pub fn correct(&self, lines: LineSet, bytes: i64, now: Time) {
-        self.budgets(lines).for_each(|b| lock(b).correct(bytes, now));
+    pub fn correct(&self, to: (&Remote, LineSet), bytes: i64, now: Time) {
+        self.budgets(to.1).for_each(|b| lock(b).correct(bytes, now));
+        self.relays.correct(to.0, bytes, now);
     }
 
     /// Bytes per second that may be sent on a path that belongs to these lines.
-    pub fn limit(&self, lines: LineSet) -> f64 {
-        self.budgets(lines).map(|b| lock(b).rate).fold(f64::INFINITY, f64::min)
+    pub fn limit(&self, to: (&Remote, LineSet)) -> f64 {
+        let relay = self.relays.limit(to.0).unwrap_or(f64::INFINITY);
+        self.budgets(to.1).map(|b| lock(b).rate).fold(relay, f64::min)
     }
 }
 
 fn lock(budget: &Mutex<Budget>) -> std::sync::MutexGuard<'_, Budget> {
     budget.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Shares a rate between connections. Each gets the next free time, one after the other.
-#[derive(Debug)]
-struct Budget {
-    rate: f64,
-    next: Time,
-}
-
-/// What was not used can be made up for later, for example because a timer was late.
-const CREDIT: Duration = Duration::from_millis(20);
-
-impl Budget {
-    fn new(rate: f64) -> Self {
-        Self { rate, next: Time::ZERO }
-    }
-
-    fn reserve(&mut self, size: usize, now: Time) -> Time {
-        let at = self.next.max(now.saturating_sub(CREDIT));
-        self.next = at + Duration::from_secs_f64(size as f64 / self.rate);
-        at
-    }
-
-    fn correct(&mut self, bytes: i64, now: Time) {
-        let time = Duration::from_secs_f64(bytes.unsigned_abs() as f64 / self.rate);
-        self.next = match bytes < 0 {
-            true => self.next.saturating_sub(time),
-            false => self.next.max(now.saturating_sub(CREDIT)) + time,
-        };
-    }
 }
 
 #[cfg(test)]
@@ -720,12 +679,13 @@ mod tests {
     fn a_budget_is_shared_and_kept() {
         let rules = Policy::new().line("x", Line::any().max_mbit(8.0)).line("y", Line::any());
         let rules = Rules::new(&rules, Arc::default()).unwrap();
-        let (x, y) = (1 << 3, 1 << 4);
+        let to = remote("10.0.0.1:1");
+        let [x, y, both] = [1 << 3, 1 << 4, 3 << 3].map(|lines| (&to, lines));
         assert_eq!(rules.reserve(y, 1000, MS), None);
-        assert_eq!((rules.limit(x | y), rules.limit(y)), (1e6, f64::INFINITY));
+        assert_eq!((rules.limit(both), rules.limit(y)), (1e6, f64::INFINITY));
         // One packet each millisecond, after what is made up for.
         let start = 1000 * MS;
-        let times: Vec<_> = (0..40).map(|_| rules.reserve(x | y, 1000, start).unwrap()).collect();
+        let times: Vec<_> = (0..40).map(|_| rules.reserve(both, 1000, start).unwrap()).collect();
         assert_eq!((times[0], times[20], times[39]), (980 * MS, start, 1019 * MS));
         // Nothing else fits before.
         rules.correct(x, 5000, start);

@@ -35,10 +35,16 @@ impl Drop for TempDir {
 }
 
 pub fn config(dir: &Path, listen: SocketAddr, more: &str) -> String {
+    config_with_tokens(dir, listen, "", more)
+}
+
+/// `tokens` come in addition to the usual one.
+fn config_with_tokens(dir: &Path, listen: SocketAddr, tokens: &str, more: &str) -> String {
     let token = str::from_utf8(TOKEN).unwrap();
     let path = dir.join("config.toml");
     let text = format!(
-        "state_dir = 'state'\nlisten = ['{listen}']\n[access]\ntokens = ['{token}']\n{more}"
+        "state_dir = 'state'\nlisten = ['{listen}']\n[access]\ntokens = ['{token}', {tokens}]\n\
+         {more}"
     );
     fs::write(&path, text).unwrap();
     path.to_str().unwrap().to_owned()
@@ -57,8 +63,16 @@ impl Relay {
         Self::start_at(dir, ANY_PORT, more)
     }
 
+    pub fn start_with_tokens(dir: &TempDir, tokens: &str) -> Self {
+        Self::run(&config_with_tokens(&dir.0, ANY_PORT, tokens, ""))
+    }
+
     pub fn start_at(dir: &TempDir, listen: SocketAddr, more: &str) -> Self {
-        let config = Config::load(config(&dir.0, listen, more).as_ref()).unwrap();
+        Self::run(&config(&dir.0, listen, more))
+    }
+
+    fn run(config: &str) -> Self {
+        let config = Config::load(config.as_ref()).unwrap();
         let (stop, stopped) = oneshot::channel();
         let (started, addr) = std::sync::mpsc::channel();
         let key_file = config.state_dir.join("relay.key");

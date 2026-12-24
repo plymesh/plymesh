@@ -344,7 +344,7 @@ impl Lookup for Known {
 | `Congestion::Bbr`（默认） | 按实际送达的速度发送。线路丢包时仍然快，排队也少 |
 | `Congestion::Cubic` | 与多数 TCP 一样，一丢包就减速。丢包 1% 的线路上往往只有几 Mbit/s |
 
-`Connection::stats()` 返回往返时间、丢包等数据，`route()` 返回当前经过的中继或地址，`paths()` 返回所有可用的路径。
+`Connection::stats()` 返回往返时间、丢包等数据，`route()` 返回当前经过的中继或地址，`paths()` 返回所有可用的路径，其中 `max_mbit` 是中继允许本节点发送的速率。节点会自动按它控制发送，因此经中继的速度不会超过它。
 
 ## 示例
 

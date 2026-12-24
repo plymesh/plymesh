@@ -4,8 +4,9 @@ use super::multipath::*;
 use super::*;
 use crate::nics::Nics;
 use crate::policy::{Line as PolicyLine, Policy, Relays, Rules, Tier};
-use plymesh_proto::RelayAddress;
+use plymesh_proto::control::Limit;
 use plymesh_proto::identity::NodeId;
+use plymesh_proto::{MAX_PACKET, RelayAddress, Relayed};
 use std::collections::HashSet;
 use std::net::IpAddr;
 
@@ -367,6 +368,43 @@ fn a_relay_can_be_used_together_with_direct_paths() {
     let relay = Policy::new().tiers([Tier::fastest(["relay"])]);
     let u = used(&mut with_relay(App::Bulk, &relay), 1500 * MS, 3 * SECOND);
     assert!(u[0] < 0.05 && u[1] > 7.0, "{u:?}");
+}
+
+/// What arrives with a direct path and a relay that passes on 4 Mbit/s, and how many packets
+/// were dropped while it was measured.
+fn with_limited_relay(mbit: f64, tells: bool, policy: &Policy, app: App) -> (f64, u64) {
+    let mut w = World::new(&[line(mbit, 50 * MS), limiter(4.0)], 1);
+    let relays = Arc::new(Relays::default());
+    relays.add(7, NodeId::from_bytes([1; 32]));
+    if tells {
+        // The simulation does not count what is added for the relay.
+        let rate = (500_000.0 * (1.0 + Relayed::OVERHEAD as f64 / MAX_PACKET as f64)) as u64;
+        relays.set_limit(7, RelayAddress(1), Limit { rate, is_shared: true });
+    }
+    w.add_at(&[address(0), relayed()], &ways(&[20, 60]), app, Settings::default(), SECOND);
+    w.flows[0].ends[0].set_policy(Arc::new(Rules::new(policy, relays).unwrap()), START);
+    w.rates(3 * SECOND, 3 * SECOND);
+    let before = w.dropped;
+    (w.rates(3 * SECOND, 23 * SECOND)[0], w.dropped - before)
+}
+
+#[test]
+fn a_relay_with_a_limit_does_no_harm() {
+    let with =
+        |lines: &[&str]| Policy::new().traffic("bulk", [Tier::aggregate(lines.iter().copied())]);
+    for mbit in [3.0, 10.0, 50.0] {
+        let (alone, _) = with_limited_relay(mbit, true, &with(&["direct"]), App::Bulk);
+        for tells in [false, true] {
+            let all = with(&["direct", "relay"]);
+            let (together, dropped) = with_limited_relay(mbit, tells, &all, App::Bulk);
+            assert!(together > alone + 3.0, "{mbit} {tells}: {together} {alone}");
+            // Nodes that know the limit keep to it.
+            assert!(!tells || dropped == 0 || mbit < 50.0, "{mbit}: {dropped}");
+        }
+    }
+    let relay = with(&["relay"]);
+    let (rate, dropped) = with_limited_relay(50.0, true, &relay, App::Bulk);
+    assert!((3.6..4.0).contains(&rate) && dropped == 0, "{rate} {dropped}");
 }
 
 #[test]

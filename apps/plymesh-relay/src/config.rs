@@ -1,6 +1,7 @@
 //! The configuration file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::{fmt, fs, io};
@@ -9,6 +10,7 @@ use plymesh_proto::control::MAX_TOKEN;
 use plymesh_proto::identity::NodeId;
 use plymesh_proto::membership::NetworkId;
 use serde::Deserialize;
+use toml::Value;
 
 use crate::core::{GroupLimits, Settings, hash_token};
 
@@ -49,9 +51,10 @@ struct File {
 #[serde(deny_unknown_fields, default)]
 struct Access {
     public: bool,
-    nodes: Vec<String>,
-    /// Of any type, because the error for a wrong one would contain the value.
-    tokens: toml::Value,
+    /// These are lists of text or tables, see [`with_rates`].
+    nodes: Value,
+    /// The error for one of the wrong type would contain the value.
+    tokens: Value,
     max_nodes: usize,
     rate_mbit: u64,
 }
@@ -60,8 +63,8 @@ impl Default for Access {
     fn default() -> Self {
         Self {
             public: false,
-            nodes: Vec::new(),
-            tokens: toml::Value::Array(Vec::new()),
+            nodes: Value::Array(Vec::new()),
+            tokens: Value::Array(Vec::new()),
             max_nodes: default_max_nodes(),
             rate_mbit: 0,
         }
@@ -76,6 +79,7 @@ struct Network {
     max_nodes: usize,
     #[serde(default)]
     rate_mbit: u64,
+    node_rate_mbit: Option<u64>,
 }
 
 fn default_max_nodes() -> usize {
@@ -86,12 +90,13 @@ fn default_max_nodes() -> usize {
 #[serde(deny_unknown_fields, default)]
 struct Limits {
     max_nodes: usize,
+    total_rate_mbit: u64,
     node_rate_mbit: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_nodes: 4096, node_rate_mbit: 100 }
+        Self { max_nodes: 4096, total_rate_mbit: 0, node_rate_mbit: 100 }
     }
 }
 
@@ -136,8 +141,54 @@ fn invalid<T>(message: impl Into<String>) -> Result<T, Invalid> {
     Err(Invalid(message.into()))
 }
 
-fn limits(nodes: usize, rate_mbit: u64) -> GroupLimits {
-    GroupLimits { nodes, rate: rate_mbit.saturating_mul(MBIT) }
+fn rate(mbit: u64) -> u64 {
+    mbit.saturating_mul(MBIT)
+}
+
+/// Reads a list where each entry is either text or a table with the text and a rate. `f`
+/// returns nothing if the text is wrong, which only gets into error messages if it is not
+/// secret.
+fn with_rates<T: Eq + Hash>(
+    list: &Value,
+    key: &str,
+    is_secret: bool,
+    f: impl Fn(&str) -> Result<T, String>,
+) -> Result<HashMap<T, Option<u64>>, Invalid> {
+    let mut out = HashMap::new();
+    let Some(list) = list.as_array() else {
+        return invalid(format!("access.{key}s must be a list"));
+    };
+    for (i, entry) in list.iter().enumerate() {
+        let error = |what: String| invalid(format!("access.{key}s: entry {} {what}", i + 1));
+        let name = if key == "node" { "id" } else { key };
+        let (text, mbit) = match entry {
+            Value::Table(t) => {
+                if let Some(k) = t.keys().find(|k| *k != name && *k != "rate_mbit") {
+                    let shown = if is_secret { String::new() } else { format!(" {k:?}") };
+                    return error(format!("has an unknown field{shown}"));
+                }
+                let mbit = match t.get("rate_mbit").map(|r| r.as_integer().map(u64::try_from)) {
+                    None => None,
+                    Some(Some(Ok(mbit))) => Some(mbit),
+                    Some(_) => return error("needs a whole number for rate_mbit".into()),
+                };
+                (t.get(name), mbit)
+            }
+            other => (Some(other), None),
+        };
+        let Some(text) = text.and_then(Value::as_str) else {
+            return error(format!("must be text, or a table with {name} and rate_mbit"));
+        };
+        let value = match f(text) {
+            Ok(value) => value,
+            Err(problem) => return error(problem),
+        };
+        let limit = mbit.map(rate);
+        if out.insert(value, limit).is_some_and(|old| old != limit) {
+            return error("is there already with another rate".into());
+        }
+    }
+    Ok(out)
 }
 
 pub fn default_listen() -> [SocketAddr; 2] {
@@ -173,36 +224,26 @@ impl Config {
                 return invalid("listen needs one IPv4 address, one IPv6 address or both");
             }
         }
-        let mut nodes = HashSet::new();
-        for id in &file.access.nodes {
-            let Ok(id) = id.parse::<NodeId>() else {
-                return invalid(format!("access.nodes: {id:?} is not a node ID"));
-            };
-            nodes.insert(id);
-        }
-        let mut tokens = HashSet::new();
-        let Some(list) = file.access.tokens.as_array() else {
-            return invalid("access.tokens must be a list");
-        };
-        for (i, token) in list.iter().enumerate() {
-            match token.as_str() {
-                Some(t) if (MIN_TOKEN..=MAX_TOKEN).contains(&t.len()) => {
-                    tokens.insert(hash_token(t.as_bytes()));
-                }
-                _ => {
-                    return invalid(format!(
-                        "access.tokens: entry {} must be text of {MIN_TOKEN} to {MAX_TOKEN} bytes",
-                        i + 1
-                    ));
-                }
+        let nodes = with_rates(&file.access.nodes, "node", false, |id| {
+            id.parse::<NodeId>().map_err(|_| format!("is {id:?}, which is not a node ID"))
+        })?;
+        let tokens = with_rates(&file.access.tokens, "token", true, |t| {
+            match (MIN_TOKEN..=MAX_TOKEN).contains(&t.len()) {
+                true => Ok(hash_token(t.as_bytes())),
+                false => Err(format!("must have {MIN_TOKEN} to {MAX_TOKEN} bytes")),
             }
-        }
+        })?;
         let mut networks = HashMap::new();
         for n in &file.networks {
             let Ok(id) = n.id.parse::<NetworkId>() else {
                 return invalid(format!("network: {:?} is not a network ID", n.id));
             };
-            if networks.insert(id, limits(n.max_nodes, n.rate_mbit)).is_some() {
+            let limits = GroupLimits {
+                nodes: n.max_nodes,
+                rate: rate(n.rate_mbit),
+                node_rate: n.node_rate_mbit.map(rate),
+            };
+            if networks.insert(id, limits).is_some() {
                 return invalid(format!("network: {id} is listed twice"));
             }
         }
@@ -214,9 +255,14 @@ impl Config {
                 public: file.access.public,
                 nodes,
                 tokens,
-                access: limits(file.access.max_nodes, file.access.rate_mbit),
+                access: GroupLimits {
+                    nodes: file.access.max_nodes,
+                    rate: rate(file.access.rate_mbit),
+                    node_rate: None,
+                },
                 networks,
-                node_rate: file.limits.node_rate_mbit.saturating_mul(MBIT),
+                node_rate: rate(file.limits.node_rate_mbit),
+                total_rate: rate(file.limits.total_rate_mbit),
                 sessions: file.limits.max_nodes,
             },
             log: file.log,
@@ -231,6 +277,8 @@ mod tests {
 
     use super::*;
 
+    const TOKEN: &str = "0123456789abcdef";
+
     #[test]
     fn nobody_is_allowed_by_default() {
         let c = Config::parse("state_dir = 'x'").unwrap();
@@ -241,8 +289,8 @@ mod tests {
 
     #[test]
     fn reads_everything() {
-        let node = SecretKey::generate().unwrap().node_id();
-        let network = NetworkKey::generate().unwrap().id();
+        let [node, fast, free] = [(); 3].map(|()| SecretKey::generate().unwrap().node_id());
+        let [network, other] = [(); 2].map(|()| NetworkKey::generate().unwrap().id());
         let c = Config::parse(&format!(
             "state_dir = 'x'
             listen = ['127.0.0.1:1', '[::1]:2']
@@ -250,15 +298,24 @@ mod tests {
             certificate = 'c.pem'
             key = 'k.pem'
             [access]
-            nodes = ['{node}']
-            tokens = ['0123456789abcdef']
+            nodes = ['{node}', {{ id = '{fast}', rate_mbit = 200 }}, {{ id = '{free}' }}]
+            tokens = [
+                '0123456789abcdef',
+                '0123456789abcdef',
+                {{ token = 'abcdef0123456789', rate_mbit = 4 }},
+            ]
             max_nodes = 3
             rate_mbit = 8
             [[network]]
             id = '{network}'
             max_nodes = 5
+            [[network]]
+            id = '{other}'
+            rate_mbit = 16
+            node_rate_mbit = 0
             [limits]
             max_nodes = 7
+            total_rate_mbit = 80
             node_rate_mbit = 0
             [log]
             json = true"
@@ -266,11 +323,17 @@ mod tests {
         .unwrap();
         let s = c.settings;
         assert_eq!(c.listen.unwrap().len(), 2);
-        assert_eq!(s.nodes, HashSet::from([node]));
-        assert_eq!(s.tokens, HashSet::from([hash_token(b"0123456789abcdef")]));
-        assert_eq!(s.access, GroupLimits { nodes: 3, rate: 1_000_000 });
-        assert_eq!(s.networks, HashMap::from([(network, GroupLimits { nodes: 5, rate: 0 })]));
-        assert_eq!((s.sessions, s.node_rate), (7, 0));
+        let nodes = [(node, None), (fast, Some(25_000_000)), (free, None)];
+        assert_eq!(s.nodes, HashMap::from(nodes));
+        let tokens = [(b"0123456789abcdef", None), (b"abcdef0123456789", Some(500_000))];
+        assert_eq!(s.tokens, HashMap::from(tokens.map(|(t, rate)| (hash_token(t), rate))));
+        assert_eq!(s.access, GroupLimits { nodes: 3, rate: 1_000_000, node_rate: None });
+        let networks = [
+            (network, GroupLimits { nodes: 5, rate: 0, node_rate: None }),
+            (other, GroupLimits { nodes: 256, rate: 2_000_000, node_rate: Some(0) }),
+        ];
+        assert_eq!(s.networks, HashMap::from(networks));
+        assert_eq!((s.sessions, s.node_rate, s.total_rate), (7, 0, 10_000_000));
         assert_eq!(c.log, Log { filter: "info".into(), json: true });
         assert_eq!(c.tls, Some(Tls { certificate: "c.pem".into(), key: "k.pem".into() }));
     }
@@ -284,7 +347,7 @@ mod tests {
 
         // Everything that is commented out shows the default, except for TLS and access.
         let network = NetworkKey::generate().unwrap().id();
-        let node = SecretKey::generate().unwrap().node_id();
+        let [a, b] = [(); 2].map(|()| SecretKey::generate().unwrap().node_id());
         let all: String = text
             .lines()
             .map(|l| {
@@ -292,8 +355,9 @@ mod tests {
                     .filter(|l| l.contains(" = ") || l.starts_with('['))
                     .unwrap_or(l)
             })
-            .map(|l| l.replace("pn1…", &network.to_string()).replace("pm1…", &node.to_string()))
-            .map(|l| l.replace('…', "0123456789abcdef") + "\n")
+            .map(|l| l.replace("pn1…", &network.to_string()))
+            .map(|l| l.replacen("pm1…", &a.to_string(), 1).replace("pm1…", &b.to_string()))
+            .map(|l| l.replacen('…', TOKEN, 1).replace('…', "another-secret-token") + "\n")
             .collect();
         let expected = format!(
             "state_dir = 'x'
@@ -301,10 +365,11 @@ mod tests {
             certificate = 'cert.pem'
             key = 'key.pem'
             [access]
-            tokens = ['0123456789abcdef']
-            nodes = ['{node}']
+            tokens = ['{TOKEN}', {{ token = 'another-secret-token', rate_mbit = 4 }}]
+            nodes = ['{a}', {{ id = '{b}', rate_mbit = 50 }}]
             [[network]]
-            id = '{network}'"
+            id = '{network}'
+            node_rate_mbit = 100"
         );
         let (all, expected) = (Config::parse(&all).unwrap(), Config::parse(&expected).unwrap());
         assert_eq!(all.settings, expected.settings);
@@ -319,7 +384,24 @@ mod tests {
             ("state_dir = 'x'\nlisten = []", "listen needs"),
             ("state_dir = 'x'\nlisten = ['0.0.0.0:1', '0.0.0.0:2']", "listen needs"),
             ("state_dir = 'x'\n[access]\nnode = []", "line 3: unknown field `node`"),
-            ("state_dir = 'x'\n[access]\nnodes = ['pl1x']", "not a node ID"),
+            ("state_dir = 'x'\n[access]\nnodes = ['pl1x']", "entry 1 is \"pl1x\", which is not"),
+            ("state_dir = 'x'\n[access]\nnodes = 'pl1x'", "access.nodes must be a list"),
+            (
+                "state_dir = 'x'\n[access]\nnodes = [{ i = 1 }]",
+                "entry 1 has an unknown field \"i\"",
+            ),
+            (
+                "state_dir = 'x'\n[access]\nnodes = [{ rate_mbit = 1 }]",
+                "a table with id and rate_mbit",
+            ),
+            ("state_dir = 'x'\n[access]\nnodes = [{ id = 'x', rate_mbit = -1 }]", "a whole number"),
+            (
+                &format!(
+                    "state_dir = 'x'\n[access]\ntokens = ['{TOKEN}', {{ token = '{TOKEN}', \
+                     rate_mbit = 1 }}]"
+                ),
+                "access.tokens: entry 2 is there already with another rate",
+            ),
             (
                 &format!("state_dir = 'x'\n[[network]]\nid = '{id}'\n[[network]]\nid = '{id}'"),
                 "listed twice",
@@ -338,6 +420,12 @@ mod tests {
             "['hunter2hunter2hunter2' 1]", // syntax error
             "'hunter2hunter2hunter2'",     // not a list
             "['hunter2hunter2hunter2'",    // never ends
+            // Each of these is wrong, too.
+            "[{ token = 'hunter2' }]",
+            "[{ hunter2hunter2hunter2 = 1 }]",
+            "[{ token = 'hunter2hunter2hunter2', rate_mbit = 'hunter2' }]",
+            "[{ token = 4815162342 }]",
+            "['hunter2hunter2hunter2', { token = 'hunter2hunter2hunter2', rate_mbit = 1 }]",
         ] {
             let e = Config::parse(&format!("state_dir = 'x'\n[access]\ntokens = {tokens}\n"));
             let e = e.unwrap_err();

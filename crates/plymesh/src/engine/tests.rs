@@ -130,6 +130,8 @@ struct FakeRelay {
     previous: HashMap<Remote, RelayAddress>,
     outgoing: VecDeque<(Remote, Vec<u8>)>,
     refuse: bool,
+    /// What nodes are told. Nothing is dropped.
+    limit: Option<control::Limit>,
     /// Packets for other nodes arrive there.
     passes_on: bool,
     handshakes: usize,
@@ -152,6 +154,7 @@ impl FakeRelay {
             previous: HashMap::new(),
             outgoing: VecDeque::new(),
             refuse: false,
+            limit: None,
             passes_on: true,
             handshakes: 0,
             lookups: 0,
@@ -232,7 +235,8 @@ impl FakeRelay {
                 let c = self.clients.get_mut(&from).unwrap();
                 c.3 = true;
                 let address = relay_address(&c.2);
-                FromRelay::Registered { request, address, observed, revocations: 0 }
+                let limit = self.limit;
+                FromRelay::Registered { request, address, observed, revocations: 0, limit }
             }
             ToRelay::Lookup { request, node, .. } => {
                 self.lookups += 1;

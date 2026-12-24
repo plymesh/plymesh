@@ -19,8 +19,8 @@ use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::fill;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{
-    Access, Assembler, Candidate, Document, FromRelay, RELAY_PROTOCOL, Refusal, ToRelay, Transport,
-    close, padding_for,
+    Access, Assembler, Candidate, Document, FromRelay, Limit, RELAY_PROTOCOL, Refusal, ToRelay,
+    Transport, close, feature, padding_for,
 };
 use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
 use plymesh_proto::identity::{NodeId, SecretKey};
@@ -31,6 +31,7 @@ use plymesh_proto::{Error, RelayAddress, Relayed, Time};
 use tracing::{debug, info};
 
 use crate::bucket::Bucket;
+use crate::limits::Quotas;
 
 /// A session ends if nothing arrives for this long. Nodes ping more often.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -56,6 +57,8 @@ pub struct GroupLimits {
     pub nodes: usize,
     /// Bytes per second, or zero for no limit.
     pub rate: u64,
+    /// The same for each node, instead of [`Settings::node_rate`].
+    pub node_rate: Option<u64>,
 }
 
 /// Who may use the relay, and how much.
@@ -63,14 +66,17 @@ pub struct GroupLimits {
 pub struct Settings {
     /// Whether anyone may register.
     pub public: bool,
-    pub nodes: HashSet<NodeId>,
-    /// SHA-256 of each token.
-    pub tokens: HashSet<[u8; 32]>,
+    /// Some with a limit of their own, wherever they register.
+    pub nodes: HashMap<NodeId, Option<u64>>,
+    /// SHA-256 of each token. Some have a limit for each node that uses them.
+    pub tokens: HashMap<[u8; 32], Option<u64>>,
     /// Limits for all nodes admitted by the three settings above.
     pub access: GroupLimits,
     pub networks: HashMap<NetworkId, GroupLimits>,
     /// Bytes per second that each node may send, or zero for no limit.
     pub node_rate: u64,
+    /// Bytes per second that the relay passes on, or zero for no limit.
+    pub total_rate: u64,
     /// Registered nodes in total.
     pub sessions: usize,
 }
@@ -120,6 +126,7 @@ struct Registration {
     group: Group,
     /// Serial number and expiry of the certificate.
     certificate: Option<(u64, UnixTime)>,
+    limit: Limit,
 }
 
 /// A new network address that a node seems to have.
@@ -141,8 +148,9 @@ struct Client {
     /// Since when it has no registration.
     unregistered: Option<Time>,
     registered: HashSet<RelayAddress>,
-    bucket: Bucket,
     messages: Bucket,
+    /// It understands limits.
+    knows_limits: bool,
     upload: Option<(u32, Document, Assembler)>,
     answers: VecDeque<(u32, FromRelay)>,
 }
@@ -165,6 +173,7 @@ pub struct Core {
     unregistered: BTreeSet<(Time, u64)>,
     registrations: HashMap<RelayAddress, Registration>,
     groups: HashMap<Group, GroupState>,
+    quotas: Quotas,
     resets: Bucket,
     next_sweep: Time,
     outgoing: VecDeque<(Remote, Vec<u8>)>,
@@ -188,6 +197,7 @@ impl Core {
         Ok(Self {
             key,
             groups: groups.collect(),
+            quotas: Quotas::new(settings.total_rate, now),
             settings,
             listener: Listener::new(config, limits, accept)?,
             clients: HashMap::new(),
@@ -257,10 +267,10 @@ impl Core {
             return None;
         }
         let to = self.clients.get(&target.client)?.remote;
-        let group = &mut self.groups.get_mut(&source.group)?.bucket;
-        let node = &mut self.clients.get_mut(sender)?.bucket;
-        // Take from neither if one of them is empty.
-        (node.has(len, now) && group.take(len, now) && node.take(len, now)).then_some(to)
+        let group = self.groups.get_mut(&source.group)?;
+        let limit = (&source.group, &mut group.bucket);
+        self.quotas.take(&source.node, limit, source.limit.is_shared, len, now).ok()?;
+        Some(to)
     }
 
     fn on_accepted(&mut self, a: Accepted, now: Time) {
@@ -276,6 +286,7 @@ impl Core {
             self.remove(oldest, Some(close::BUSY), now);
         }
         let id = session.local_id();
+        let knows_limits = established.params.contains(&feature::LIMITS);
         debug!(%node, %remote, "connected");
         let client = Client {
             session,
@@ -287,8 +298,8 @@ impl Core {
             last_seen: now,
             unregistered: Some(now),
             registered: HashSet::new(),
-            bucket: Bucket::bytes(self.settings.node_rate, now),
             messages: Bucket::new(100.0, 200.0, now),
+            knows_limits,
             upload: None,
             answers: VecDeque::new(),
         };
@@ -335,15 +346,20 @@ impl Core {
             ToRelay::Pong { nonce } => self.on_checked(id, remote, nonce, now),
             ToRelay::Register { request, access } => {
                 if !self.repeat_answer(id, request, now) {
-                    let allowed = self.clients.get(&id).is_some_and(|c| {
-                        self.settings.public
-                            || match &access {
-                                Access::Listed => self.settings.nodes.contains(&c.node),
-                                Access::Token(t) => self.settings.tokens.contains(&hash_token(t)),
-                            }
-                    });
-                    let answer = match allowed {
-                        true => self.register(id, request, Group::Access, None, now),
+                    let Some(c) = self.clients.get(&id) else { return };
+                    let s = &self.settings;
+                    let (is_known, token) = match &access {
+                        Access::Listed => (s.nodes.contains_key(&c.node), None),
+                        Access::Token(t) => {
+                            let token = hash_token(t);
+                            (s.tokens.contains_key(&token), Some(token))
+                        }
+                    };
+                    let answer = match is_known || s.public {
+                        true => {
+                            let limit = s.limit_of(&c.node, &Group::Access, token.as_ref());
+                            self.register(id, request, (Group::Access, limit), None, now)
+                        }
                         false => refused(request, Refusal::NotAllowed),
                     };
                     self.answer(id, request, answer, now);
@@ -403,7 +419,9 @@ impl Core {
         match Member::verify(certificate, &network, &c.node, group.revoked.as_ref(), unix) {
             Ok(m) => {
                 let certificate = Some((m.serial, m.expires()));
-                self.register(id, request, Group::Network(network), certificate, now)
+                let group = Group::Network(network);
+                let limit = self.settings.limit_of(&c.node, &group, None);
+                self.register(id, request, (group, limit), certificate, now)
             }
             Err(e) => {
                 debug!(node = %c.node, %network, error = %e, "certificate refused");
@@ -461,7 +479,7 @@ impl Core {
         &mut self,
         id: u64,
         request: u32,
-        group: Group,
+        (group, limit): (Group, Limit),
         certificate: Option<(u64, UnixTime)>,
         now: Time,
     ) -> FromRelay {
@@ -501,13 +519,16 @@ impl Core {
             self.unregistered.remove(&(since, id));
         }
         let observed = observed(&c.remote);
-        self.registrations.insert(address, Registration { client: id, node, group, certificate });
+        let shown = c.knows_limits.then_some(limit);
+        self.quotas.set(node, group, limit, now);
+        let new = Registration { client: id, node, group, certificate, limit };
+        self.registrations.insert(address, new);
         let mut revocations = 0;
         if let Some(g) = self.groups.get_mut(&group) {
             g.members.insert(address);
             revocations = g.revoked.as_ref().map_or(0, |r| r.sequence);
         }
-        FromRelay::Registered { request, address, observed, revocations }
+        FromRelay::Registered { request, address, observed, revocations, limit: shown }
     }
 
     /// Ends one registration, telling the node why if there is a reason.
@@ -681,6 +702,8 @@ impl Core {
         for id in idle.map(|(id, _)| *id).collect::<Vec<_>>() {
             self.remove(id, Some(close::IDLE), now);
         }
+        let registered: HashSet<_> = self.registrations.values().map(|r| r.node).collect();
+        self.quotas.sweep(|node| registered.contains(node), now);
     }
 
     /// Ends all sessions. The nodes can connect elsewhere at once.

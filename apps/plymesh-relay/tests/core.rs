@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +11,8 @@ use common::{Client, NOW, TOKEN, certificate, key, member};
 use plymesh_proto::attempt::Attempt;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{
-    Access, Document, FromRelay, Refusal, ToRelay, Transport, close, padding_for, split,
+    Access, Document, FromRelay, Limit, Refusal, ToRelay, Transport, close, feature, padding_for,
+    split,
 };
 use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
 use plymesh_proto::identity::{NodeId, SecretKey};
@@ -24,16 +25,17 @@ use plymesh_relay::core::{
 };
 
 const SECOND: Duration = Duration::from_secs(1);
-const UNLIMITED: GroupLimits = GroupLimits { nodes: 100, rate: 0 };
+const UNLIMITED: GroupLimits = GroupLimits { nodes: 100, rate: 0, node_rate: None };
 
 fn settings() -> Settings {
     Settings {
         public: false,
-        nodes: HashSet::new(),
-        tokens: HashSet::from([hash_token(TOKEN)]),
+        nodes: HashMap::new(),
+        tokens: HashMap::from([(hash_token(TOKEN), None)]),
         access: UNLIMITED,
         networks: HashMap::new(),
         node_rate: 0,
+        total_rate: 0,
         sessions: 100,
     }
 }
@@ -218,7 +220,7 @@ fn nodes_exchange_packets_over_udp_and_tcp() {
 fn unknown_nodes_are_refused() {
     let listed = key();
     let open = network();
-    let nodes = HashSet::from([listed.node_id()]);
+    let nodes = HashMap::from([(listed.node_id(), None)]);
     let mut net = Net::new(Settings { nodes, ..with_networks(&[&open]) });
     let a = net.connect(udp(1));
     for access in [Access::Listed, Access::Token(vec![]), Access::Token(b"wrong".to_vec())] {
@@ -814,7 +816,7 @@ fn one_address_cannot_connect_too_often() {
 fn the_number_of_nodes_is_limited() {
     let (red, blue) = (network(), network());
     let mut s = with_networks(&[&red, &blue]);
-    s.networks.insert(red.id(), GroupLimits { nodes: 2, rate: 0 });
+    s.networks.insert(red.id(), GroupLimits { nodes: 2, ..UNLIMITED });
     s.sessions = 4;
     let mut net = Net::new(s);
     let n: Vec<_> = (1..=6).map(|n| net.connect(udp(n))).collect();
@@ -856,7 +858,7 @@ fn throughput(net: &mut Net, from: (usize, RelayAddress), to: (usize, RelayAddre
 fn a_network_at_its_limit_does_not_affect_others() {
     let (red, blue) = (network(), network());
     let mut s = with_networks(&[&red, &blue]);
-    s.networks.insert(red.id(), GroupLimits { nodes: 10, rate: 1_000_000 });
+    s.networks.insert(red.id(), GroupLimits { rate: 1_000_000, ..UNLIMITED });
     let mut net = Net::new(s);
     let [a, b, c, d] = [1, 2, 3, 4].map(|n| net.connect(udp(n)));
     let (at_a, at_b) = (net.admitted(a, &red), net.admitted(b, &red));
@@ -877,10 +879,138 @@ fn a_node_at_its_limit_does_not_affect_others() {
     assert!(net.passes((b, at_b), (c, at_c)));
 }
 
+/// A node and one of its addresses.
+type End = (usize, RelayAddress);
+
+/// What arrives in ten seconds, compared to `rate`.
+fn assert_rate(net: &mut Net, all: &[(End, End)], rate: f64) {
+    let mut bytes = 0;
+    let now = net.now;
+    net.nodes.iter_mut().for_each(|(_, n)| n.send(&ToRelay::Ping { nonce: 0, padding: 0 }, now));
+    for _ in 0..1000 {
+        net.now += Duration::from_millis(10);
+        for (from, to) in all {
+            for _ in 0..(rate / 100.0 / 1000.0) as usize + 1 {
+                net.node(from.0).relay(from.1, to.1, &[0; 1000]);
+            }
+        }
+        net.settle();
+        for (_, n) in &mut net.nodes {
+            bytes += n.relayed.drain(..).map(|r| r.1.len() + Relayed::OVERHEAD).sum::<usize>();
+        }
+    }
+    let share = bytes as f64 / 10.0 / rate;
+    assert!((0.95..1.05).contains(&share), "{share} of {rate}");
+}
+
+/// The most specific limit of a node counts, and those for all together do as well.
+#[test]
+fn limits_apply_alone_and_together() {
+    const MB: u64 = 1_000_000;
+    let red = network();
+    let (fast, slow_token) = (key(), b"a token for guests");
+    let mut s = with_networks(&[&red]);
+    s.networks.insert(red.id(), GroupLimits { node_rate: Some(3 * MB), ..UNLIMITED });
+    s.nodes.insert(fast.node_id(), Some(8 * MB));
+    s.tokens.insert(hash_token(slow_token), Some(MB));
+    s.node_rate = 5 * MB;
+    let run = |s: &Settings, expected: [f64; 5], in_both_groups: f64| {
+        let mut net = Net::new(s.clone());
+        let peers = [net.connect(udp(1)), net.connect(udp(2))];
+        let to = [(peers[0], net.token(peers[0])), (peers[1], net.admitted(peers[1], &red))];
+        let usual = net.connect(udp(3));
+        let guest = net.connect(udp(4));
+        let member = net.connect(udp(5));
+        let special = net.connect_as(fast.clone(), udp(6));
+        let at_guest = net.register(guest, Access::Token(slow_token.to_vec())).unwrap();
+        let all = [
+            ((usual, net.token(usual)), to[0]),
+            ((guest, at_guest), to[0]),
+            ((member, net.admitted(member, &red)), to[1]),
+            ((special, net.token(special)), to[0]),
+            // The same limit in both groups.
+            ((special, net.admitted(special, &red)), to[1]),
+        ];
+        for (pair, rate) in all.iter().zip(expected) {
+            net.wait(SECOND);
+            assert_rate(&mut net, &[*pair], rate * 1e6);
+        }
+        net.wait(SECOND);
+        assert_rate(&mut net, &all[3..], in_both_groups * 1e6);
+        (net, all)
+    };
+    run(&s, [5.0, 1.0, 3.0, 8.0, 8.0], 8.0);
+    // The group and the relay are slower than some of the nodes.
+    s.networks.insert(red.id(), GroupLimits { rate: 2 * MB, node_rate: Some(3 * MB), ..UNLIMITED });
+    s.access.rate = 6 * MB;
+    let (mut net, all) = run(&s, [5.0, 1.0, 2.0, 6.0, 2.0], 8.0);
+    net.wait(SECOND);
+    assert_rate(&mut net, &all[..2], 6e6);
+    s.total_rate = 4 * MB;
+    let (mut net, all) = run(&s, [4.0, 1.0, 2.0, 4.0, 2.0], 4.0);
+    net.wait(SECOND);
+    assert_rate(&mut net, &all, 4e6);
+}
+
+#[test]
+fn connecting_again_does_not_help_against_a_limit() {
+    let red = network();
+    let s = Settings { node_rate: 1_000_000, ..with_networks(&[&red]) };
+    let mut net = Net::new(s);
+    let to = net.connect(udp(1));
+    let (at_to, in_red) = (net.token(to), net.admitted(to, &red));
+    let k = key();
+    let mut arrived = 0;
+    let start = net.now;
+    for n in 0..60 {
+        // Another session at the same time, for another group.
+        for access in [true, false] {
+            net.now += Duration::from_millis(50);
+            let i = net.connect_as(k.clone(), udp(2 + 2 * n + u8::from(access)));
+            let (from, to_addr) = match access {
+                true => (net.token(i), at_to),
+                false => (net.admitted(i, &red), in_red),
+            };
+            for _ in 0..100 {
+                net.node(i).relay(from, to_addr, &[0; 1000]);
+            }
+            net.settle();
+            arrived += net.node(to).relayed.drain(..).count();
+        }
+    }
+    // One megabyte per second, and a quarter of a second's worth at the start.
+    let allowed = (net.now - start).as_millis() as usize + 250;
+    assert!((allowed * 9 / 10..=allowed).contains(&arrived), "{arrived} of {allowed}");
+}
+
+/// Only those that understand it get the message.
+#[test]
+fn nodes_learn_their_limit() {
+    let red = network();
+    let mut s = with_networks(&[&red]);
+    s.node_rate = 7;
+    s.networks.insert(red.id(), GroupLimits { node_rate: Some(0), ..UNLIMITED });
+    let mut net = Net::new(s);
+    let limit = |net: &mut Net, i: usize| match net.node(i).messages.last() {
+        Some(FromRelay::Registered { limit, .. }) => *limit,
+        other => panic!("{other:?}"),
+    };
+    let old = net.connect(udp(1));
+    net.token(old);
+    assert_eq!(limit(&mut net, old), None);
+    let (k, relay) = (key(), net.relay_key.node_id());
+    net.nodes.push((udp(2), Client::with_features(k, relay, &[99, feature::LIMITS], net.now)));
+    net.settle();
+    net.token(1);
+    assert_eq!(limit(&mut net, 1), Some(Limit { rate: 7, is_shared: true }));
+    net.admitted(1, &red);
+    assert_eq!(limit(&mut net, 1), Some(Limit { rate: 0, is_shared: false }));
+}
+
 /// Packets above the limit of a node do not count towards that of its network.
 #[test]
 fn a_node_at_its_limit_leaves_room_for_its_network() {
-    let access = GroupLimits { nodes: 10, rate: 2_000_000 };
+    let access = GroupLimits { rate: 2_000_000, ..UNLIMITED };
     let mut net = Net::new(Settings { node_rate: 1_000_000, access, ..settings() });
     let [a, b, c] = [1, 2, 3].map(|n| net.connect(udp(n)));
     let [at_a, at_b, at_c] = [a, b, c].map(|n| net.token(n));

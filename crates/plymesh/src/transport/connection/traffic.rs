@@ -9,10 +9,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use plymesh_proto::Time;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::identity::NodeId;
 use plymesh_proto::session::{MAX_PAYLOAD, PathId};
+use plymesh_proto::{Relayed, Time};
 
 use super::super::path::Path;
 use super::Connection;
@@ -431,8 +431,9 @@ impl Connection {
     /// When the policy allows the next packet with data on a path, if there is a limit.
     pub(super) fn allowed_at(&mut self, i: usize, now: Time) -> Option<Time> {
         if self.paths[i].slot.is_none() {
-            let lines = self.lines_of(&self.paths[i].remote);
-            self.paths[i].slot = self.selection.rules.reserve(lines, RESERVED, now);
+            let to = &self.paths[i].remote;
+            let slot = self.selection.rules.reserve((to, self.lines_of(to)), RESERVED, now);
+            self.paths[i].slot = slot;
         }
         self.paths[i].slot
     }
@@ -441,19 +442,23 @@ impl Connection {
     pub(super) fn use_slot(&mut self, i: usize, now: Time) {
         if self.paths[i].slot.take().is_some() {
             // Every packet is counted when it is sent.
-            let lines = self.lines_of(&self.paths[i].remote);
-            self.selection.rules.correct(lines, -(RESERVED as i64), now);
+            let to = &self.paths[i].remote;
+            self.selection.rules.correct((to, self.lines_of(to)), -(RESERVED as i64), now);
         }
     }
 
-    /// Counts a packet for the limits of lines.
-    pub(super) fn spend(&self, to: &Remote, bytes: usize, now: Time) {
-        self.selection.rules.correct(self.lines_of(to), bytes as i64, now);
+    /// Counts a packet for the limits of lines and relays.
+    pub(super) fn spend(&self, to: &Remote, mut bytes: usize, now: Time) {
+        if matches!(to, Remote::Relayed { .. }) {
+            bytes += Relayed::OVERHEAD;
+        }
+        self.selection.rules.correct((to, self.lines_of(to)), bytes as i64, now);
     }
 
     /// Bytes per second that a path can take and may take.
     pub(super) fn capacity(&self, i: usize) -> f64 {
-        let limit = self.selection.rules.limit(self.lines_of(&self.paths[i].remote));
+        let to = &self.paths[i].remote;
+        let limit = self.selection.rules.limit((to, self.lines_of(to)));
         self.paths[i].bandwidth().min(limit)
     }
 

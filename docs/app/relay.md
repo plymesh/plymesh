@@ -82,6 +82,38 @@ docker compose run --rm relay token       # 生成访问令牌
 
 前两种和公开方式接入的节点可以互相访问；每个网络只能在内部互通。
 
+## 限速
+
+速率单位为 Mbit/s，`0` 表示不限。限制的是节点发给中继的数据；中继转发时还要发出同样多，因此中继所在线路的上行和下行各需要这么多带宽。
+
+| 限制 | 配置 | 默认 |
+|---|---|---|
+| 整个中继合计 | `[limits] total_rate_mbit` | 不限 |
+| 令牌、白名单和公开方式接入的节点合计 | `[access] rate_mbit` | 不限 |
+| 一个网络合计 | `[[network]] rate_mbit` | 不限 |
+| 每个节点 | `[limits] node_rate_mbit` | 100 |
+| 某个网络中的每个节点 | `[[network]] node_rate_mbit` | 同上一项 |
+| 用某个令牌接入的每个节点 | `tokens = [{ token = "…", rate_mbit = 4 }]` | 同 `[limits] node_rate_mbit` |
+| 指定的节点 | `nodes = [{ id = "pm1…", rate_mbit = 50 }]` | 同 `[limits] node_rate_mbit` |
+
+```toml
+[access]
+rate_mbit = 200
+tokens = [
+    "家里和公司使用的令牌",
+    { token = "访客使用的令牌", rate_mbit = 4 },
+]
+
+[limits]
+total_rate_mbit = 500
+node_rate_mbit = 50
+```
+
+- 单个节点的上限只取最具体的一项：指定的节点、令牌、网络、默认。各项合计上限同时有效。
+- 节点会得知自己的上限并据此控制发送，不会因为超速而丢包。合计上限由多个节点共用，达到时中继丢弃超出的包，节点自行降速。
+- 上限按 `NodeId` 计算，同时建立多个连接不会得到更多。但任何持有令牌的人都可以生成新的 `NodeId`，因此发给不完全信任的人的令牌，应同时设置 `[access] rate_mbit` 和 `max_nodes`。
+- 中继看不到内容，不能按用途限速。节点一方可以用[线路策略](../sdk/getting-started.md#同时使用几条路径)决定哪些数据走中继。
+
 ## 状态目录
 
 `state_dir` 中有：

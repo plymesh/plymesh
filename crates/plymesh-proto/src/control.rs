@@ -27,6 +27,13 @@ pub const PART_SIZE: usize = MAX_PAYLOAD - 8;
 /// Most parts of an upload, enough for the longest revocation list.
 pub const MAX_PARTS: usize = 48;
 
+/// What nodes and relays tell each other in the parameters of the handshake, where each byte
+/// is something that the sender supports. Unknown ones are ignored.
+pub mod feature {
+    /// A node understands [`Limit`](super::Limit)s.
+    pub const LIMITS: u8 = 1;
+}
+
 /// Codes with which a relay closes a session.
 pub mod close {
     pub const SHUTTING_DOWN: u16 = 1;
@@ -86,12 +93,14 @@ impl fmt::Debug for Access {
 pub enum FromRelay {
     /// The node can be reached at `address`. `observed` is where its packets come
     /// from, as seen by the relay. `revocations` is the sequence number of the newest
-    /// revocation list the relay has for this network, or zero.
+    /// revocation list the relay has for this network, or zero. The limit is only for nodes
+    /// with [`feature::LIMITS`].
     Registered {
         request: u32,
         address: RelayAddress,
         observed: Candidate,
         revocations: u64,
+        limit: Option<Limit>,
     },
     /// Answers a lookup, with `None` if the node is not connected.
     Found {
@@ -122,6 +131,15 @@ pub enum FromRelay {
         nonce: u64,
         observed: Candidate,
     },
+}
+
+/// How much a node may send through a relay. The relay drops the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    /// Bytes per second of complete datagrams, or zero for no limit.
+    pub rate: u64,
+    /// This is for all addresses of the node together whose limit is shared.
+    pub is_shared: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +195,7 @@ mod from_relay {
     pub const REMOVED: u8 = 5;
     pub const PING: u8 = 6;
     pub const PONG: u8 = 7;
+    pub const REGISTERED_WITH_LIMIT: u8 = 8;
 }
 
 const CANDIDATES: u8 = 1;
@@ -320,9 +339,14 @@ impl FromRelay {
         use from_relay::*;
         let w = Writer::new();
         match self {
-            FromRelay::Registered { request, address, observed, revocations } => {
-                let w = w.u8(REGISTERED).u32(*request).u64(address.0).u64(*revocations);
-                observed.write(w)
+            FromRelay::Registered { request, address, observed, revocations, limit } => {
+                let kind = if limit.is_some() { REGISTERED_WITH_LIMIT } else { REGISTERED };
+                let w = w.u8(kind).u32(*request).u64(address.0).u64(*revocations);
+                let w = observed.write(w);
+                match limit {
+                    Some(l) => w.u64(l.rate).u8(l.is_shared.into()),
+                    None => w,
+                }
             }
             FromRelay::Found { request, address } => {
                 let w = w.u8(FOUND).u32(*request);
@@ -347,19 +371,20 @@ impl FromRelay {
         use from_relay::*;
         let mut r = Reader::new(buf);
         let msg = match r.u8()? {
-            REGISTERED => FromRelay::Registered {
+            kind @ (REGISTERED | REGISTERED_WITH_LIMIT) => FromRelay::Registered {
                 request: r.u32()?,
                 address: RelayAddress(r.u64()?),
                 revocations: r.u64()?,
                 observed: read_observed(&mut r)?,
+                limit: match kind {
+                    REGISTERED => None,
+                    _ => Some(Limit { rate: r.u64()?, is_shared: read_flag(&mut r)? }),
+                },
             },
             FOUND => {
                 let request = r.u32()?;
-                let address = match r.u8()? {
-                    0 => None,
-                    1 => Some(RelayAddress(r.u64()?)),
-                    _ => return Err(Error::Decode("bad flag")),
-                };
+                let is_found = read_flag(&mut r)?;
+                let address = is_found.then(|| r.u64().map(RelayAddress)).transpose()?;
                 FromRelay::Found { request, address }
             }
             REFUSED => {
@@ -376,6 +401,14 @@ impl FromRelay {
         };
         r.finish()?;
         Ok(Some(msg))
+    }
+}
+
+fn read_flag(r: &mut Reader<'_>) -> Result<bool, Error> {
+    match r.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Decode("bad flag")),
     }
 }
 
@@ -526,8 +559,10 @@ mod tests {
             check(m.clone(), &m.encode().unwrap(), ToRelay::decode);
         }
         let observed = candidate(Transport::Tcp, "[2001:db8::1]:443");
+        let limit = Some(Limit { rate: u64::MAX, is_shared: true });
         for m in [
-            FromRelay::Registered { request: 1, address, observed, revocations: 9 },
+            FromRelay::Registered { request: 1, address, observed, revocations: 9, limit: None },
+            FromRelay::Registered { request: 1, address, observed, revocations: 9, limit },
             FromRelay::Found { request: 2, address: Some(address) },
             FromRelay::Found { request: 2, address: None },
             FromRelay::Refused { request: 3, reason: Refusal::Busy },
@@ -629,12 +664,17 @@ mod tests {
     fn format_is_fixed() {
         let observed = candidate(Transport::Udp, "192.0.2.1:4000");
         let address = RelayAddress(2);
-        let m = FromRelay::Registered { request: 1, address, observed, revocations: 3 };
-        let expected = [
+        let registered =
+            |limit| FromRelay::Registered { request: 1, address, observed, revocations: 3, limit };
+        let mut expected = vec![
             1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 1, 6, 192, 0, 2, 1, 15,
             160,
         ];
-        assert_eq!(m.encode(), expected);
+        assert_eq!(registered(None).encode(), expected);
+        expected[0] = 8;
+        expected.extend([0, 0, 0, 0, 0, 0, 1, 0, 1]);
+        let limit = Limit { rate: 256, is_shared: true };
+        assert_eq!(registered(Some(limit)).encode(), expected);
         let m = ToRelay::Register { request: 1, access: Access::Token(b"ab".to_vec()) };
         assert_eq!(m.encode().unwrap(), [1, 0, 0, 0, 1, 1, 0, 2, b'a', b'b']);
         assert_eq!(format!("{m:?}"), "Register { request: 1, access: Token(..) }");

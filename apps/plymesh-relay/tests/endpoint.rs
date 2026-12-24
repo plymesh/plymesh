@@ -344,6 +344,29 @@ async fn the_limit_of_the_relay_is_used_well() {
     let took = transfer(&ab, &ba, 25_000_000).await;
     let rate = 200.0 / took.as_secs_f64();
     assert!((50.0..130.0).contains(&rate), "{rate} Mbit/s {:?}", ab.stats());
+    assert_eq!(ab.paths()[0].max_mbit, Some(100.0));
+}
+
+/// The node sends no faster, so nothing has to be repeated.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_keep_to_the_limit_of_their_token() {
+    const GUESTS: &str = "a token for guests";
+    let dir = TempDir::new();
+    let relay = Relay::start_with_tokens(&dir, &format!("{{ token = '{GUESTS}', rate_mbit = 8 }}"));
+    let addr = relay_addr(&relay);
+    let guest = endpoint(addr.clone(), Access::Token(GUESTS.into()));
+    let other = endpoint(addr, token());
+    let ab = timeout(LIMIT, guest.connect(other.node_id(), PROTOCOL)).await.unwrap().unwrap();
+    let ba = other.accept().await.unwrap();
+    assert_eq!((ab.paths()[0].max_mbit, ba.paths()[0].max_mbit), (Some(8.0), Some(100.0)));
+    let took = transfer(&ab, &ba, 5_000_000).await;
+    let rate = 40.0 / took.as_secs_f64();
+    assert!((6.0..8.4).contains(&rate), "{rate} Mbit/s");
+    let stats = ab.stats();
+    assert!(stats.lost_packets < 20, "{stats:?}");
+    // The other direction has another limit.
+    let took = transfer(&ba, &ab, 5_000_000).await;
+    assert!(took < Duration::from_secs(2), "{took:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

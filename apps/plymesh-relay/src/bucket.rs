@@ -26,12 +26,30 @@ impl Bucket {
         Self { rate, burst, tokens: burst, updated: now }
     }
 
-    /// Whether `amount` is available. Does not use it up.
-    pub fn has(&mut self, amount: usize, now: Time) -> bool {
+    /// Changes the rate of a bucket for bytes. What was used stays used.
+    pub fn set_rate(&mut self, per_second: u64, now: Time) {
+        self.update(now);
+        let used = if self.rate == 0.0 { 0.0 } else { self.burst - self.tokens };
+        *self = Self::bytes(per_second, now);
+        self.tokens -= used.min(self.burst);
+    }
+
+    fn update(&mut self, now: Time) {
         let elapsed = now.saturating_sub(self.updated).as_secs_f64();
         self.updated = self.updated.max(now);
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
+    }
+
+    /// Whether `amount` is available. Does not use it up.
+    pub fn has(&mut self, amount: usize, now: Time) -> bool {
+        self.update(now);
         self.rate == 0.0 || self.tokens >= amount as f64
+    }
+
+    /// Whether nothing was used lately.
+    pub fn is_full(&mut self, now: Time) -> bool {
+        self.update(now);
+        self.rate == 0.0 || self.tokens >= self.burst
     }
 
     pub fn take(&mut self, amount: usize, now: Time) -> bool {
@@ -67,6 +85,24 @@ mod tests {
         let later = Duration::from_secs(3600);
         let passed = (0..10_000).filter(|_| b.take(1000, later)).count();
         assert_eq!(passed, 250);
+    }
+
+    #[test]
+    fn what_was_used_stays_used_if_the_rate_changes() {
+        let mut b = Bucket::bytes(1_000_000, Time::ZERO);
+        assert!(b.is_full(Time::ZERO) && b.take(100_000, Time::ZERO) && !b.is_full(Time::ZERO));
+        b.set_rate(2_000_000, Time::ZERO);
+        assert!(!b.has(400_001, Time::ZERO) && b.has(400_000, Time::ZERO));
+        b.set_rate(1_000_000, Time::ZERO);
+        assert!(!b.has(150_001, Time::ZERO) && b.has(150_000, Time::ZERO));
+        // Less than what was used.
+        b.set_rate(100_000, Time::ZERO);
+        assert!(!b.has(1, Time::ZERO));
+        assert!(b.is_full(Duration::from_secs(1)));
+        b.set_rate(0, Time::ZERO);
+        assert!(b.take(usize::MAX, Time::ZERO) && b.is_full(Time::ZERO));
+        b.set_rate(1_000_000, Time::ZERO);
+        assert!(b.is_full(Time::ZERO));
     }
 
     #[test]

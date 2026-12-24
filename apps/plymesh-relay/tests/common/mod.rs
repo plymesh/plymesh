@@ -48,8 +48,14 @@ pub struct Client {
 }
 
 impl Client {
+    /// Like the first version, without any features.
     pub fn new(key: Arc<SecretKey>, relay: NodeId, now: Time) -> Self {
+        Self::with_features(key, relay, &[], now)
+    }
+
+    pub fn with_features(key: Arc<SecretKey>, relay: NodeId, features: &[u8], now: Time) -> Self {
         let config = Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL).unwrap();
+        let config = config.with_params(features).unwrap();
         Self {
             key,
             attempt: Attempt::connect(config, relay, now).unwrap(),
