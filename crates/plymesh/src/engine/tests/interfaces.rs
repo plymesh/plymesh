@@ -167,7 +167,7 @@ impl World {
 
     fn interface_in_use(&self, end: End) -> Option<String> {
         let paths = self.nodes[end.0].paths(end.1);
-        assert!(paths[0].in_use && paths[1..].iter().all(|p| !p.in_use));
+        assert!(paths[0].in_use);
         paths[0].interface.clone()
     }
 
@@ -286,6 +286,7 @@ fn an_interface_that_fails_silently_is_left() {
         let card = w.card_in_use(ends[0]);
         let pause = longest_pause(&mut w, ends, |w| w.silence(ends[0].0, card, true));
         assert!(pause < 700 * MS, "{pause:?} {seed}");
+        w.run(SECOND);
         assert_eq!(w.card_in_use(ends[0]), 1 - card);
         // Unused paths that broke are noticed, too, and found again.
         w.run(12 * SECOND);

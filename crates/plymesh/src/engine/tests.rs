@@ -1761,6 +1761,7 @@ fn connections_that_started_directly_can_fall_back() {
     let started = w.now;
     w.transfer(ends[0], ends[1], 1000, |_, _| {});
     assert!(w.now < started + SECOND);
+    w.run(SECOND);
     assert!(!is_direct(&w, ends[0]));
 }
 

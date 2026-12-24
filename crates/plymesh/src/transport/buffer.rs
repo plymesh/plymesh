@@ -71,8 +71,22 @@ impl SendBuffer {
 
     /// Where [`next`](Self::next) would start, if there is anything below `limit`.
     pub fn next_offset(&self, limit: u64) -> Option<u64> {
-        let new = (self.sent < self.end().min(limit)).then_some(self.sent);
-        self.lost.first().map(|r| r.start).or(new)
+        self.lost.first().map(|r| r.start).or(self.next_new_offset(limit))
+    }
+
+    /// The same for data that was never sent.
+    pub fn next_new_offset(&self, limit: u64) -> Option<u64> {
+        (self.sent < self.end().min(limit)).then_some(self.sent)
+    }
+
+    /// Bytes to be sent again.
+    pub fn lost(&self) -> u64 {
+        self.lost.total()
+    }
+
+    /// Bytes to be sent for the first time, below offset `limit`.
+    pub fn unsent(&self, limit: u64) -> u64 {
+        self.end().min(limit).saturating_sub(self.sent)
     }
 
     /// What to send next: lost data first, then new data up to offset `limit`.
@@ -86,6 +100,12 @@ impl SendBuffer {
             self.lost.insert(end..r.end);
             return Some(r.start..end);
         }
+        self.next_new(max_len as usize, limit)
+    }
+
+    /// The same for data that was never sent.
+    pub fn next_new(&mut self, max_len: usize, limit: u64) -> Option<Range<u64>> {
+        let max_len = max_len as u64;
         let end = self.end().min(limit).min(self.sent + max_len);
         (end > self.sent).then(|| {
             let r = self.sent..end;

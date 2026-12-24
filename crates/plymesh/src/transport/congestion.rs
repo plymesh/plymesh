@@ -41,6 +41,10 @@ impl Rtt {
         self.smoothed.unwrap_or(INITIAL_RTT)
     }
 
+    pub fn is_known(&self) -> bool {
+        self.smoothed.is_some()
+    }
+
     /// The shortest one, which does not include waiting behind other packets.
     pub fn min(&self) -> Duration {
         if self.smoothed.is_some() { self.min } else { INITIAL_RTT }
@@ -125,7 +129,33 @@ impl Controller {
         }
     }
 
-    /// Bytes per second.
+    /// Bytes per second that the path can take, as far as is known.
+    pub fn bandwidth(&self, rtt: Duration) -> f64 {
+        let window = self.window() as f64 / rtt.max(GRANULARITY).as_secs_f64();
+        match self {
+            // The window is usually twice as large as necessary. While the application sends
+            // little, only this tells how much would be possible.
+            Self::Bbr(b) if b.bandwidth() > 0.0 => b.bandwidth().max(window / 2.0),
+            _ => window,
+        }
+    }
+
+    /// Whether the first search for the speed of the path is over.
+    pub fn knows_speed(&self) -> bool {
+        match self {
+            Self::Bbr(b) => b.knows_speed(),
+            Self::Cubic(c) => !c.in_slow_start(),
+        }
+    }
+
+    /// Tests soon whether the path can take more, if the algorithm does not always do so.
+    pub fn probe_speed(&mut self) {
+        if let Self::Bbr(b) = self {
+            b.probe_speed();
+        }
+    }
+
+    /// Bytes per second to send at.
     pub fn rate(&self, rtt: Duration) -> f64 {
         match self {
             Self::Bbr(b) => b.rate(),

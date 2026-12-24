@@ -20,6 +20,7 @@ use super::connection::*;
 use super::frame::{Ack, Frame};
 use plymesh_proto::control::{Candidate, Candidates, Transport};
 
+mod multipath;
 mod shared;
 
 const MS: Duration = Duration::from_millis(1);
@@ -1082,6 +1083,7 @@ fn a_direct_path_that_was_not_used_for_long_is_not_trusted() {
     w.delays.remove(&Remote::Udp(way(2)));
     let took = w.transfer(0, 1000);
     assert!(took < 250 * MS, "{took:?}");
+    w.wait(SECOND);
     assert_eq!(w.ends[0].remote(), relayed(1));
 }
 
@@ -1093,10 +1095,11 @@ fn a_path_starts_slowly_after_a_pause() {
     assert!(window > 500_000);
     w.open(1, 5);
     w.announce(1, &[1]);
-    w.wait(SECOND);
+    w.wait(6 * SECOND);
     assert!(w.uses(1));
     w.delays.remove(&Remote::Udp(way(1)));
     w.transfer(0, 1000);
+    w.wait(SECOND);
     assert!(w.ends[0].stats().congestion_window < 50_000);
     // Everything that was lost is counted, whatever happens to the path.
     let lost = w.ends[0].stats().lost_packets;

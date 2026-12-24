@@ -4,16 +4,35 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RangeSet(BTreeMap<u64, u64>);
+pub struct RangeSet {
+    /// Start and end of each.
+    ranges: BTreeMap<u64, u64>,
+    total: u64,
+}
 
 impl RangeSet {
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.ranges.len()
+    }
+
+    /// How many numbers there are in all ranges.
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    fn put(&mut self, start: u64, end: u64) {
+        self.total += end - start;
+        self.ranges.insert(start, end);
+    }
+
+    fn take(&mut self, start: u64, end: u64) {
+        self.total -= end - start;
+        self.ranges.remove(&start);
     }
 
     /// Ranges in ascending order. The next one can be taken from either end.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = Range<u64>> + '_ {
-        self.0.iter().map(|(start, end)| *start..*end)
+        self.ranges.iter().map(|(start, end)| *start..*end)
     }
 
     pub fn first(&self) -> Option<Range<u64>> {
@@ -22,7 +41,7 @@ impl RangeSet {
 
     #[cfg(test)]
     pub fn contains(&self, n: u64) -> bool {
-        self.0.range(..=n).next_back().is_some_and(|(_, end)| n < *end)
+        self.ranges.range(..=n).next_back().is_some_and(|(_, end)| n < *end)
     }
 
     pub fn insert(&mut self, r: Range<u64>) {
@@ -31,35 +50,37 @@ impl RangeSet {
         }
         let (mut start, mut end) = (r.start, r.end);
         // Merge with everything that overlaps or touches.
-        while let Some((s, e)) = self.0.range(..=end).next_back().map(|(s, e)| (*s, *e))
+        while let Some((s, e)) = self.ranges.range(..=end).next_back().map(|(s, e)| (*s, *e))
             && e >= start
         {
-            self.0.remove(&s);
+            self.take(s, e);
             start = start.min(s);
             end = end.max(e);
         }
-        self.0.insert(start, end);
+        self.put(start, end);
     }
 
     pub fn remove(&mut self, r: Range<u64>) {
         if r.is_empty() {
             return;
         }
-        while let Some((s, e)) = self.0.range(..r.end).next_back().map(|(s, e)| (*s, *e))
+        while let Some((s, e)) = self.ranges.range(..r.end).next_back().map(|(s, e)| (*s, *e))
             && e > r.start
         {
-            self.0.remove(&s);
+            self.take(s, e);
             if s < r.start {
-                self.0.insert(s, r.start);
+                self.put(s, r.start);
             }
             if e > r.end {
-                self.0.insert(r.end, e);
+                self.put(r.end, e);
             }
         }
     }
 
     pub fn pop_first(&mut self) -> Option<Range<u64>> {
-        self.0.pop_first().map(|(start, end)| start..end)
+        let first = self.first()?;
+        self.take(first.start, first.end);
+        Some(first)
     }
 }
 
@@ -89,6 +110,7 @@ mod tests {
                     model.retain(|n| !r.contains(n));
                 }
                 assert!(set.iter().flatten().eq(model.iter().copied()));
+                assert_eq!(set.total(), model.len() as u64);
                 assert!((0..70).all(|n| set.contains(n) == model.contains(&n)));
                 // Ranges are never empty and never touch.
                 let ranges: Vec<_> = set.iter().collect();

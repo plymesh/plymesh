@@ -1,0 +1,445 @@
+//! Connections with several paths over links that they may share with others.
+
+use super::*;
+
+#[derive(Debug, Clone, Copy)]
+struct Line {
+    /// Bytes per second.
+    rate: f64,
+    /// Bytes that may wait for being sent.
+    queue: f64,
+    /// Share of the packets that get lost for no reason, in both directions.
+    loss: f64,
+    /// Nothing gets through during this time after the start.
+    down: Option<(Duration, Duration)>,
+}
+
+/// The queue takes what is sent in this time.
+fn line(mbit: f64, queue: Duration) -> Line {
+    let rate = mbit * 1e6 / 8.0;
+    Line { rate, queue: rate * queue.as_secs_f64(), loss: 0.0, down: None }
+}
+
+/// The link a path leads over, and its round trip time.
+type Way = (usize, Duration);
+
+/// Arrival, order, flow, receiver, path, packet.
+type Travelling = (Time, u64, usize, usize, usize, Vec<u8>);
+
+#[derive(Clone, Copy)]
+enum App {
+    /// Sends as much as possible.
+    Bulk,
+    /// Ends after this many bytes.
+    File(u64),
+    /// Sends this many bytes at once, again and again after this time.
+    Messages(u64, Duration),
+}
+
+struct Flow {
+    ends: [Connection; 2],
+    ways: Vec<Way>,
+    app: App,
+    /// When the application begins. The paths are looked for before.
+    start: Time,
+    id: u64,
+    written: u64,
+    read: u64,
+    /// Bytes read in the measured time.
+    measured: u64,
+    /// When the last byte of the file arrived.
+    finished: Option<Time>,
+    latencies: Vec<Duration>,
+    /// Bytes sent on each path in the measured time, by the end with the data.
+    used: Vec<u64>,
+}
+
+struct World {
+    lines: Vec<Line>,
+    busy_until: Vec<Time>,
+    flows: Vec<Flow>,
+    now: Time,
+    rng: Rng,
+    order: u64,
+    on_way: BinaryHeap<Reverse<Travelling>>,
+    timers: Vec<[Option<Time>; 2]>,
+    from: Time,
+}
+
+/// The application sends the beginning of this again and again.
+static CONTENT: [u8; 64 * 1024] = {
+    let mut out = [0; 64 * 1024];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = (i % PERIOD % 251) as u8;
+        i += 1;
+    }
+    out
+};
+/// No multiple of what a packet takes, or of a power of two.
+const PERIOD: usize = 32_003;
+
+fn address(path: usize) -> Remote {
+    Remote::Udp(SocketAddr::from(([10, 0, path as u8, 1], 1)))
+}
+
+impl World {
+    fn new(lines: &[Line], seed: u64) -> Self {
+        Self {
+            lines: lines.to_vec(),
+            busy_until: vec![START; lines.len()],
+            flows: Vec::new(),
+            now: START,
+            rng: Rng(seed),
+            order: 0,
+            on_way: BinaryHeap::new(),
+            timers: Vec::new(),
+            from: START,
+        }
+    }
+
+    fn add(&mut self, ways: &[Way], app: App, settings: Settings, start: Duration) -> usize {
+        let mut ends = pair_at(address(0), [settings; 2]);
+        for path in 1..ways.len() {
+            ends.iter_mut().for_each(|e| e.add_remote(address(path), START));
+        }
+        let id = ends[0].open(W).unwrap();
+        let used = vec![0; ways.len()];
+        let (ways, start) = (ways.to_vec(), START + start);
+        let (written, read, measured, finished) = (0, 0, 0, None);
+        let latencies = Vec::new();
+        self.timers.push([Some(START); 2]);
+        let flow =
+            Flow { ends, ways, app, start, id, written, read, measured, finished, latencies, used };
+        self.flows.push(flow);
+        self.flows.len() - 1
+    }
+
+    /// Writes and reads what is possible. Returns when to write more.
+    fn use_streams(&mut self, i: usize) -> Option<Time> {
+        let f = &mut self.flows[i];
+        let mut again = None;
+        let wanted = match f.app {
+            App::Bulk => u64::MAX,
+            App::File(size) => size,
+            App::Messages(size, every) => {
+                let n = ((self.now - f.start).as_nanos() / every.as_nanos()) as u64 + 1;
+                again = Some(f.start + every * n as u32);
+                n * size
+            }
+        };
+        while f.written < wanted {
+            let from = f.written as usize % PERIOD;
+            let n = (wanted - f.written).min((CONTENT.len() - from) as u64) as usize;
+            let Ok(n) = f.ends[0].write(f.id, &CONTENT[from..from + n], W) else { break };
+            f.written += n as u64;
+        }
+        let mut buf = [0; 32 * 1024];
+        while let Ok(n @ 1..) = f.ends[1].read(f.id, &mut buf, W) {
+            let before = f.read;
+            let from = before as usize % PERIOD;
+            assert!(buf[..n] == CONTENT[from..from + n]);
+            f.read += n as u64;
+            f.measured += if self.now >= self.from { n as u64 } else { 0 };
+            if let App::Messages(size, every) = f.app {
+                for n in before / size..f.read / size {
+                    let sent = f.start + every * n as u32;
+                    if sent >= self.from {
+                        f.latencies.push(self.now - sent);
+                    }
+                }
+            }
+            if matches!(f.app, App::File(size) if size == f.read) {
+                f.finished = Some(self.now);
+            }
+        }
+        again
+    }
+
+    fn send(&mut self, i: usize, end: usize, to: Remote, packet: Vec<u8>) {
+        let path = (0..self.flows[i].ways.len()).find(|p| address(*p) == to).unwrap();
+        let (l, round_trip) = self.flows[i].ways[path];
+        let line = self.lines[l];
+        let since = self.now - START;
+        let mut at = self.now;
+        // Acknowledgements only meet the delay and the loss.
+        if end == 0 {
+            let busy = &mut self.busy_until[l];
+            *busy = (*busy).max(self.now);
+            if (*busy - self.now).as_secs_f64() * line.rate > line.queue {
+                return;
+            }
+            *busy += Duration::from_secs_f64(packet.len() as f64 / line.rate);
+            at = *busy;
+            if self.now >= self.from {
+                self.flows[i].used[path] += packet.len() as u64;
+            }
+        }
+        let lost = (self.rng.below(1 << 32) as f64) < line.loss * (1_u64 << 32) as f64;
+        if lost || line.down.is_some_and(|(from, to)| since >= from && since < to) {
+            return;
+        }
+        self.order += 1;
+        let arrival = at + round_trip / 2;
+        self.on_way.push(Reverse((arrival, self.order, i, 1 - end, path, packet)));
+    }
+
+    /// Continues until this time after the start, or until all files have arrived.
+    fn run(&mut self, until: Duration) {
+        while self.now < START + until {
+            for i in 0..self.flows.len() {
+                for end in 0..2 {
+                    if self.timers[i][end].is_none_or(|at| at > self.now) {
+                        continue;
+                    }
+                    let start = self.flows[i].start;
+                    let again = if self.now < start { Some(start) } else { self.use_streams(i) };
+                    while let Some((to, p)) = self.flows[i].ends[end].poll(self.now, &|_| true) {
+                        self.send(i, end, to, p);
+                    }
+                    let next = self.flows[i].ends[end].next_wakeup(self.now);
+                    let next = next.map(|at| at.max(self.now + MS / 100));
+                    self.timers[i][end] = next.into_iter().chain(again).min();
+                }
+            }
+            let is_file = |f: &Flow| matches!(f.app, App::File(_));
+            if self.flows.iter().any(is_file)
+                && self.flows.iter().all(|f| !is_file(f) || f.finished.is_some())
+            {
+                return;
+            }
+            let arrival = self.on_way.peek().map(|Reverse(e)| e.0);
+            let timers = self.timers.iter().flatten().flatten().copied();
+            self.now = arrival.into_iter().chain(timers).min().unwrap();
+            while let Some(Reverse((at, ..))) = self.on_way.peek()
+                && *at <= self.now
+            {
+                let Reverse((_, _, i, end, path, packet)) = self.on_way.pop().unwrap();
+                self.flows[i].ends[end].receive(address(path), &packet, self.now);
+                self.timers[i][end] = Some(self.now);
+            }
+        }
+    }
+
+    /// Megabits per second of each connection between these times.
+    fn rates(&mut self, from: Duration, to: Duration) -> Vec<f64> {
+        self.from = START + from;
+        self.run(to);
+        let time = (self.now - self.from).as_secs_f64();
+        self.flows.iter().map(|f| f.measured as f64 * 8.0 / 1e6 / time).collect()
+    }
+}
+
+const NOW: Duration = Duration::ZERO;
+
+/// Different ways over different links.
+fn ways(round_trips: &[u64]) -> Vec<Way> {
+    round_trips.iter().map(|ms| *ms as u32 * MS).enumerate().collect()
+}
+
+/// The rate of one connection that uses all of these links.
+fn together(lines: &[Line], round_trips: &[u64], from: Duration, to: Duration) -> f64 {
+    let mut w = World::new(lines, 1);
+    w.add(&ways(round_trips), App::Bulk, Settings::default(), NOW);
+    w.rates(from, to)[0]
+}
+
+#[test]
+fn two_paths_are_faster_than_one() {
+    let rate = together(&[line(50.0, 40 * MS); 2], &[20, 80], SECOND, 6 * SECOND);
+    assert!(rate > 85.0, "{rate}");
+}
+
+/// Two to four paths with random properties.
+fn random_ways(rng: &mut Rng, max: f64) -> (Vec<Line>, Vec<u64>) {
+    let mut any = |from: f64, to: f64| from * (to / from).powf(rng.below(1000) as f64 / 1000.0);
+    let count = any(2.0, 5.0) as usize;
+    let lines = (0..count).map(|_| {
+        let loss = [0.0, 0.0, 0.0, 0.001, 0.01, 0.08][any(1.0, 7.0) as usize - 1];
+        Line { loss, ..line(any(2.0, max), any(20.0, 200.0) as u32 * MS) }
+    });
+    let lines = lines.collect();
+    (lines, (0..count).map(|_| any(5.0, 300.0) as u64).collect())
+}
+
+/// How good a connection with all of these paths is compared to the best one with a single
+/// path: how fast it is, how soon small messages arrive, and how soon a file does.
+fn compare(lines: &[Line], trips: &[u64], seed: u64, size: u64) -> [f64; 3] {
+    let measure = |lines: &[Line], ways: &[Way]| {
+        let start = |app, at| {
+            let mut w = World::new(lines, seed);
+            w.add(ways, app, Settings::default(), at);
+            w
+        };
+        let rate = start(App::Bulk, NOW).rates(2 * SECOND, 8 * SECOND)[0];
+        // The paths are known before the application starts.
+        let mut w = start(App::Messages(300, 200 * MS), 3 * SECOND);
+        w.run(13 * SECOND);
+        let l = &w.flows[0].latencies;
+        let latency = l.iter().sum::<Duration>().as_secs_f64() / l.len() as f64;
+        let mut w = start(App::File(size), 3 * SECOND);
+        w.run(300 * SECOND);
+        let end = w.flows[0].finished.expect("the file should have arrived");
+        [rate, 1.0 / latency, 1.0 / (end - START - 3 * SECOND).as_secs_f64()]
+    };
+    let together = measure(lines, &ways(trips));
+    let alone: Vec<_> =
+        lines.iter().zip(trips).map(|(l, t)| measure(&[*l], &ways(&[*t]))).collect();
+    [0, 1, 2].map(|i| together[i] / alone.iter().map(|a| a[i]).fold(0.0, f64::max))
+}
+
+/// Calls `f` with all numbers up to `count`, several at the same time.
+fn for_all<T: Send>(count: u64, f: impl Fn(u64) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicU64::new(1);
+    let work = || {
+        let numbers = std::iter::from_fn(|| {
+            let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (n <= count).then_some(n)
+        });
+        numbers.map(&f).collect::<Vec<_>>()
+    };
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..8).map(|_| s.spawn(work)).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    })
+}
+
+#[test]
+fn any_combination_of_paths_is_as_good_as_the_best() {
+    let all = for_all(16, |seed| {
+        let mut rng = Rng(seed);
+        let (lines, trips) = random_ways(&mut rng, 20.0);
+        let ratios = compare(&lines, &trips, seed, 10_000 << rng.below(9));
+        println!("{seed}: {ratios:.2?} {trips:?} {lines:?}");
+        ratios
+    });
+    let mean = |i: usize| all.iter().map(|r| r[i]).sum::<f64>() / all.len() as f64;
+    assert!(all.iter().all(|r| r[0] > 0.9), "slower");
+    assert!(mean(0) > 1.2, "{}", mean(0));
+    assert!(all.iter().all(|r| r[1] > 0.5) && mean(1) > 0.93, "{}", mean(1));
+    assert!(all.iter().all(|r| r[2] > 0.25) && mean(2) > 1.0, "{}", mean(2));
+}
+
+/// The same for many, and with fast links.
+#[test]
+#[ignore = "for comparing by hand"]
+fn table() {
+    let count: u64 = std::env::var("N").map_or(200, |n| n.parse().unwrap());
+    let mut all = for_all(count, |seed| {
+        let mut rng = Rng(seed);
+        let (lines, trips) = random_ways(&mut rng, 200.0);
+        let size = 10_000 << rng.below(12);
+        (compare(&lines, &trips, seed, size), format!("seed {seed} {size} {trips:?} {lines:?}"))
+    });
+    for (i, name) in ["rate", "latency", "file"].into_iter().enumerate() {
+        all.sort_by(|a, b| a.0[i].total_cmp(&b.0[i]));
+        let at = |share: usize| all[all.len() * share / 100].0[i];
+        let bad = all.iter().filter(|a| a.0[i] < 0.95).count();
+        println!("{name}: {bad} < 0.95, {:.2}, 5% {:.2}, median {:.2}", at(0), at(5), at(50));
+        all.iter().take(8).for_each(|a| println!("    {:.2} {}", a.0[i], a.1));
+    }
+}
+
+#[test]
+fn a_transfer_continues_when_a_path_fails() {
+    for_all(12, |seed| {
+        let mut rng = Rng(seed);
+        let mut lines = [line(10.0, 50 * MS), line(10.0, 50 * MS)];
+        let trips = [10 + rng.below(100), 10 + rng.below(100)];
+        let from = (3000 + rng.below(1500)) as u32 * MS;
+        // Some come back.
+        let to = if seed % 3 == 0 { from + 2 * SECOND } else { 300 * SECOND };
+        lines[seed as usize % 2].down = Some((from, to));
+        let mut w = World::new(&lines, seed);
+        w.add(&ways(&trips), App::File(5_000_000), Settings::default(), 2 * SECOND);
+        w.run(60 * SECOND);
+        let end = w.flows[0].finished.expect("the file should have arrived") - START;
+        println!("{seed}: {trips:?} {from:?} {to:?} {end:?}");
+        // On the other path alone, everything takes 4.2 s.
+        assert!(end < 7500 * MS, "{seed}: {end:?}");
+    });
+}
+
+#[test]
+fn messages_hardly_wait_when_a_path_fails() {
+    for_all(8, |seed| {
+        let mut lines = [line(10.0, 50 * MS), line(10.0, 50 * MS)];
+        lines[seed as usize % 2].down = Some((4 * SECOND, 300 * SECOND));
+        let mut w = World::new(&lines, seed);
+        let trips = [20 + seed, 30];
+        w.add(&ways(&trips), App::Messages(300, 50 * MS), Settings::default(), 2 * SECOND);
+        w.run(8 * SECOND);
+        let l = &w.flows[0].latencies;
+        let longest = *l.iter().max().unwrap();
+        println!("{seed}: {longest:?}");
+        assert!(l.len() > 110 && longest < 250 * MS, "{seed}: {} {longest:?}", l.len());
+    });
+}
+
+/// Several paths through the same link, together with a connection that has only one.
+fn share(line: Line, trips: &[u64]) -> [f64; 2] {
+    let mut w = World::new(&[line], 1);
+    let ways: Vec<_> = trips.iter().map(|ms| (0, *ms as u32 * MS)).collect();
+    w.add(&ways, App::Bulk, Settings::default(), NOW);
+    w.add(&ways[..1], App::Bulk, Settings::default(), 700 * MS);
+    let rates = w.rates(20 * SECOND, 50 * SECOND);
+    println!("{trips:?} {line:?} {rates:.1?}");
+    [rates[0], rates[1]]
+}
+
+#[test]
+fn several_paths_do_not_take_more_of_a_shared_link() {
+    let cases: [&[u64]; 4] = [&[30, 32], &[20, 60], &[30, 31, 32, 33], &[50, 20]];
+    for_all(8, |n| {
+        let n = n as usize - 1;
+        let [ours, other] = share(line(10.0, [50, 150][n / 4] * MS), cases[n % 4]);
+        // Two connections with one path each get between 4.5 and 5.1. Without trials, several
+        // paths get up to 8.3.
+        assert!(ours < 7.0 && ours + other > 9.0, "{ours} {other}");
+    });
+}
+
+#[test]
+fn paths_over_different_links_stay_in_use() {
+    let rate = together(&[line(8.0, 50 * MS); 2], &[20, 40], 10 * SECOND, 40 * SECOND);
+    assert!(rate > 14.0, "{rate}");
+}
+
+/// Two paths compared with the better one of them, while others need the same links. In half
+/// of the cases, both lead through the same link.
+#[test]
+#[ignore = "for comparing by hand"]
+fn surroundings() {
+    let mut all = for_all(200, |seed| {
+        let mut rng = Rng(seed);
+        let (lines, trips) = random_ways(&mut rng, 100.0);
+        let link = |i: usize| if seed % 2 == 0 { 0 } else { i };
+        let way = |i: usize| (link(i), trips[i] as u32 * MS);
+        let mut others = Vec::new();
+        for l in [link(0), link(1)] {
+            (0..rng.below(3)).for_each(|_| others.push((l, (10 + rng.below(100)) as u32 * MS)));
+        }
+        let measure = |ways: &[Way]| {
+            let mut w = World::new(&lines[..2], seed);
+            w.add(ways, App::Bulk, Settings::default(), NOW);
+            for way in &others {
+                w.add(&[*way], App::Bulk, Settings::default(), NOW);
+            }
+            w.rates(5 * SECOND, 65 * SECOND)[0]
+        };
+        let best = f64::max(measure(&[way(0)]), measure(&[way(1)]));
+        (seed % 2 == 0, others.is_empty(), measure(&[way(0), way(1)]) / best)
+    });
+    all.sort_by(|a, b| a.2.total_cmp(&b.2));
+    for (is_shared, is_alone) in [(false, false), (false, true), (true, false), (true, true)] {
+        let r: Vec<_> = all.iter().filter(|a| (a.0, a.1) == (is_shared, is_alone)).collect();
+        let at = |share: usize| r[(r.len() * share / 100).min(r.len() - 1)].2;
+        println!(
+            "shared {is_shared} alone {is_alone}: 5% {:.2}, median {:.2}, 95% {:.2}, {:.2}",
+            at(5),
+            at(50),
+            at(95),
+            at(100)
+        );
+    }
+}

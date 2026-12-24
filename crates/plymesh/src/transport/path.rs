@@ -13,6 +13,7 @@ use plymesh_proto::carrier::Remote;
 use plymesh_proto::session::PathId;
 
 use super::congestion::{self, Congestion, Controller, Cubic, MAX_ACK_DELAY, Pacer, Rtt};
+use super::connection::Merit;
 use super::frame::Ack;
 use super::ranges::RangeSet;
 
@@ -24,6 +25,8 @@ const MAX_PACKET_THRESHOLD: u64 = 1000;
 const MAX_MISSING: usize = 2048;
 /// Keeps a connection responsive after an interruption.
 const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the speed of a path that is not used remains known.
+const MEMORY: Duration = Duration::from_secs(5);
 /// Unanswered probes after which the window is no longer trusted.
 const COLLAPSE_AFTER: u32 = 3;
 
@@ -61,6 +64,18 @@ pub enum Content {
 struct Sent {
     packet: congestion::Sent,
     content: Vec<Content>,
+    /// The content was passed on to be sent on another path.
+    copied: bool,
+    /// The content was sent on another path before, and might arrive there.
+    repeats: bool,
+}
+
+impl Sent {
+    /// Not for control frames, which only the lead sends. It would go on forever.
+    fn may_be_repeated(&self) -> bool {
+        let is_data = |c: &Content| matches!(c, Content::Stream { .. });
+        !self.copied && !self.repeats && self.content.iter().any(is_data)
+    }
 }
 
 /// Several losses during one round trip, which may turn out to be none.
@@ -94,7 +109,9 @@ pub struct Path {
     sent: BTreeMap<u64, Sent>,
     in_flight: usize,
     newest_acked: Option<u64>,
-    last_sent: Time,
+    /// Since then there should have been an answer. Sending more does not change that, so an
+    /// application that always sends a little learns about a failure, too.
+    waiting_since: Time,
     loss_at: Option<Time>,
     /// Probes without an answer.
     probed: u32,
@@ -105,6 +122,8 @@ pub struct Path {
     probe_at: Option<Time>,
     revived: bool,
     event: Option<Event>,
+    /// Packets before this one cannot be overtaken on other paths any more.
+    overtaken: u64,
     /// Packets of `event` that were considered lost.
     missing: BTreeMap<u64, Sent>,
     interrupted_at: Option<Time>,
@@ -116,10 +135,16 @@ pub struct Path {
     /// Packets that ask for an acknowledgement.
     pub sent_packets: u64,
     pub lost_packets: u64,
+    pub acked_bytes: u64,
+    pub merit: Merit,
+    /// The link cannot take packets now.
+    pub blocked: bool,
+    /// When pacing allows the next packet, if there is one to send.
+    pub send_at: Option<Time>,
+    /// When data was last sent here.
+    pub carried_at: Option<Time>,
     /// When the path was last checked while others were in use.
     pub measured_at: Time,
-    /// Checks without an answer.
-    pub misses: u32,
 }
 
 impl Path {
@@ -135,13 +160,14 @@ impl Path {
             sent: BTreeMap::new(),
             in_flight: 0,
             newest_acked: None,
-            last_sent: now,
+            waiting_since: now,
             loss_at: None,
             probed: 0,
             probes: 0,
             probe_at: None,
             revived: false,
             event: None,
+            overtaken: 0,
             missing: BTreeMap::new(),
             interrupted_at: None,
             packet_threshold: PACKET_THRESHOLD,
@@ -149,8 +175,12 @@ impl Path {
             unused_window: false,
             sent_packets: 0,
             lost_packets: 0,
+            acked_bytes: 0,
+            merit: Merit::default(),
+            blocked: false,
+            send_at: None,
+            carried_at: None,
             measured_at: now,
-            misses: 0,
         }
     }
 
@@ -175,6 +205,31 @@ impl Path {
     /// Whether something was sent whose fate is not known yet.
     pub fn is_waiting(&self) -> bool {
         !self.sent.is_empty()
+    }
+
+    /// Whether a packet has to be sent to find out if the path still works.
+    pub fn is_probe_due(&self) -> bool {
+        self.probes > 0
+    }
+
+    /// How long packets probably take to the peer.
+    pub fn delay(&self) -> Duration {
+        self.rtt.get() / 2
+    }
+
+    /// Bytes per second that the path can take, as far as is known.
+    pub fn bandwidth(&self) -> f64 {
+        self.congestion.bandwidth(self.rtt.get())
+    }
+
+    /// Whether the path was once used as much as possible.
+    pub fn knows_speed(&self) -> bool {
+        self.congestion.knows_speed()
+    }
+
+    /// Tests as soon as possible whether the path can take more.
+    pub fn probe_speed(&mut self) {
+        self.congestion.probe_speed();
     }
 
     /// Whether the window has room for a packet.
@@ -206,12 +261,14 @@ impl Path {
     pub fn on_sent(&mut self, number: u64, size: usize, content: Vec<Content>, now: Time) {
         self.probes = self.probes.saturating_sub(1);
         self.in_flight += size;
-        self.last_sent = now;
+        if self.sent.is_empty() {
+            self.waiting_since = now;
+        }
         self.pacer.sent(size);
         self.unused_window = false;
         self.sent_packets += 1;
         let packet = self.congestion.on_sent(number, size, self.in_flight, now);
-        self.sent.insert(number, Sent { packet, content });
+        self.sent.insert(number, Sent { packet, content, copied: false, repeats: false });
     }
 
     pub fn on_ack(&mut self, ack: &Ack, now: Time) -> Outcome {
@@ -238,13 +295,12 @@ impl Path {
         }
         self.newest_acked = self.newest_acked.max(Some(newest));
         self.find_missing(ack, now, &mut out);
-        if !out.acked.is_empty() {
-            self.misses = 0;
-        }
         if bytes == 0 {
             return out;
         }
         self.in_flight -= bytes;
+        self.waiting_since = now;
+        self.acked_bytes += bytes as u64;
         if let Some(sample) = sample {
             self.rtt.update(sample, Duration::from_micros(ack.delay));
         }
@@ -310,7 +366,9 @@ impl Path {
             let (number, p) = first.remove_entry();
             self.in_flight -= p.packet.size;
             self.lost_packets += 1;
-            out.lost.extend(p.content.iter().cloned());
+            if !p.copied {
+                out.lost.extend(p.content.iter().cloned());
+            }
             lost.push((number, p));
         }
         let Some((_, last)) = lost.last() else { return };
@@ -334,7 +392,7 @@ impl Path {
     pub fn next_timeout(&self) -> Option<Time> {
         let probe = || {
             let timeout = self.rtt.probe_timeout() * (1 << self.probed.min(10));
-            self.last_sent + timeout.min(MAX_PROBE_TIMEOUT.max(2 * self.rtt.get()))
+            self.waiting_since + timeout.min(MAX_PROBE_TIMEOUT.max(2 * self.rtt.get()))
         };
         self.loss_at.or(self.probe_at).or_else(|| (!self.sent.is_empty()).then(probe))
     }
@@ -346,8 +404,9 @@ impl Path {
         }
     }
 
-    /// Declares packets lost, or repeats some to find out whether they were.
-    pub fn on_timeout(&mut self, now: Time) -> Outcome {
+    /// Declares packets lost, or repeats some to find out whether they were. If other paths
+    /// can take it, they get everything that is still on its way.
+    pub fn on_timeout(&mut self, others: bool, now: Time) -> Outcome {
         let mut out = Outcome::default();
         if self.next_timeout().is_none_or(|at| now < at) {
             return out;
@@ -361,29 +420,100 @@ impl Path {
         self.probe_at = None;
         self.probed += 1;
         self.probes = 2;
-        self.last_sent = now;
-        for p in self.sent.values().take(2) {
-            out.lost.extend(p.content.iter().cloned());
+        self.waiting_since = now;
+        if others {
+            out.lost.extend(self.uncopied());
+            self.sent.values_mut().for_each(|p| p.copied = true);
+        } else {
+            for p in self.sent.values().take(2) {
+                out.lost.extend(p.content.iter().cloned());
+            }
         }
-        out.lost.push(Content::Control(Control::Ping));
         out
     }
 
-    /// Uses the path again after it was not needed for some time.
-    pub fn resume(&mut self, now: Time) {
-        if self.sent.is_empty() {
-            self.congestion = Controller::new(self.congestion.kind(), now);
-            self.pacer = Pacer::default();
-            (self.probed, self.probes, self.event) = (0, 0, None);
+    fn uncopied(&self) -> Vec<Content> {
+        let uncopied = self.sent.values().filter(|p| !p.copied);
+        uncopied.flat_map(|p| p.content.iter().cloned()).collect()
+    }
+
+    /// The newest packet contains what is still on its way on another path.
+    pub fn last_repeats(&mut self) {
+        if let Some(mut p) = self.sent.last_entry() {
+            p.get_mut().repeats = true;
         }
     }
 
-    /// Like [`on_timeout`](Self::on_timeout) for a path that is no longer used. Does not
-    /// ask again, but gives up what is still on its way.
-    pub fn on_timeout_unused(&mut self, now: Time) -> Outcome {
-        match self.next_timeout() {
-            Some(at) if now >= at && self.loss_at.is_none() => self.on_interrupted(now),
-            _ => self.on_timeout(now),
+    /// The content of the newest packet is also sent on another path.
+    pub fn copy_last(&mut self) -> Vec<Content> {
+        let Some(mut p) = self.sent.last_entry() else { return Vec::new() };
+        p.get_mut().copied = true;
+        p.get().content.clone()
+    }
+
+    /// The next packet that is overdue, or that something arriving then would overtake.
+    pub fn overtake(&mut self, arrival: Time, now: Time) -> Vec<Content> {
+        let due = self.overdue().filter(|(at, _)| now >= *at).map(|(_, number)| number);
+        let next = due.or_else(|| self.late(arrival.saturating_sub(congestion::GRANULARITY), now));
+        let Some(number) = next else { return Vec::new() };
+        let Some(p) = self.sent.get_mut(&number) else { return Vec::new() };
+        p.copied = true;
+        let content = p.content.clone();
+        // Earlier ones may still be on time.
+        let mut rest = self.sent.range(self.overtaken..);
+        let next = rest.find(|(_, p)| p.may_be_repeated()).map(|(number, _)| *number);
+        self.overtaken = next.unwrap_or(number + 1);
+        content
+    }
+
+    /// The first packet that arrives later than this and was not repeated elsewhere.
+    fn late(&self, arrival: Time, now: Time) -> Option<u64> {
+        let own = self.delay();
+        let bandwidth = self.bandwidth();
+        // The acknowledgement of the first one is still to come, and the others follow as
+        // fast as the path takes them.
+        let is_late = |p: &Sent, before: usize| {
+            let queued = Duration::from_secs_f64(before as f64 / bandwidth);
+            (p.packet.at + own).max((now + queued).saturating_sub(own)) > arrival
+        };
+        let (_, last) = self.sent.last_key_value()?;
+        if !is_late(last, self.in_flight - last.packet.size) {
+            return None;
+        }
+        let mut before = 0;
+        for (number, p) in &self.sent {
+            if *number >= self.overtaken && p.may_be_repeated() && is_late(p, before) {
+                return Some(*number);
+            }
+            before += p.packet.size;
+        }
+        None
+    }
+
+    /// The first packet that was not repeated elsewhere, and when it should have been
+    /// acknowledged.
+    fn overdue(&self) -> Option<(Time, u64)> {
+        let mut next = self.sent.range(self.overtaken..).filter(|(_, p)| p.may_be_repeated());
+        let (number, first) = next.next()?;
+        // The peer waits a little for another one.
+        let asked = match next.next() {
+            Some((_, second)) => second.packet.at.min(first.packet.at + MAX_ACK_DELAY),
+            None => first.packet.at + MAX_ACK_DELAY,
+        };
+        Some((asked + self.rtt.loss_delay() + self.tolerance, *number))
+    }
+
+    /// When another path should repeat something if it has nothing else to do.
+    pub fn overdue_at(&self) -> Option<Time> {
+        self.overdue().map(|(at, _)| at)
+    }
+
+    /// Uses the path again. Forgets how fast it was if that was long ago.
+    pub fn resume(&mut self, now: Time) {
+        if self.sent.is_empty() && self.carried_at.is_none_or(|at| now > at + MEMORY) {
+            self.congestion = Controller::new(self.congestion.kind(), now);
+            self.pacer = Pacer::default();
+            (self.probed, self.probes, self.event) = (0, 0, None);
         }
     }
 
@@ -391,7 +521,7 @@ impl Path {
     /// may have arrived before.
     pub fn on_interrupted(&mut self, now: Time) -> Outcome {
         // The other missing packets have been dealt with.
-        let lost = self.sent.values().flat_map(|p| p.content.iter().cloned()).collect();
+        let lost = self.uncopied();
         let newly_lost = self.sent.len() as u64;
         let mut missing = std::mem::take(&mut self.missing);
         missing.append(&mut self.sent);
@@ -404,8 +534,10 @@ impl Path {
             rtt: self.rtt.clone(),
             sent_packets: self.sent_packets,
             lost_packets: self.lost_packets + newly_lost,
+            acked_bytes: self.acked_bytes,
             measured_at: self.measured_at,
-            misses: self.misses,
+            blocked: self.blocked,
+            carried_at: self.carried_at,
             event: Some(Event { start: now, undo: None, missing: missing.len() }),
             missing,
             interrupted_at: Some(now),
@@ -415,6 +547,15 @@ impl Path {
         };
         Outcome { lost, ..Outcome::default() }
     }
+}
+
+/// When a packet has to be acknowledged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Answer {
+    None,
+    Soon,
+    /// The peer measures the time or doubts that the path works.
+    Now,
 }
 
 /// What arrived over a path of the peer.
@@ -436,7 +577,7 @@ pub struct Receiving {
 const ACK_EVERY: u32 = 2;
 
 impl Receiving {
-    pub fn on_packet(&mut self, from: Remote, number: u64, eliciting: bool, now: Time) {
+    pub fn on_packet(&mut self, from: Remote, number: u64, answer: Answer, now: Time) {
         self.last_used = now;
         let expected = self.ranges.iter().next_back().map_or(0, |r| r.end);
         if number >= expected {
@@ -444,12 +585,12 @@ impl Receiving {
             self.from = Some(from);
         }
         self.ranges.insert(number..number + 1);
-        if !eliciting {
+        if answer == Answer::None {
             return;
         }
         self.unanswered += 1;
         // The peer should learn about gaps at once.
-        let at_once = number != expected || self.unanswered >= ACK_EVERY;
+        let at_once = answer == Answer::Now || number != expected || self.unanswered >= ACK_EVERY;
         let at = if at_once { now } else { now + MAX_ACK_DELAY };
         self.ack_at = Some(self.ack_at.map_or(at, |old| old.min(at)));
     }

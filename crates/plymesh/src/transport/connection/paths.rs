@@ -1,8 +1,11 @@
-//! Which way packets take. One path is used at a time, and others stay as a fallback.
+//! Which way packets take.
 //!
-//! Both sides decide on their own: a direct UDP path is preferred to a direct TCP one, and
-//! that to a relay. Without answers on the path in use, the next best one is used at once,
-//! and the broken one has to prove first that it works again.
+//! Both sides decide on their own. There is one main path: a direct UDP path is preferred to
+//! a direct TCP one, and that to a relay. Others of the same kind help when there is more to
+//! send than it can take, and the rest stays as a fallback.
+//!
+//! Without an answer in time, a path is not used until there is one, and others repeat what
+//! was sent on it. After the second time it has to prove first that it works again.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -14,9 +17,9 @@ use plymesh_proto::control::{Candidates, Transport};
 use plymesh_proto::session::{MAX_PAYLOAD, PathId};
 
 use super::super::frame::{Frame, Violation, put_ack};
-use super::super::path::{Content, Control, Path, Receiving};
+use super::super::path::{Content, Control, Outcome, Path, Receiving};
 use super::super::probe::pause;
-use super::{Connection, ConnectionError};
+use super::{Connection, ConnectionError, IN_USE};
 use crate::nics::Nics;
 
 /// Paths that are kept in addition to the one in use.
@@ -28,10 +31,6 @@ const MAX_ANSWERS: usize = 16;
 /// How often paths that are not in use are checked, as long as there is something to send
 /// or to receive. Otherwise only as often as the connection is kept alive.
 const MEASURE_INTERVAL: Duration = Duration::from_secs(5);
-/// The same after a check had no answer.
-const MEASURE_AGAIN: Duration = Duration::from_secs(1);
-/// Checks without an answer after which a path counts as broken.
-const MAX_MISSES: u32 = 3;
 /// The application is active for this long after the last data.
 const ACTIVE: Duration = Duration::from_secs(30);
 /// Addresses of the peer that are remembered.
@@ -42,12 +41,26 @@ const COMPARE: Duration = Duration::from_secs(2);
 const TCP_DELAY: Duration = Duration::from_secs(2);
 
 /// Kinds of paths in the order of preference.
-fn rank(remote: &Remote) -> u8 {
+pub(super) fn rank(remote: &Remote) -> u8 {
     match remote {
         Remote::Udp(_) | Remote::UdpFrom { .. } => 0,
         Remote::Stream { .. } => 1,
         Remote::Relayed { .. } => 2,
     }
+}
+
+/// What a path is used for at the moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    /// Everything.
+    Lead,
+    /// Data of streams that would arrive later otherwise. With `only_new`, faster paths take
+    /// everything that has to be sent again.
+    Help { only_new: bool },
+    /// Finding out whether it works, with data that is also sent on another path.
+    Probe,
+    /// Only acknowledgements, and finding out whether it works.
+    None,
 }
 
 /// An address of the peer that needs a TCP connection first.
@@ -156,24 +169,26 @@ impl Connection {
 
     pub(super) fn wants_tcp(&self) -> bool {
         let is_direct = |p: &Path| p.usable && !p.is_suspicious() && rank(&p.remote) < 2;
-        self.error.is_none() && !is_direct(&self.path) && !self.spare.iter().any(is_direct)
+        self.error.is_none() && !self.paths.iter().any(is_direct)
     }
 
     /// A TCP connection has ended, or the socket for an address was closed.
     pub fn on_disconnected(&mut self, remote: &Remote, now: Time) {
         self.prober.remove(remote);
-        if let Some(i) = self.spare.iter().position(|p| p.remote == *remote) {
-            let outcome = self.spare[i].on_interrupted(now);
-            self.remove_spare(i);
-            self.process(outcome);
-        } else if self.path.remote == *remote {
-            match self.fallback(now) {
+        match self.paths.iter().position(|p| p.remote == *remote) {
+            None => {}
+            Some(0) => match self.fallback(now) {
                 Some(i) => self.leave_path(i, now),
                 None => {
                     // There is nothing better. Whatever works next is used.
-                    self.path.usable = false;
+                    self.paths[0].usable = false;
                     self.on_interrupted(|r| r == remote, now);
                 }
+            },
+            Some(i) => {
+                let outcome = self.paths[i].on_interrupted(now);
+                self.remove_path(i);
+                self.process(outcome);
             }
         }
     }
@@ -181,45 +196,55 @@ impl Connection {
     /// Whether it helps to know if this address works. For new ones, the peer may need this
     /// side to try as well.
     pub(super) fn is_wanted(&self, remote: &Remote, is_new: bool, now: Time) -> bool {
-        let (new, current) = (rank(remote), rank(&self.path.remote));
-        !self.path.usable
-            || self.path.is_suspicious()
+        let (new, current) = (rank(remote), rank(&self.main().remote));
+        !self.main().usable
+            || self.main().is_suspicious()
             || new < current
             || new == current && now < self.chosen_at + COMPARE
-            || new == 2 && !self.spare.iter().any(|p| p.usable && rank(&p.remote) == 2)
+            || new == 2 && !self.paths[1..].iter().any(|p| p.usable && rank(&p.remote) == 2)
             // Every interface should have one, of this node and also of the peer.
             || new == 0 && !self.paths().any(|p| {
                 rank(&p.remote) == 0 && p.remote.socket() == remote.socket()
             })
             || new == 0 && is_new && !self.paths().any(|p| p.remote.addr() == remote.addr())
+            // It could help again.
+            || new == current
+                && now < self.last_data + ACTIVE
+                && self.paths.iter().any(|p| p.remote == *remote && !p.usable)
     }
 
     pub(super) fn on_path_works(&mut self, remote: Remote, rtt: Duration, now: Time) {
-        if self.path.remote == remote {
-            self.path.usable = true;
-            return;
-        }
-        let i = match self.spare.iter().position(|p| p.remote == remote) {
+        let i = match self.paths.iter().position(|p| p.remote == remote) {
+            Some(0) => {
+                self.paths[0].usable = true;
+                return;
+            }
             Some(i) => i,
             None => {
                 self.make_space(now);
                 let Ok(id) = self.session.open_path() else { return };
-                self.spare.push(Path::new(id, remote, self.settings.congestion, now));
-                self.spare.len() - 1
+                self.paths.push(Path::new(id, remote, self.settings.congestion, now));
+                self.paths.len() - 1
             }
         };
-        let p = &mut self.spare[i];
-        (p.usable, p.last_received, p.measured_at, p.misses) = (true, now, now, 0);
+        let p = &mut self.paths[i];
+        (p.usable, p.last_received, p.measured_at) = (true, now, now);
         p.rtt.update(rtt, Duration::ZERO);
-        let (new, current) = (rank(&remote), rank(&self.path.remote));
-        let (fast, slow) = (p.rtt.min(), self.path.rtt.min());
+        let p = &self.paths[i];
+        let (new, current) = (rank(&remote), rank(&self.main().remote));
+        let slow = match self.main().rtt.is_known() {
+            true => self.main().rtt.min(),
+            // At least as long as there has been no answer.
+            false => now.saturating_sub(self.main().measured_at),
+        };
+        let fast = p.rtt.min();
         let much = |rtt: Duration| rtt + rtt / 2 + Duration::from_millis(5);
-        let faster = match (self.is_bound(&remote), self.is_bound(&self.path.remote)) {
+        let faster = match (self.is_bound(&remote), self.is_bound(&self.main().remote)) {
             (true, false) => fast < much(slow),
             (false, true) => much(fast) < slow,
             _ => fast + slow / 5 + Duration::from_millis(1) < slow,
         };
-        if !self.path.usable || self.path.is_suspicious() {
+        if !self.main().usable || self.main().is_suspicious() {
             self.leave_path(i, now);
         } else if new < current || new == current && faster {
             self.use_path(i, now);
@@ -236,37 +261,151 @@ impl Connection {
         // A direct path that was silent for longer may have been closed by a NAT.
         let fresh = 2 * self.measure_interval(now) + MEASURE_INTERVAL;
         let usable = |p: &Path| p.usable && (rank(&p.remote) == 2 || now < p.last_received + fresh);
-        let spare = self.spare.iter().enumerate().filter(|(_, p)| usable(p));
+        let spare = self.paths.iter().enumerate().skip(1).filter(|(_, p)| usable(p));
         // The peer may have left the path before, and with it others to the same address.
-        let is_silent = |p: &Path| p.last_received <= self.path.last_received;
+        let is_silent = |p: &Path| p.last_received <= self.main().last_received;
         spare
             .min_by_key(|(_, p)| {
-                (rank(&p.remote), !self.is_bound(&p.remote), is_silent(p), p.rtt.min())
+                let is_bound = self.is_bound(&p.remote);
+                (p.is_probing(), rank(&p.remote), !is_bound, is_silent(p), p.rtt.min())
             })
             .map(|(i, _)| i)
     }
 
     /// Uses another path because the current one is broken.
     fn leave_path(&mut self, i: usize, now: Time) {
-        let old = self.path.remote;
-        self.path.usable = false;
-        let outcome = self.path.on_interrupted(now);
+        let old = self.main().remote;
+        self.paths[0].usable = false;
+        let outcome = self.paths[0].on_interrupted(now);
         self.process(outcome);
         self.use_path(i, now);
         self.prober.on_failed(&old, now);
         if matches!(old, Remote::Stream { .. }) && !self.prober.contains(&old) {
             // The TCP connection has ended, so this can never work again.
-            if let Some(i) = self.spare.iter().position(|p| p.remote == old) {
-                self.remove_spare(i);
+            if let Some(i) = self.paths.iter().position(|p| p.remote == old) {
+                self.remove_path(i);
             }
         }
     }
 
     fn use_path(&mut self, i: usize, now: Time) {
-        std::mem::swap(&mut self.path, &mut self.spare[i]);
-        self.path.resume(now);
+        self.paths.swap(0, i);
+        self.forget_trials();
+        self.paths[0].resume(now);
         self.chosen_at = now;
-        self.paced_until = None;
+    }
+
+    /// The path for everything that should arrive soon.
+    pub(super) fn lead(&self, now: Time) -> usize {
+        let works = |p: &Path| p.usable && !p.is_probing();
+        match self.fallback(now) {
+            Some(i) if !works(self.main()) && works(&self.paths[i]) => i,
+            _ => 0,
+        }
+    }
+
+    /// All paths that may have something to do. Those that help follow the lead in the order
+    /// in which their packets arrive.
+    pub(super) fn roles(&self, lead: usize, now: Time) -> Vec<(usize, Role)> {
+        let kind = rank(&self.paths[lead].remote);
+        // Then there is only something to repeat, which any path may do.
+        let is_idle = self.is_idle();
+        let mut help = Vec::new();
+        let mut probe = Vec::new();
+        let mut rest = Vec::new();
+        for (i, p) in self.paths.iter().enumerate().filter(|(i, _)| *i != lead) {
+            let helps = p.usable && !p.is_probing() && kind < 2 && rank(&p.remote) == kind;
+            if helps && (is_idle || !self.is_paused(p)) {
+                help.push((i, Role::Help { only_new: true }));
+            } else if p.is_probe_due() && (i == 0 || rank(&p.remote) == kind) {
+                probe.push((i, Role::Probe));
+            } else if i == 0 || p.is_probe_due() || self.is_ack_due(i, now) {
+                rest.push((i, Role::None));
+            }
+        }
+        help.sort_by_key(|(i, _)| self.paths[*i].delay());
+        probe.into_iter().chain([(lead, Role::Lead)]).chain(help).chain(rest).collect()
+    }
+
+    /// What to send on a path now, so that it arrives earlier than if only faster paths took
+    /// all that is waiting. They have this bandwidth together.
+    pub(super) fn help(&self, i: usize, lead: usize, faster: f64) -> Role {
+        if self.is_idle() {
+            // It can still repeat something.
+            return Role::Help { only_new: false };
+        }
+        let earlier = self.paths[i].delay().saturating_sub(self.paths[lead].delay());
+        let meanwhile = (earlier.as_secs_f64() * faster) as u64 + 1;
+        let (lost, all) = self.waiting(meanwhile);
+        match all >= meanwhile {
+            true => Role::Help { only_new: lost <= meanwhile },
+            false => Role::None,
+        }
+    }
+
+    /// Repeats what is still on its way on other paths, if it probably got lost or arrives
+    /// earlier on this one. There is nothing else to do, so either this is the end, or the
+    /// peer cannot take more before it has that.
+    pub(super) fn overtake(&mut self, i: usize, now: Time) -> bool {
+        if !self.paths[i].has_room() {
+            return false;
+        }
+        if let Some(at) = self.paths[i].paced_until(now) {
+            let is_due = |p: &Path| p.overdue_at().is_some_and(|at| now >= at);
+            if (0..self.paths.len()).any(|o| o != i && is_due(&self.paths[o])) {
+                self.paths[i].send_at = Some(at);
+            }
+            return false;
+        }
+        let arrival = now + self.paths[i].delay();
+        for other in (0..self.paths.len()).filter(|o| *o != i) {
+            let lost = self.paths[other].overtake(arrival, now);
+            if !lost.is_empty() {
+                self.process(Outcome { lost, ..Outcome::default() });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// When [`overtake`](Self::overtake) has something to do.
+    pub(super) fn overtake_at(&self, now: Time) -> Option<Time> {
+        if self.paths.len() < 2 || !self.is_idle() {
+            return None;
+        }
+        let kind = rank(&self.paths[self.lead(now)].remote);
+        let is_free = |p: &Path| {
+            p.usable && !p.is_probing() && !p.blocked && p.has_room() && rank(&p.remote) == kind
+        };
+        let due = |(i, p): (usize, &Path)| {
+            let mut others = self.paths.iter().enumerate().filter(|(o, _)| *o != i);
+            p.overdue_at().filter(|_| others.any(|(_, p)| is_free(p)))
+        };
+        self.paths.iter().enumerate().filter_map(due).filter(|at| *at > now).min()
+    }
+
+    /// The path that acknowledges packets from there: the way they came, if it works. The
+    /// main path may not work, which this side does not notice while it has no data to send.
+    /// Besides, it tells the peer how well its paths work.
+    pub(super) fn ack_path(&self, r: &Receiving) -> Option<usize> {
+        let Some(from) = r.from() else { return Some(0) };
+        match self.paths.iter().position(|p| p.remote == from) {
+            Some(i) if i == 0 || self.paths[i].usable => Some(i),
+            // That way may lead in one direction only.
+            Some(_) => Some(0),
+            None => r.is_crowded().then_some(0),
+        }
+    }
+
+    pub(super) fn is_ack_due(&self, i: usize, now: Time) -> bool {
+        let mut due = self.receiving.values().filter(|r| r.ack_at().is_some_and(|at| now >= at));
+        due.any(|r| self.ack_path(r) == Some(i))
+    }
+
+    /// Of the paths that the peer uses.
+    pub(super) fn longest_round_trip(&self, now: Time) -> Duration {
+        let used = self.paths.iter().skip(1).filter(|p| p.last_received + IN_USE > now);
+        used.map(|p| p.rtt.get()).fold(self.main().rtt.get(), Duration::max)
     }
 
     fn measure_interval(&self, now: Time) -> Duration {
@@ -278,20 +417,14 @@ impl Connection {
 
     /// When to check whether a path that is not in use still works.
     pub(super) fn measure_at(&self, p: &Path, now: Time) -> Option<Time> {
-        let interval = match p.misses {
-            0 => self.measure_interval(now),
-            _ => MEASURE_AGAIN,
-        };
-        (p.usable && !p.is_waiting()).then_some(p.measured_at + interval)
+        (p.usable && !p.is_waiting()).then_some(p.measured_at + self.measure_interval(now))
     }
 
     /// A packet that only finds out how well a path works that is not in use.
     pub(super) fn next_measurement(&mut self, now: Time) -> Option<(Remote, Vec<u8>)> {
         let due = |p: &Path| self.measure_at(p, now).is_some_and(|at| now >= at);
-        let i = self.spare.iter().position(due)?;
-        let p = &mut self.spare[i];
-        // Until the answer arrives.
-        p.misses += 1;
+        let p = self.paths[1..].iter().position(due)? + 1;
+        let p = &mut self.paths[p];
         p.measured_at = now;
         let mut payload = Vec::new();
         Frame::Ping.encode(&mut payload);
@@ -302,31 +435,33 @@ impl Connection {
         Some((p.remote, packet))
     }
 
-    fn remove_spare(&mut self, i: usize) {
-        let p = self.spare.swap_remove(i);
+    /// Not for the main one.
+    fn remove_path(&mut self, i: usize) {
+        let p = self.paths.swap_remove(i);
         self.stats.lost_packets += p.lost_packets;
         self.session.close_path(p.id);
     }
 
     fn make_space(&mut self, now: Time) {
-        while self.spare.len() >= MAX_SPARE_PATHS {
+        while self.paths.len() > MAX_SPARE_PATHS {
             let oldest = |(_, p): &(usize, &Path)| (p.usable, p.last_received);
-            let Some((i, _)) = self.spare.iter().enumerate().min_by_key(oldest) else { return };
-            let outcome = self.spare[i].on_interrupted(now);
-            self.prober.remove(&self.spare[i].remote);
-            self.remove_spare(i);
+            let spare = self.paths.iter().enumerate().skip(1);
+            let Some((i, _)) = spare.min_by_key(oldest) else { return };
+            let outcome = self.paths[i].on_interrupted(now);
+            self.prober.remove(&self.paths[i].remote);
+            self.remove_path(i);
             self.process(outcome);
         }
     }
 
     /// A packet was received.
     pub(super) fn on_arrival(&mut self, from: Remote, now: Time) {
-        if self.path.remote == from {
-            self.path.last_received = now;
-            return self.path.on_received(now);
-        }
-        match self.spare.iter_mut().find(|p| p.remote == from) {
-            Some(p) if p.usable => p.last_received = now,
+        match self.paths.iter_mut().position(|p| p.remote == from) {
+            Some(0) => {
+                self.paths[0].last_received = now;
+                self.paths[0].on_received(now);
+            }
+            Some(i) if self.paths[i].usable => self.paths[i].last_received = now,
             // The address of the peer has changed, or it found this way first.
             _ => self.prober.add(from, false, now),
         }
@@ -339,36 +474,33 @@ impl Connection {
     }
 
     pub(super) fn on_path_timers(&mut self, now: Time) {
-        for i in 0..self.spare.len() {
-            let outcome = self.spare[i].on_timeout_unused(now);
+        for i in 1..self.paths.len() {
+            if self.paths[i].blocked {
+                continue;
+            }
+            let outcome = self.paths[i].on_timeout(true, now);
             self.process(outcome);
-        }
-        for i in 0..self.spare.len() {
-            let p = &self.spare[i];
-            if p.misses >= MAX_MISSES && self.measure_at(p, now).is_some_and(|at| now >= at) {
-                let p = &mut self.spare[i];
-                (p.usable, p.misses) = (false, 0);
-                self.prober.on_failed(&p.remote, now);
+            if self.paths[i].is_suspicious() {
+                let outcome = self.paths[i].on_interrupted(now);
+                self.process(outcome);
+                self.paths[i].usable = false;
+                self.prober.on_failed(&self.paths[i].remote, now);
             }
         }
         // While the link takes no packets, silence means nothing, unless there is another.
-        if !self.blocked || self.fallback(now).is_some() {
-            let outcome = self.path.on_timeout(now);
+        let fallback = self.fallback(now);
+        if !self.main().blocked || fallback.is_some() {
+            let others = fallback.is_some_and(|i| !self.paths[i].is_probing());
+            let outcome = self.paths[0].on_timeout(others, now);
             self.process(outcome);
         }
-        if self.path.is_probing()
-            && let Some(i) = self.fallback(now)
+        if self.main().is_suspicious()
+            && let Some(i) = fallback
         {
-            // One probe can get lost, but not if packets arrive on another path meanwhile.
-            let p = &self.spare[i];
-            let is_equal = rank(&p.remote) <= rank(&self.path.remote);
-            let is_left = is_equal && p.last_received > self.path.last_received;
-            if self.path.is_suspicious() || is_left {
-                self.leave_path(i, now);
-            }
+            self.leave_path(i, now);
         }
         // Nothing works, so paths that failed before are worth another try now.
-        let is_lost = self.path.is_suspicious();
+        let is_lost = self.main().is_suspicious();
         if is_lost && !std::mem::replace(&mut self.is_lost, is_lost) {
             self.prober.restart(now);
         }
@@ -408,16 +540,15 @@ impl Connection {
         }
     }
 
-    /// Where to acknowledge packets that did not come from the path in use: on the way they
-    /// came. The path in use may not work, which this side does not notice while it has no
-    /// data to send. Besides, it tells the peer how well its paths work.
-    ///
-    /// The second value tells whether this is enough. If that way did not work before, it
-    /// may lead in one direction only.
-    pub(super) fn ack_elsewhere(&self, r: &Receiving) -> Option<(Remote, bool)> {
-        let from = r.from().filter(|from| *from != self.path.remote && !r.is_crowded())?;
-        let known = self.spare.iter().find(|p| p.remote == from);
-        Some((from, known.is_none_or(|p| p.usable)))
+    /// Where to acknowledge packets from remotes that are not known to work, and whether that
+    /// is enough.
+    fn ack_elsewhere(&self, r: &Receiving) -> Option<(Remote, bool)> {
+        let from = r.from()?;
+        match self.paths.iter().position(|p| p.remote == from) {
+            Some(i) if i == 0 || self.paths[i].usable => None,
+            Some(_) => Some((from, false)),
+            None => (!r.is_crowded()).then_some((from, true)),
+        }
     }
 
     pub(super) fn next_ack_elsewhere(&mut self, now: Time) -> Option<(PathId, Remote, Vec<u8>)> {
@@ -426,7 +557,7 @@ impl Connection {
             let (to, enough) = self.ack_elsewhere(r).filter(|_| due(r))?;
             (enough || !r.is_copied()).then_some((*p, to, enough))
         })?;
-        let path = match self.spare.iter().find(|p| p.remote == to) {
+        let path = match self.paths.iter().find(|p| p.remote == to) {
             Some(p) => p.id,
             None => self.probe_path()?,
         };

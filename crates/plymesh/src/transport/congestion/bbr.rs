@@ -292,12 +292,28 @@ impl Bbr {
         self.cwnd
     }
 
+    /// Bytes per second that arrive, or zero if that is not known yet.
+    pub fn bandwidth(&self) -> f64 {
+        self.bw
+    }
+
     /// Bytes per second.
     pub fn rate(&self) -> f64 {
         self.pacing_rate
     }
 
     // What happens to packets
+
+    pub fn knows_speed(&self) -> bool {
+        !matches!(self.state, State::Startup | State::Drain)
+    }
+
+    /// Starts the next test of how much the path takes now.
+    pub fn probe_speed(&mut self) {
+        if matches!(self.state, State::Down | State::Cruise) {
+            self.start_refill();
+        }
+    }
 
     /// `in_flight` includes the packet.
     pub fn on_sent(&mut self, size: usize, in_flight: usize, now: Time) -> Snapshot {
