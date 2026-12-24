@@ -60,31 +60,48 @@ enum NatKind {
 
 struct Nat {
     kind: NatKind,
+    /// Public IP addresses. Each pair of a port and a destination uses one of them.
+    ips: u8,
     /// Port for a node, and for a symmetric one also for the destination.
     ports: HashMap<(usize, Option<SocketAddr>), u16>,
-    /// Where something was sent from each port.
-    sent: HashSet<(u16, SocketAddr)>,
+    /// Where something was sent from each address.
+    sent: HashSet<(SocketAddr, SocketAddr)>,
 }
 
 impl Nat {
+    fn new(kind: NatKind) -> Self {
+        Self { kind, ips: 1, ports: HashMap::new(), sent: HashSet::new() }
+    }
+
     fn ip(nat: usize) -> IpAddr {
         [11, 0, 0, nat as u8].into()
+    }
+
+    /// The NAT with this address.
+    fn find(ip: IpAddr) -> Option<usize> {
+        let IpAddr::V4(ip) = ip else { return None };
+        let [11, 0, _, nat] = ip.octets() else { return None };
+        Some(nat.into())
     }
 
     fn outgoing(&mut self, nat: usize, node: usize, to: SocketAddr) -> SocketAddr {
         let next = 1000 + self.ports.len() as u16;
         let destination = (self.kind == NatKind::Symmetric).then_some(to);
         let port = *self.ports.entry((node, destination)).or_insert(next);
-        self.sent.insert((port, to));
-        (Self::ip(nat), port).into()
+        let seed = u64::from(port) << 48 | u64::from(to.port()) << 32;
+        let IpAddr::V4(ip) = to.ip() else { panic!("{to}") };
+        let i = Rng(seed | u64::from(ip.to_bits())).below(self.ips.into()) as u8;
+        let source = ([11, 0, i, nat as u8], port).into();
+        self.sent.insert((source, to));
+        source
     }
 
-    fn incoming(&self, port: u16, from: SocketAddr) -> Option<usize> {
-        let node = self.ports.iter().find(|(_, p)| **p == port)?.0.0;
+    fn incoming(&self, to: SocketAddr, from: SocketAddr) -> Option<usize> {
+        let node = self.ports.iter().find(|(_, p)| **p == to.port())?.0.0;
         let open = match self.kind {
             NatKind::Open => true,
-            NatKind::Address => self.sent.iter().any(|(p, a)| *p == port && a.ip() == from.ip()),
-            NatKind::Port | NatKind::Symmetric => self.sent.contains(&(port, from)),
+            NatKind::Address => self.sent.iter().any(|(s, a)| *s == to && a.ip() == from.ip()),
+            NatKind::Port | NatKind::Symmetric => self.sent.contains(&(to, from)),
         };
         open.then_some(node)
     }
@@ -280,6 +297,8 @@ struct World {
     by_proxy: usize,
     /// Datagrams sent to the relay, whether they arrive or not.
     datagrams: usize,
+    /// The same from other ports than usual.
+    scouts: usize,
     relay_addrs: Vec<SocketAddr>,
     /// TCP connections with the relay that have no session, and since when.
     idle: BTreeMap<u64, Time>,
@@ -363,6 +382,7 @@ impl World {
             websocket_to_relay: true,
             by_proxy: 0,
             datagrams: 0,
+            scouts: 0,
             relay_addrs: vec![addr(RELAY)],
             idle: BTreeMap::new(),
             udp_direct: true,
@@ -418,7 +438,7 @@ impl World {
 
     /// Adds a NAT with nodes behind it, which use the relay.
     fn add_nat(&mut self, kind: NatKind, nodes: usize) -> Vec<usize> {
-        self.nats.push(Nat { kind, ports: HashMap::new(), sent: HashSet::new() });
+        self.nats.push(Nat::new(kind));
         let nat = self.nats.len() - 1;
         let add = |_| {
             let relay = (self.relay_addr(), vec![Access::Listed]);
@@ -457,8 +477,8 @@ impl World {
         if let Some(n) = index(to).filter(|n| !self.behind.contains_key(n)) {
             return (n == RELAY || n < self.nodes.len()).then_some((n, source));
         }
-        let nat = (0..self.nats.len()).find(|n| Nat::ip(*n) == to.ip() && Some(*n) != nat)?;
-        let node = self.nats[nat].incoming(to.port(), source)?;
+        let nat = Nat::find(to.ip()).filter(|n| Some(*n) != nat)?;
+        let node = self.nats[nat].incoming(to, source)?;
         // Others than the simulated nodes may have a port.
         (node < self.nodes.len()).then_some((node, source))
     }
@@ -598,6 +618,35 @@ impl World {
         self.queue.insert((self.now + delay, self.sequence), (receiver, source, packet));
     }
 
+    fn send_from_new_port(&mut self, node: usize, to: Remote, packet: Vec<u8>) {
+        assert_eq!(to.addr(), Some(addr(RELAY)));
+        let cards = self.cards.get(&node);
+        let used = |c: &&Card| c.up && (to.socket().is_none() || c.socket == to.socket());
+        let card = cards.map(|c| c.iter().find(used).cloned());
+        if card.as_ref().is_some_and(|c| c.as_ref().is_none_or(|c| c.silent)) {
+            return;
+        }
+        let nat = match card.flatten() {
+            Some(c) => c.nat,
+            None => self.behind.get(&node).copied(),
+        };
+        // Nobody gets answers there.
+        let nobody = usize::MAX / 2 + self.scouts * 10 + packet.len() % 10;
+        let port = 20_000 + self.sequence as u16 % 10_000;
+        let source = match nat {
+            Some(nat) => self.nats[nat].outgoing(nat, nobody + self.sequence as usize, addr(RELAY)),
+            None => (addr(node).ip(), port).into(),
+        };
+        self.sequence += 1;
+        if self.udp_to_relay
+            && !self.broken.contains(&(node, RELAY))
+            && self.rng.below(100) >= self.loss
+        {
+            let at = self.now + self.relay_delay;
+            self.queue.insert((at, self.sequence), (RELAY, Remote::Udp(source), packet));
+        }
+    }
+
     /// Everything that happens now, then waits for the next event.
     fn step(&mut self) {
         self.close_idle_tcp();
@@ -631,6 +680,10 @@ impl World {
                             true => self.connect_tcp(n, owner, a),
                             false => self.nodes[n].on_tcp_failed(owner, self.now),
                         }
+                    }
+                    Task::SendFromNewPorts(to, packets) => {
+                        self.scouts += packets.len();
+                        packets.into_iter().for_each(|p| self.send_from_new_port(n, to, p));
                     }
                     Task::ConnectByProxy(owner, _, host) => {
                         assert_eq!(host, "relay.test:1");
@@ -895,7 +948,11 @@ fn connections_survive_an_outage_of_the_relay() {
             }
         });
         assert!(w.relay_up);
-        assert_eq!(w.tcp.is_empty(), udp_afterwards);
+        match udp_afterwards {
+            // TCP may have been faster at first.
+            true => w.wait(60 * SECOND, |w| w.tcp.is_empty().then_some(())),
+            false => assert!(!w.tcp.is_empty()),
+        }
     }
 }
 
@@ -1463,6 +1520,112 @@ fn nodes_behind_nats_reach_each_other() {
             }
         }
     }
+}
+
+/// Some providers spread the packets of a node over several public addresses.
+#[test]
+fn nats_with_several_public_addresses_are_passed() {
+    // If both sides have such a NAT, there may be no pair of addresses that both use.
+    for (a, b, expected) in [(1, 2, 60), (3, 1, 56), (2, 2, 48), (3, 2, 45)] {
+        let mut direct = 0;
+        for seed in 0..60 {
+            let mut w = World::new(0, seed);
+            w.udp_direct = true;
+            let nodes = [a, b].map(|ips| {
+                let n = w.add_nat(NatKind::Port, 1)[0];
+                let nat = w.nats.last_mut().unwrap();
+                nat.ips = ips;
+                // Other ports, so that the choice of the address differs.
+                let others = (0..seed as u16).map(|i| ((usize::MAX - i as usize, None), 1000 + i));
+                nat.ports.extend(others);
+                n
+            });
+            w.run(3 * SECOND);
+            let ends = connected(&mut w, nodes[0], nodes[1]);
+            w.run(2 * SECOND);
+            direct += usize::from(ends.iter().all(|e| is_direct(&w, *e)));
+            w.transfer(ends[0], ends[1], 50_000, |_, _| {});
+        }
+        assert!(direct >= expected, "{a} and {b}: {direct} of 60");
+    }
+}
+
+/// The public addresses that a node knows of, with those that the relay saw first.
+fn public(w: &World, node: usize) -> Vec<SocketAddr> {
+    w.nodes[node].observed().map(|c| c.addr).collect()
+}
+
+#[test]
+fn looking_for_public_addresses_ends_soon() {
+    for (ips, loss) in [(1, 0), (2, 0), (2, 30)] {
+        let mut complete = 0;
+        for seed in 0..10 {
+            let mut w = World::new(0, seed);
+            let n = w.add_nat(NatKind::Port, 1)[0];
+            w.nats[0].ips = ips;
+            w.loss = loss;
+            // With many losses, the session may use TCP at first.
+            w.wait(120 * SECOND, |w| (w.scouts == 8).then_some(()));
+            w.run(SECOND);
+            w.loss = 0;
+            let found = public(&w, n);
+            complete += usize::from(found.len() == usize::from(ips));
+            assert!(found.iter().all(|a| a.port() == found[0].port()));
+            // Others learn all of them.
+            assert!(found.iter().all(|a| w.nodes[n].addr().direct.contains(a)));
+            // After losses, there may be another session.
+            if loss == 0 {
+                w.run(600 * SECOND);
+                assert_eq!((w.scouts, public(&w, n)), (8, found));
+            }
+        }
+        assert!(complete >= if loss == 0 { 10 } else { 6 }, "{ips} {loss}: {complete}");
+    }
+}
+
+#[test]
+fn only_some_public_addresses_are_announced() {
+    let mut w = World::new(0, 1);
+    let n = w.add_nat(NatKind::Port, 1)[0];
+    w.nats[0].ips = 200;
+    w.wait(5 * SECOND, |w| (w.scouts == 4).then_some(()));
+    // The second round is not forgotten if nothing else happens.
+    assert!(w.nodes[n].next_wakeup() <= w.now + SECOND);
+    w.run(3 * SECOND);
+    let found = public(&w, n);
+    assert_eq!((w.scouts, found.len()), (8, 4));
+    let seen = w.relay.clients.keys().next().unwrap().addr();
+    assert_eq!(seen, Some(found[0]), "the one that is certain comes first");
+}
+
+#[test]
+fn public_addresses_of_another_network_are_found_again() {
+    let mut w = World::new(0, 1);
+    let n = w.add_nat(NatKind::Port, 1)[0];
+    w.nats[0].ips = 2;
+    w.run(20 * SECOND);
+    let old = public(&w, n);
+    // Changes that follow each other quickly are not all looked at.
+    for nat in 1..4 {
+        w.nats.push(Nat::new(NatKind::Port));
+        w.nats[nat].ips = 2;
+        w.behind.insert(n, nat);
+        w.run(20 * SECOND);
+    }
+    w.run(60 * SECOND);
+    let new = public(&w, n);
+    assert!(new.len() == 2 && new.iter().all(|a| !old.contains(a)), "{old:?} {new:?}");
+    assert!(new.iter().all(|a| Nat::find(a.ip()) == Some(3)), "{new:?}");
+    assert!(w.scouts <= 24, "{}", w.scouts);
+}
+
+#[test]
+fn public_addresses_are_not_looked_for_without_direct_paths() {
+    let mut w = World::new(0, 1);
+    let relay = (w.relay_addr(), vec![Access::Listed]);
+    let n = w.add(Options { relay_only: true, ..options(new_key(), vec![relay]) });
+    w.run(10 * SECOND);
+    assert!(w.nodes[n].online_relays().len() == 1 && w.scouts == 0);
 }
 
 #[test]

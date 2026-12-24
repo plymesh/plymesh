@@ -8,9 +8,12 @@
 //! Without UDP, nodes cannot find direct paths, and a lost TCP packet holds up all others.
 //! So while the session uses something else, UDP is tried again and again, and the session
 //! moves there without an interruption.
+//!
+//! Some NATs spread the packets of a node over several public addresses. To find them, a
+//! few packets are sent to the relay from other ports, and it tells where they came from.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,6 +59,14 @@ const UDP_INTERVAL: Duration = Duration::from_secs(60);
 /// Before the first attempt if UDP has just failed, doubled each time.
 const MIN_UDP_PAUSE: Duration = Duration::from_secs(30);
 const MAX_UDP_PAUSE: Duration = Duration::from_secs(600);
+/// Packets from other ports that look for public addresses, and how often. With two
+/// addresses, one of them remains unknown once in 256 times.
+const SCOUTS: usize = 4;
+const SCOUT_ROUNDS: u32 = 2;
+const SCOUT_PAUSE: Duration = Duration::from_secs(1);
+/// Before looking again, if the address changes often.
+const SCOUT_AGAIN: Duration = Duration::from_secs(60);
+const MAX_PUBLIC: usize = 4;
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
 
@@ -68,6 +79,9 @@ pub enum Task {
     ConnectWebSocket(SocketAddr),
     /// The same through a proxy, given the position in the list of the relay's hosts.
     ConnectByProxy(usize),
+    /// Send each of these packets from a port that is not used for anything else, on the
+    /// same network interface. Answers to them arrive elsewhere.
+    SendFromNewPorts(Remote, Vec<Vec<u8>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +120,17 @@ struct Other {
     pings: u32,
 }
 
+/// The search for the public addresses of the NAT that a socket is behind.
+struct Scouting {
+    to: Remote,
+    /// The first one is that of the socket itself.
+    found: Vec<IpAddr>,
+    started: Time,
+    /// Still to come, and when.
+    rounds: u32,
+    next: Time,
+}
+
 struct Online {
     remote: Remote,
     /// Where to try UDP, unless nobody knows the relay's address.
@@ -128,6 +153,46 @@ struct Online {
     announced: bool,
     /// This node's address as the relay sees it.
     observed: Option<Candidate>,
+    /// For each socket.
+    scouting: Vec<Scouting>,
+}
+
+impl Online {
+    /// The address of this node on each way over UDP.
+    fn seen(&self) -> impl Iterator<Item = (Remote, SocketAddr)> {
+        let own = self.observed.filter(|_| self.remote.is_udp()).map(|c| (self.remote, c));
+        let others = self.others.iter().filter_map(|w| Some((w.remote, w.observed?)));
+        let all = own.into_iter().chain(others);
+        all.filter(|(_, c)| c.transport == Transport::Udp).map(|(r, c)| (r, c.addr))
+    }
+
+    /// Looks for further public addresses of sockets for which this was not done yet.
+    fn scout(&mut self, now: Time) {
+        for (to, addr) in self.seen().collect::<Vec<_>>() {
+            // With IPv6, there is usually no NAT.
+            if !addr.is_ipv4() {
+                continue;
+            }
+            match self.scouting.iter_mut().find(|s| s.to.socket() == to.socket()) {
+                Some(s) if s.found[0] == addr.ip() => {}
+                Some(s) => {
+                    // Probably another network, unless this one is known already.
+                    match s.found.iter().position(|ip| *ip == addr.ip()) {
+                        Some(i) => s.found.swap(0, i),
+                        None => s.found = vec![addr.ip()],
+                    }
+                    (s.rounds, s.next) = (SCOUT_ROUNDS, now.max(s.started + SCOUT_AGAIN));
+                }
+                None => self.scouting.push(Scouting {
+                    to,
+                    found: vec![addr.ip()],
+                    started: now,
+                    rounds: SCOUT_ROUNDS,
+                    next: now,
+                }),
+            }
+        }
+    }
 }
 
 enum State {
@@ -158,6 +223,8 @@ pub struct Relay {
     node: NodeId,
     config: Config,
     nics: Arc<Nics>,
+    /// Look for further public addresses, which only direct paths need.
+    pub scouts: bool,
     registrations: Vec<Registration>,
     state: State,
     attempts: Vec<(Remote, Attempt)>,
@@ -204,6 +271,7 @@ impl Relay {
             node,
             config: Config::new(key, Purpose::Relay, control::RELAY_PROTOCOL)?,
             nics,
+            scouts: true,
             registrations: registrations.collect(),
             state: State::Waiting { until: now },
             attempts: Vec::new(),
@@ -234,9 +302,21 @@ impl Relay {
     /// Where packets from this node's UDP sockets seem to come from.
     pub fn observed(&self) -> Vec<SocketAddr> {
         let State::Online(o) = &self.state else { return Vec::new() };
-        let first = o.observed.filter(|_| o.remote.is_udp());
-        let all = first.into_iter().chain(o.others.iter().filter_map(|w| w.observed));
-        all.filter(|c| c.transport == Transport::Udp).map(|c| c.addr).collect()
+        o.seen().map(|(_, addr)| addr).collect()
+    }
+
+    /// Where else they may seem to come from for others than the relay, if the NAT has
+    /// several addresses and keeps the port.
+    pub fn alternatives(&self) -> Vec<SocketAddr> {
+        let State::Online(o) = &self.state else { return Vec::new() };
+        let mut out = Vec::new();
+        for (to, addr) in o.seen() {
+            let same = |s: &&Scouting| s.to.socket() == to.socket();
+            let found = o.scouting.iter().find(same).into_iter().flat_map(|s| &s.found);
+            let others = found.filter(|ip| **ip != addr.ip());
+            out.extend(others.map(|ip| SocketAddr::new(*ip, addr.port())));
+        }
+        out
     }
 
     pub fn is_online(&self) -> bool {
@@ -411,6 +491,7 @@ impl Relay {
             State::Online(o) => {
                 let ways = o.addr.map_or(Vec::new(), |a| self.nics.ways(a));
                 o.others.retain(|w| ways.contains(&w.remote));
+                o.scouting.retain(|s| self.nics.has_socket_of(&s.to));
                 for remote in ways {
                     if remote != o.remote && !o.others.iter().any(|w| w.remote == remote) {
                         o.others.push(Other { remote, observed: None, next_ping: now, pings: 0 });
@@ -511,6 +592,7 @@ impl Relay {
             pings: 0,
             announced: false,
             observed: None,
+            scouting: Vec::new(),
         }));
     }
 
@@ -624,6 +706,9 @@ impl Relay {
                     o.announced = true;
                     self.changes.push_back(Change::Online);
                 }
+                if self.scouts {
+                    o.scout(now);
+                }
                 self.start_lookups(now);
             }
             FromRelay::Found { request, address } => {
@@ -662,6 +747,18 @@ impl Relay {
                     self.send(&ToRelay::Ping { nonce: nonce_of(None), padding: 0 }, now);
                 }
             }
+            FromRelay::Pong { nonce, observed } if nonce & SCOUT != 0 => {
+                let asked = |s: &&mut Scouting| nonce_of(Some(&s.to)) | SCOUT == nonce;
+                let Some(s) = o.scouting.iter_mut().find(asked) else { return };
+                let ip = observed.addr.ip();
+                let is_new = observed.transport == Transport::Udp && !s.found.contains(&ip);
+                if is_new && ip.is_ipv4() && s.found.len() < MAX_PUBLIC {
+                    s.found.push(ip);
+                    if o.announced {
+                        self.changes.push_back(Change::Observed);
+                    }
+                }
+            }
             FromRelay::Pong { nonce, observed } => {
                 let old = if nonce == nonce_of(None) {
                     if std::mem::take(&mut o.moving) {
@@ -678,6 +775,9 @@ impl Relay {
                     w.next_ping = now + PING_INTERVAL;
                     w.observed.replace(observed)
                 };
+                if self.scouts {
+                    o.scout(now);
+                }
                 if o.announced && old != Some(observed) {
                     self.changes.push_back(Change::Observed);
                 }
@@ -847,6 +947,21 @@ impl Relay {
             }
             pings.push(w.remote);
         }
+        for s in o.scouting.iter_mut().filter(|s| s.rounds > 0 && now >= s.next) {
+            match s.rounds == SCOUT_ROUNDS {
+                true => {
+                    s.started = now;
+                    s.found.truncate(1);
+                }
+                // What was not found again is gone.
+                false => self.changes.push_back(Change::Observed),
+            }
+            (s.rounds, s.next) = (s.rounds - 1, now + SCOUT_PAUSE);
+            let ping = ToRelay::Ping { nonce: nonce_of(Some(&s.to)) | SCOUT, padding: 0 };
+            let Ok(ping) = ping.encode() else { continue };
+            let packets = (0..SCOUTS).filter_map(|_| o.session.seal(o.path, &ping, now).ok());
+            self.tasks.push_back(Task::SendFromNewPorts(s.to, packets.collect()));
+        }
         messages.iter().for_each(|m| self.send(m, now));
         for to in pings {
             let nonce = nonce_of(Some(&to));
@@ -875,12 +990,16 @@ impl Relay {
                     .chain(o.session.next_wakeup())
                     .chain([o.next_ping])
                     .chain(o.others.iter().map(|w| w.next_ping))
+                    .chain(o.scouting.iter().filter(|s| s.rounds > 0).map(|s| s.next))
                     .min()
             }
         };
         state.into_iter().chain(attempts).min().filter(|at| *at < Time::MAX)
     }
 }
+
+/// Marks answers to packets from other ports.
+const SCOUT: u64 = 1 << 63;
 
 /// Tells apart what the relay sees at each socket: zero is for the one in use.
 fn nonce_of(remote: Option<&Remote>) -> u64 {

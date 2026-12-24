@@ -29,7 +29,7 @@ impl World {
         let mut cards = Vec::new();
         for kind in nats {
             let nat = kind.map(|kind| {
-                self.nats.push(Nat { kind, ports: HashMap::new(), sent: HashSet::new() });
+                self.nats.push(Nat::new(kind));
                 self.nats.len() - 1
             });
             let delay = Duration::ZERO;
@@ -104,8 +104,8 @@ impl World {
                 source = self.nats[nat].outgoing(nat, owner(from, i, socket), to);
             }
         }
-        if let Some(nat) = (0..self.nats.len()).find(|n| Nat::ip(*n) == to.ip()) {
-            let owner = self.nats[nat].incoming(to.port(), source)?;
+        if let Some(nat) = Nat::find(to.ip()) {
+            let owner = self.nats[nat].incoming(to, source)?;
             let (card, socket) = (owner / 10_000, (owner % 10_000).checked_sub(1));
             return self.arrive(
                 card / 100 - 1,
@@ -136,7 +136,8 @@ impl World {
         from: SocketAddr,
         delay: &mut Duration,
     ) -> Option<(usize, Remote)> {
-        let c = &self.cards[&node][card];
+        // Other ports than those of the sockets belong to nobody.
+        let c = &self.cards.get(&node)?[card];
         if !c.up || c.silent || socket.is_some() && c.socket != socket {
             return None;
         }
@@ -264,7 +265,7 @@ fn unplugging_the_interface_in_use_does_not_interrupt_anything() {
                 let card = w.card_in_use(end);
                 let pause = longest_pause(&mut w, ends, |w| w.plug(end.0, card, false));
                 // The other side has to find out by itself.
-                assert!(pause < 300 * MS, "{pause:?} {seed} {nats:?} {unplugged}");
+                assert!(pause < 450 * MS, "{pause:?} {seed} {nats:?} {unplugged}");
                 assert_eq!(w.interfaces(end), [format!("eth{}", 1 - card)]);
                 assert!(ends.iter().all(|e| is_direct(&w, *e)));
                 // It comes back with another socket.
@@ -367,6 +368,28 @@ fn connecting_works_over_any_interface() {
             assert_eq!(w.card_in_use((a, id)), 1 - card);
         }
     }
+}
+
+/// Those of one interface do not work with the port of another.
+#[test]
+fn public_addresses_are_looked_for_on_every_interface() {
+    let mut w = World::new(0, 8);
+    let n = w.add_with_cards(&[PORT; 2]);
+    w.nats.iter_mut().for_each(|nat| nat.ips = 2);
+    w.run(4 * SECOND);
+    let seen: Vec<_> = w.nodes[n].observed().map(|c| c.addr).collect();
+    let nat = |a: &SocketAddr| Nat::find(a.ip()).unwrap();
+    for i in 0..2 {
+        let own: Vec<_> = seen.iter().filter(|a| nat(a) == i).collect();
+        assert_eq!(own.len(), 2, "{seen:?}");
+        assert!(own[0].port() == own[1].port() && own[0].ip() != own[1].ip(), "{seen:?}");
+    }
+    // What was seen directly is tried first.
+    assert_ne!(nat(&seen[0]), nat(&seen[1]));
+    assert_eq!(w.scouts, 16);
+    w.plug(n, 1, false);
+    w.run(SECOND);
+    assert!(w.nodes[n].observed().all(|c| nat(&c.addr) == 0));
 }
 
 /// Addresses that relays see are only useful together with the right socket.

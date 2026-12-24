@@ -539,6 +539,28 @@ fn a_new_address_needs_the_right_answer_from_there() {
     assert!(net.passes((b, at_b), (a, at_a)));
 }
 
+/// So nodes can find out whether their NAT has several public addresses.
+#[test]
+fn packets_from_several_ports_show_where_they_come_from() {
+    let mut net = Net::new(settings());
+    let [a, b] = [1, 2].map(|n| net.connect(udp(n)));
+    let (at_a, at_b) = (net.token(a), net.token(b));
+    let now = net.now;
+    for n in 70..78 {
+        let ping = net.node(a).seal(&ToRelay::Ping { nonce: 1 << 63 | 1, padding: 0 }, now);
+        net.relay.receive(udp(n), &ping, now, NOW);
+        let sent: Vec<_> = std::iter::from_fn(|| net.relay.poll(now, NOW)).collect();
+        let answer = sent.iter().find(|(to, _)| *to == udp(1)).unwrap();
+        net.node(a).receive(&answer.1, now);
+        let Some(FromRelay::Pong { nonce, observed }) = net.node(a).messages.pop() else {
+            panic!()
+        };
+        assert_eq!((nonce, Some(observed.addr)), (1 << 63 | 1, udp(n).addr()));
+    }
+    // The session stays where it is.
+    assert!(net.passes((a, at_a), (b, at_b)) && net.passes((b, at_b), (a, at_a)));
+}
+
 /// So the node learns whether large packets get through before it leaves TCP.
 #[test]
 fn questions_to_new_addresses_are_as_large_as_what_came_from_there() {

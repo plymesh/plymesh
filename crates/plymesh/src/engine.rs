@@ -172,6 +172,9 @@ pub enum Task {
     ConnectWebSocket(Owner, SocketAddr),
     /// The same through the proxy, to a host name with a port.
     ConnectByProxy(Owner, Proxy, String),
+    /// Send each packet from a new port of the same network interface, whose answers are
+    /// not needed.
+    SendFromNewPorts(Remote, Vec<Vec<u8>>),
 }
 
 /// What a TCP connection is for.
@@ -336,7 +339,8 @@ impl Engine {
         }
         let proxied = if self.proxy.is_some() { addr.hosts.len() } else { 0 };
         let nics = self.nics.clone();
-        let relay = Relay::new(self.key.clone(), addr.node, access, nics, proxied, now)?;
+        let mut relay = Relay::new(self.key.clone(), addr.node, access, nics, proxied, now)?;
+        relay.scouts = !self.relay_only;
         let id = self.next_relay;
         self.next_relay += 1;
         self.relays.insert(id, Home { addr, relay, own, used: true });
@@ -376,6 +380,7 @@ impl Engine {
                     relay::Task::Resolve => Task::Resolve(*i),
                     relay::Task::ConnectTcp(a) => Task::ConnectTcp(Owner::Relay(*i), a),
                     relay::Task::ConnectWebSocket(a) => Task::ConnectWebSocket(Owner::Relay(*i), a),
+                    relay::Task::SendFromNewPorts(to, p) => Task::SendFromNewPorts(to, p),
                     relay::Task::ConnectByProxy(host) => {
                         let host = h.addr.hosts[host].clone();
                         Task::ConnectByProxy(Owner::Relay(*i), self.proxy.clone()?, host)
@@ -496,7 +501,9 @@ impl Engine {
     }
 
     fn observed(&self) -> impl Iterator<Item = Candidate> {
-        let all = self.relays.values().flat_map(|h| h.relay.observed());
+        let relays = || self.relays.values().map(|h| &h.relay);
+        let others = relays().flat_map(Relay::alternatives);
+        let all = relays().flat_map(Relay::observed).chain(others);
         all.map(|addr| Candidate { transport: Transport::Udp, addr })
     }
 

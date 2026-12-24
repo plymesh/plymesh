@@ -168,6 +168,10 @@ pub fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
 }
 
 fn bind_to(addr: SocketAddr, interface: Option<&Interface>) -> io::Result<UdpSocket> {
+    UdpSocket::from_std(udp(addr, interface)?)
+}
+
+fn udp(addr: SocketAddr, interface: Option<&Interface>) -> io::Result<std::net::UdpSocket> {
     let s = socket(addr, Type::DGRAM, Protocol::UDP)?;
     if let Some(i) = interface {
         // Without this, the address of the socket still helps with most systems.
@@ -177,7 +181,7 @@ fn bind_to(addr: SocketAddr, interface: Option<&Interface>) -> io::Result<UdpSoc
     let _ = s.set_recv_buffer_size(SOCKET_BUFFER);
     let _ = s.set_send_buffer_size(SOCKET_BUFFER);
     s.bind(&addr.into())?;
-    UdpSocket::from_std(s.into())
+    Ok(s.into())
 }
 
 /// Any port, with IPv6 only if the system has it.
@@ -570,6 +574,15 @@ impl Driver {
                     let _ = sender.send(event).await;
                 });
             }
+            Task::SendFromNewPorts(to, packets) => {
+                let Some(addr) = to.addr() else { return };
+                for packet in packets {
+                    // Closing it at once is fine, because the answer arrives elsewhere.
+                    if let Ok(socket) = self.new_port(&to) {
+                        let _ = socket.send_to(&packet, addr);
+                    }
+                }
+            }
             Task::ConnectByProxy(owner, proxy, host) => {
                 let local = self.tcp_local.iter().map(|l| SocketAddr::new(l.ip(), 0));
                 let local: Vec<_> = local.collect();
@@ -588,6 +601,20 @@ impl Driver {
                 });
             }
         }
+    }
+
+    /// A socket like the one for sending there, but with another port. It is not one of the
+    /// runtime, because those cannot send at once.
+    fn new_port(&self, to: &Remote) -> io::Result<std::net::UdpSocket> {
+        let find = |s| self.nics.iter().find(|(n, _)| n.socket == s).map(|(n, _)| n);
+        if let Some(nic) = to.socket().and_then(find) {
+            let all = interfaces()?;
+            let interface = all.iter().find(|i| i.name == nic.name);
+            return udp(SocketAddr::new(nic.addr.ip(), 0), interface);
+        }
+        let ipv4 = to.addr().is_some_and(|a| a.is_ipv4());
+        let usual = self.udp.iter().find(|u| u.ipv4 == ipv4).ok_or(io::ErrorKind::NotFound)?;
+        udp(SocketAddr::new(usual.socket.local_addr()?.ip(), 0), None)
     }
 
     /// Starts using a connection. Without an owner, somebody else has made it.
@@ -874,6 +901,35 @@ mod tests {
         assert!(d.nics.is_empty() && !left.is_empty());
         d.update_nics(&all);
         assert!(d.nics.len() == 2 && sockets(&d).iter().all(|s| !before.contains(s)));
+    }
+
+    #[tokio::test]
+    async fn packets_can_be_sent_from_new_ports() {
+        let mut d = driver(false, Ipv4Addr::UNSPECIFIED.into());
+        d.update_nics(&fake_interfaces());
+        let nic = d.nics.iter().find(|(n, _)| n.addr.ip() == LOCAL).unwrap().0.clone();
+        let peer = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        let addr = peer.local_addr().unwrap();
+        let usual = d.udp[0].socket.local_addr().unwrap().port();
+        for to in [Remote::Udp(addr), Remote::UdpFrom { socket: nic.socket, addr }] {
+            let packets = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+            let shared = d.shared.clone();
+            d.start_task(Task::SendFromNewPorts(to, packets), &shared.lock());
+            let mut ports = vec![usual, nic.addr.port()];
+            for _ in 0..3 {
+                let mut buf = [0; 9];
+                let received = timeout(Duration::from_secs(5), peer.recv_from(&mut buf));
+                let (len, from) = received.await.unwrap().unwrap();
+                assert_eq!((len, from.ip()), (1, LOCAL));
+                ports.push(from.port());
+            }
+            ports.sort();
+            ports.dedup();
+            assert_eq!(ports.len(), 5);
+        }
+        // Without a suitable socket, nothing happens.
+        let ipv6 = Remote::Udp((Ipv6Addr::LOCALHOST, 9).into());
+        assert!(d.new_port(&ipv6).is_err());
     }
 
     #[tokio::test]
