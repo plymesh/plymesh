@@ -66,6 +66,7 @@ fn sessions_return_to_udp_without_an_interruption() {
         let lost = |w: &mut World| w.nodes[0].with(a, |c| c.stats().lost_packets).unwrap();
         let lost_before = lost(&mut w);
         let (mut last, mut longest, mut moved) = ((w.now, 0), Duration::ZERO, None);
+        let mut window = 0;
         w.transfer((0, a), (1, b), 16 << 20, |w, received| {
             if received != last.1 {
                 longest = longest.max(w.now - last.0);
@@ -73,6 +74,7 @@ fn sessions_return_to_udp_without_an_interruption() {
             }
             if received > 4 << 20 && !w.udp_to_relay {
                 w.udp_to_relay = true;
+                window = w.nodes[0].with(a, |c| c.stats().congestion_window).unwrap();
                 let local =
                     Candidate { transport: Transport::Udp, addr: ([10, 9, 9, 9], 1).into() };
                 (0..2).for_each(|n| w.nodes[n].set_local(vec![local], w.now));
@@ -86,7 +88,10 @@ fn sessions_return_to_udp_without_an_interruption() {
         // Packets that are still on their way arrive, but some seem lost because others
         // overtake them.
         let lost = lost(&mut w) - lost_before;
-        assert!(lost < 1000, "{lost} packets lost");
+        assert!(
+            lost as usize * plymesh_proto::MAX_PACKET < window,
+            "{lost} packets lost, {window}"
+        );
         // Neither side had to connect again, and TCP ends.
         assert_eq!(w.relay.handshakes, handshakes);
         w.run(12 * SECOND);
