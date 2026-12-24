@@ -1,8 +1,12 @@
-//! How fast to send on a path: round trip time, CUBIC (RFC 9438) and pacing.
+//! How fast to send on a path: round trip time, congestion control and pacing.
+
+mod bbr;
 
 use std::time::Duration;
 
 use plymesh_proto::{MAX_PACKET, Time};
+
+use bbr::{Bbr, Snapshot};
 
 const MSS: f64 = MAX_PACKET as f64;
 const INITIAL_WINDOW: f64 = 10.0 * MSS;
@@ -71,6 +75,143 @@ impl Rtt {
     }
 }
 
+/// How a connection finds out how fast it may send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Congestion {
+    /// Measures how fast data arrives. Works well on paths that lose packets.
+    #[default]
+    Bbr,
+    /// Slows down whenever something is lost, as most of the internet does.
+    Cubic,
+}
+
+/// What to remember about a packet.
+#[derive(Debug, Clone, Copy)]
+pub struct Sent {
+    pub number: u64,
+    pub at: Time,
+    pub size: usize,
+    snapshot: Snapshot,
+}
+
+/// One of the algorithms, for one path. Sizes are in bytes.
+#[derive(Debug, Clone)]
+pub enum Controller {
+    Bbr(Box<Bbr>),
+    Cubic(Cubic),
+}
+
+impl Controller {
+    pub fn new(kind: Congestion, now: Time) -> Self {
+        match kind {
+            Congestion::Bbr => Self::Bbr(Box::new(Bbr::new(now))),
+            Congestion::Cubic => Self::Cubic(Cubic::default()),
+        }
+    }
+
+    pub fn kind(&self) -> Congestion {
+        match self {
+            Self::Bbr(_) => Congestion::Bbr,
+            Self::Cubic(_) => Congestion::Cubic,
+        }
+    }
+
+    /// How much may be on its way.
+    pub fn window(&self) -> usize {
+        match self {
+            Self::Bbr(b) => b.window() as usize,
+            Self::Cubic(c) => c.window(),
+        }
+    }
+
+    /// Bytes per second.
+    pub fn rate(&self, rtt: Duration) -> f64 {
+        match self {
+            Self::Bbr(b) => b.rate(),
+            Self::Cubic(c) => c.rate(rtt),
+        }
+    }
+
+    /// `in_flight` includes the packet.
+    pub fn on_sent(&mut self, number: u64, size: usize, in_flight: usize, now: Time) -> Sent {
+        let snapshot = match self {
+            Self::Bbr(b) => b.on_sent(size, in_flight, now),
+            Self::Cubic(_) => Snapshot::default(),
+        };
+        Sent { number, at: now, size, snapshot }
+    }
+
+    /// `grow` tells whether this means that the window was large enough.
+    pub fn on_packet_acked(&mut self, p: &Sent, grow: bool, rtt: Duration, now: Time) {
+        match self {
+            Self::Bbr(b) => b.on_packet_acked(&p.snapshot, p.at, p.number, p.size, now),
+            Self::Cubic(c) if grow => c.on_ack(p.size, rtt, now),
+            Self::Cubic(_) => {}
+        }
+    }
+
+    /// A packet that was reported as lost was acknowledged.
+    pub fn on_late_packet(&mut self, p: &Sent) {
+        if let Self::Bbr(b) = self {
+            b.on_late_packet(p.size);
+        }
+    }
+
+    pub fn on_packet_lost(&mut self, p: &Sent, now: Time) {
+        if let Self::Bbr(b) = self {
+            b.on_packet_lost(&p.snapshot, p.size, now);
+        }
+    }
+
+    /// Losses begin, at most once per round trip. Returns what [`undo`](Self::undo) needs.
+    pub fn on_loss(&mut self) -> Option<Cubic> {
+        match self {
+            Self::Bbr(b) => {
+                b.on_loss_event();
+                None
+            }
+            Self::Cubic(c) => {
+                let before = c.clone();
+                c.on_loss();
+                Some(before)
+            }
+        }
+    }
+
+    /// The losses since then were none.
+    pub fn undo(&mut self, before: Option<Cubic>) {
+        match (self, before) {
+            (Self::Bbr(b), _) => b.undo(),
+            (Self::Cubic(c), Some(before)) => c.undo(before),
+            _ => {}
+        }
+    }
+
+    /// Call after everything in an acknowledgement was reported.
+    pub fn on_ack(&mut self, rtt: Option<Duration>, in_flight: usize, now: Time) {
+        if let Self::Bbr(b) = self {
+            b.on_ack(rtt, in_flight, now);
+        }
+    }
+
+    /// There is nothing to send although the window has room.
+    pub fn on_idle(&mut self, in_flight: usize) {
+        if let Self::Bbr(b) = self {
+            b.on_idle(in_flight);
+        }
+    }
+
+    /// Nothing got through for a long time.
+    pub fn collapse(&mut self, now: Time) {
+        match self {
+            Self::Bbr(b) => b.collapse(now),
+            Self::Cubic(c) => c.collapse(),
+        }
+    }
+}
+
+/// CUBIC, see RFC 9438.
 #[derive(Debug, Clone)]
 pub struct Cubic {
     window: f64,
@@ -150,6 +291,12 @@ impl Cubic {
         self.on_loss();
         self.window = MIN_WINDOW;
     }
+
+    /// Bytes per second.
+    pub fn rate(&self, rtt: Duration) -> f64 {
+        let gain = if self.in_slow_start() { 2.0 } else { 1.25 };
+        gain * self.window / rtt.as_secs_f64().max(1e-4)
+    }
 }
 
 /// Spreads packets over the round trip, because bursts overflow queues on the way.
@@ -180,12 +327,6 @@ impl Pacer {
 
     pub fn sent(&mut self, bytes: usize) {
         self.tokens -= bytes as f64;
-    }
-
-    /// Bytes per second for a window.
-    pub fn rate(cubic: &Cubic, rtt: Duration) -> f64 {
-        let gain = if cubic.in_slow_start() { 2.0 } else { 1.25 };
-        gain * cubic.window / rtt.as_secs_f64().max(1e-4)
     }
 }
 

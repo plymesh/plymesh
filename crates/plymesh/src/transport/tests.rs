@@ -15,9 +15,12 @@ use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::listener::{Limits, Listener};
 use plymesh_proto::session::{Session, Signal};
 
+use super::congestion::Congestion;
 use super::connection::*;
 use super::frame::{Ack, Frame};
 use plymesh_proto::control::{Candidate, Candidates, Transport};
+
+mod shared;
 
 const MS: Duration = Duration::from_millis(1);
 const SECOND: Duration = Duration::from_secs(1);
@@ -71,6 +74,10 @@ fn pair_at(remote: Remote, settings: [Settings; 2]) -> [Connection; 2] {
 
 fn pair_with(settings: [Settings; 2]) -> [Connection; 2] {
     pair_at(remote(), settings)
+}
+
+fn cubic() -> Settings {
+    Settings { congestion: Congestion::Cubic, ..Settings::default() }
 }
 
 fn pair() -> [Connection; 2] {
@@ -283,7 +290,7 @@ fn a_clean_link_is_used_fully() {
 #[test]
 fn random_loss_reduces_speed_but_not_much() {
     let mut net = Net::new(Link { loss: 1, rate: 2_500_000, ..CLEAN }, 1);
-    let mut ends = pair();
+    let mut ends = pair_with([cubic(); 2]);
     let size = 5_000_000;
     let took = transfer(&mut net, &mut ends, size).unwrap();
     let rate = size as f64 / took.as_secs_f64();
@@ -294,7 +301,9 @@ fn random_loss_reduces_speed_but_not_much() {
 /// Packets that overtake each other are not lost.
 #[test]
 fn a_changing_order_costs_little() {
-    for (jitter, share) in [(1, 0.8), (3, 0.8), (10, 0.7), (30, 0.45)] {
+    // Learning about it takes some packets that are sent twice.
+    for (jitter, share, most) in [(1, 0.8, 1.15), (3, 0.8, 1.15), (10, 0.7, 1.15), (30, 0.45, 1.25)]
+    {
         let mut net = Net::new(Link { jitter: MS * jitter, ..CLEAN }, 1);
         let mut ends = pair();
         let size = 30_000_000;
@@ -303,11 +312,11 @@ fn a_changing_order_costs_little() {
         let stats = ends[0].stats();
         assert!(rate > share * CLEAN.rate as f64, "{jitter} ms: {rate} {stats:?} {}", net.dropped);
         let repeated = stats.sent_bytes as f64 / size as f64;
-        assert!(repeated < 1.15, "{jitter} ms: {repeated}");
+        assert!(repeated < most, "{jitter} ms: {repeated}");
     }
     // Real losses still count.
     let mut net = Net::new(Link { loss: 1, jitter: 3 * MS, rate: 2_500_000, ..CLEAN }, 1);
-    let mut ends = pair();
+    let mut ends = pair_with([cubic(); 2]);
     let size = 5_000_000;
     let took = transfer(&mut net, &mut ends, size).unwrap();
     let rate = size as f64 / took.as_secs_f64();
@@ -757,6 +766,38 @@ fn the_window_grows_for_long_fast_links() {
     let took = transfer(&mut net, &mut ends, size).unwrap();
     let rate = size as f64 / took.as_secs_f64();
     assert!(rate > 0.7 * link.rate as f64, "{rate} {:?} {}", ends[0].stats(), net.dropped);
+}
+
+/// The first window is too small for such a path if packets get lost.
+#[test]
+fn the_receiver_allows_more_if_it_reads_quickly() {
+    let link = Link { loss: 5, delay: 100 * MS, rate: 12_500_000, queue: 1 << 20, ..CLEAN };
+    let time = |stream_window| {
+        let mut net = Net::new(link, 1);
+        let mut ends = pair_with([Settings { stream_window, ..Settings::default() }; 2]);
+        transfer(&mut net, &mut ends, 60_000_000).unwrap()
+    };
+    let (fixed, growing) = (time(4 << 20), time(Settings::default().stream_window));
+    assert!(growing < fixed * 3 / 4, "{growing:?} {fixed:?}");
+}
+
+/// Nobody can make this side store more by sending much.
+#[test]
+fn an_application_that_does_not_read_needs_no_more_memory() {
+    let mut net = Net::new(CLEAN, 1);
+    let mut ends = pair();
+    let id = ends[0].open(W).unwrap();
+    let mut written = 0;
+    net.run(&mut ends, 5 * SECOND, |ends, _| {
+        while let Ok(n) = ends[0].write(id, &[0; 10_000], W) {
+            written += n;
+        }
+        // Slowly.
+        let _ = ends[1].read(id, &mut [0; 10], W);
+        false
+    });
+    let arrived = ends[1].stats().received_bytes;
+    assert!((4_000_000..5_000_000).contains(&arrived), "{arrived}");
 }
 
 // Hostile peers

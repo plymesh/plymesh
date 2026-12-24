@@ -13,6 +13,7 @@ use plymesh_proto::session::{Event, MAX_PAYLOAD, PathId, Session, Signal};
 use plymesh_proto::{Error, Time};
 
 use super::buffer::{RecvBuffer, SendBuffer};
+use super::congestion::Congestion;
 use super::frame::{
     self, Ack, Frame, MAX_NUMBER, Violation, number_len, put_ack, put_number, put_stream_header,
     stream_overhead,
@@ -43,7 +44,9 @@ const VIOLATION: u16 = 0xff01;
 /// Limits of a connection.
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
-    /// Received data that the application has not read yet, on one stream and in total.
+    /// Received data that the application has not read yet, on one stream and in total. At
+    /// first at most 4 and 16 MiB. More only while the application reads so fast that this
+    /// would slow down the sender.
     pub stream_window: u64,
     pub connection_window: u64,
     /// Data that was written but not acknowledged by the peer.
@@ -54,17 +57,20 @@ pub struct Settings {
     pub idle_timeout: Duration,
     /// Something is sent at least this often.
     pub keep_alive: Duration,
+    /// How this side finds out how fast it may send.
+    pub congestion: Congestion,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            stream_window: 4 << 20,
-            connection_window: 16 << 20,
+            stream_window: 16 << 20,
+            connection_window: 32 << 20,
             send_buffer: 8 << 20,
             max_streams: 256,
             idle_timeout: Duration::from_secs(60),
             keep_alive: Duration::from_secs(20),
+            congestion: Congestion::default(),
         }
     }
 }
@@ -83,12 +89,54 @@ impl Settings {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let idle = self.idle_timeout.as_millis() as u64;
-        let values = [self.connection_window, self.stream_window, self.max_streams, idle];
+        let [stream, connection] = self.windows();
+        let values = [connection.size, stream.size, self.max_streams, idle];
         for (key, value) in (1..).zip(values) {
             put_number(&mut out, key);
             put_number(&mut out, value);
         }
         out
+    }
+
+    /// For each stream, and for all together.
+    fn windows(&self) -> [Window; 2] {
+        [(self.stream_window, 4 << 20), (self.connection_window, 16 << 20)]
+            .map(|(max, first)| Window { size: max.min(first), max, renewed: None })
+    }
+}
+
+/// How much the peer may send before the application reads it.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    size: u64,
+    max: u64,
+    renewed: Option<Time>,
+}
+
+impl Window {
+    /// Whether the peer should learn that there is space again.
+    fn is_due(&self, left: u64) -> bool {
+        left <= self.size / 2
+    }
+
+    /// Much arrived while the application waits for something that was lost. The peer must
+    /// be able to continue meanwhile. Returns whether there is more space now.
+    fn is_blocked(&mut self, waiting: u64) -> bool {
+        let grow = waiting > self.size / 2 && self.size < self.max;
+        if grow {
+            self.size = (2 * self.size).min(self.max);
+        }
+        grow
+    }
+
+    /// Returns the size from now on. If half of it is read within a few round trips, the
+    /// peer may have to wait for it, all the more if something has to be sent again.
+    fn renew(&mut self, rtt: Duration, now: Time) -> u64 {
+        if self.renewed.is_some_and(|at| now < at + 4 * rtt) {
+            self.size = (2 * self.size).min(self.max);
+        }
+        self.renewed = Some(now);
+        self.size
     }
 }
 
@@ -218,6 +266,7 @@ struct SendHalf {
 struct RecvHalf {
     buffer: RecvBuffer,
     limit: u64,
+    window: Window,
     reset: Option<u64>,
     /// The application wants nothing more, for this reason.
     stopped: Option<u64>,
@@ -313,6 +362,7 @@ pub struct Connection {
     data_received: u64,
     data_consumed: u64,
     max_data_received: u64,
+    window: Window,
     /// Bytes in all send buffers.
     buffered: usize,
 
@@ -347,7 +397,7 @@ impl Connection {
         now: Time,
     ) -> Result<Self, Error> {
         let params = Params::decode(params).map_err(|v| Error::Decode(v.0))?;
-        let path = Path::new(session.open_path()?, remote, now);
+        let path = Path::new(session.open_path()?, remote, settings.congestion, now);
         let mut prober = Prober::default();
         prober.add_working(remote, now);
         Ok(Self {
@@ -383,7 +433,8 @@ impl Connection {
             max_data_sent: params.max_data,
             data_received: 0,
             data_consumed: 0,
-            max_data_received: settings.connection_window,
+            max_data_received: settings.windows()[1].size,
+            window: settings.windows()[1],
             buffered: 0,
             ready: VecDeque::new(),
             controls: BTreeSet::new(),
@@ -541,9 +592,11 @@ impl Connection {
             released: false,
             waker: None,
         };
+        let [window, _] = self.settings.windows();
         let recv = RecvHalf {
             buffer: RecvBuffer::default(),
-            limit: self.settings.stream_window,
+            limit: window.size,
+            window,
             reset: None,
             stopped: None,
             finished: false,
@@ -672,14 +725,19 @@ impl Connection {
             return Ok(0);
         }
         if n == 0 && !out.is_empty() {
+            if r.buffer.size().is_none()
+                && r.window.is_blocked(r.buffer.highest() - r.buffer.start())
+            {
+                self.controls.insert(Control::MaxStreamData(id));
+            }
+            if self.window.is_blocked(self.data_received - self.data_consumed) {
+                self.controls.insert(Control::MaxData);
+            }
             r.waker = Some(waker.clone());
             return Err(error.map_or(ReadError::Blocked, ReadError::Connection));
         }
-        if r.buffer.size().is_none() {
-            let left = r.limit - r.buffer.start();
-            if left <= self.settings.stream_window / 2 {
-                self.controls.insert(Control::MaxStreamData(id));
-            }
+        if r.buffer.size().is_none() && r.window.is_due(r.limit - r.buffer.start()) {
+            self.controls.insert(Control::MaxStreamData(id));
         }
         self.consume(n as u64);
         Ok(n)
@@ -688,8 +746,7 @@ impl Connection {
     /// Received data no longer takes memory, so the peer may send more.
     fn consume(&mut self, bytes: u64) {
         self.data_consumed += bytes;
-        let left = self.max_data_received - self.data_consumed;
-        if left <= self.settings.connection_window / 2 {
+        if self.window.is_due(self.max_data_received - self.data_consumed) {
             self.controls.insert(Control::MaxData);
         }
     }
@@ -1125,6 +1182,9 @@ impl Connection {
             self.paced_until = self.path.paced_until(now);
             may_send = self.paced_until.is_none();
         }
+        if !wants {
+            self.path.on_nothing_to_send();
+        }
         if ack_due || may_send {
             let mut crowded = false;
             let elsewhere = |(p, r): (&u32, &Receiving)| {
@@ -1147,7 +1207,7 @@ impl Connection {
         }
         let acks = content.len();
         if may_send {
-            self.put_controls(&mut out, &mut content);
+            self.put_controls(&mut out, &mut content, now);
             self.put_datagrams(&mut out, &mut content);
             self.put_streams(&mut out, &mut content);
             if content.len() == acks {
@@ -1158,7 +1218,8 @@ impl Connection {
         (!out.is_empty()).then(|| (out, eliciting.then_some(content)))
     }
 
-    fn put_controls(&mut self, out: &mut Vec<u8>, content: &mut Vec<Content>) {
+    fn put_controls(&mut self, out: &mut Vec<u8>, content: &mut Vec<Content>, now: Time) {
+        let rtt = self.path.rtt.get();
         while out.len() + 32 <= MAX_PAYLOAD
             && let Some(c) = self.controls.pop_first()
         {
@@ -1172,7 +1233,7 @@ impl Connection {
                 }
                 Control::Ping => Frame::Ping,
                 Control::MaxData => {
-                    self.max_data_received = self.data_consumed + self.settings.connection_window;
+                    self.max_data_received = self.data_consumed + self.window.renew(rtt, now);
                     Frame::MaxData(self.max_data_received)
                 }
                 Control::MaxStreams => {
@@ -1184,7 +1245,7 @@ impl Connection {
                     if s.recv.buffer.size().is_some() || s.recv.stopped.is_some() {
                         continue;
                     }
-                    s.recv.limit = s.recv.buffer.start() + self.settings.stream_window;
+                    s.recv.limit = s.recv.buffer.start() + s.recv.window.renew(rtt, now);
                     Frame::MaxStreamData { id, max: s.recv.limit }
                 }
                 Control::Reset(id) => {

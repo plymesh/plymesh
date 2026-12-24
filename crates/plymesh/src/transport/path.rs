@@ -12,7 +12,7 @@ use plymesh_proto::Time;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::session::PathId;
 
-use super::congestion::{Cubic, MAX_ACK_DELAY, Pacer, Rtt};
+use super::congestion::{self, Congestion, Controller, Cubic, MAX_ACK_DELAY, Pacer, Rtt};
 use super::frame::Ack;
 use super::ranges::RangeSet;
 
@@ -59,8 +59,7 @@ pub enum Content {
 
 #[derive(Debug)]
 struct Sent {
-    at: Time,
-    size: usize,
+    packet: congestion::Sent,
     content: Vec<Content>,
 }
 
@@ -69,8 +68,8 @@ struct Sent {
 struct Event {
     /// Losses of packets sent earlier belong to this event.
     start: Time,
-    /// Before the window was reduced.
-    before: Option<Cubic>,
+    /// The window is restored if all of them arrive, with this for CUBIC.
+    undo: Option<Option<Cubic>>,
     missing: usize,
 }
 
@@ -89,7 +88,7 @@ pub struct Path {
     /// When something last arrived from there.
     pub last_received: Time,
     pub rtt: Rtt,
-    cubic: Cubic,
+    congestion: Controller,
     pacer: Pacer,
     /// Only packets that ask for an acknowledgement.
     sent: BTreeMap<u64, Sent>,
@@ -124,14 +123,14 @@ pub struct Path {
 }
 
 impl Path {
-    pub fn new(id: PathId, remote: Remote, now: Time) -> Self {
+    pub fn new(id: PathId, remote: Remote, congestion: Congestion, now: Time) -> Self {
         Self {
             id,
             remote,
             usable: true,
             last_received: now,
             rtt: Rtt::default(),
-            cubic: Cubic::default(),
+            congestion: Controller::new(congestion, now),
             pacer: Pacer::default(),
             sent: BTreeMap::new(),
             in_flight: 0,
@@ -156,7 +155,7 @@ impl Path {
     }
 
     pub fn window(&self) -> usize {
-        self.cubic.window()
+        self.congestion.window()
     }
 
     pub fn in_flight(&self) -> usize {
@@ -180,7 +179,7 @@ impl Path {
 
     /// Whether the window has room for a packet.
     pub fn has_room(&self) -> bool {
-        self.probes > 0 || self.in_flight < self.cubic.window()
+        self.probes > 0 || self.in_flight < self.congestion.window()
     }
 
     /// When the next packet may be sent, if not now.
@@ -188,12 +187,20 @@ impl Path {
         if self.probes > 0 {
             return None;
         }
-        self.pacer.delay(Pacer::rate(&self.cubic, self.rtt.get()), now)
+        self.pacer.delay(self.congestion.rate(self.rtt.get()), now)
     }
 
     /// Nothing was left to send although the window had room.
     pub fn on_idle(&mut self) {
-        self.unused_window = self.in_flight < self.cubic.window();
+        self.unused_window = self.in_flight < self.congestion.window();
+        self.on_nothing_to_send();
+    }
+
+    /// The same, because the application did not provide more.
+    pub fn on_nothing_to_send(&mut self) {
+        if self.in_flight < self.congestion.window() {
+            self.congestion.on_idle(self.in_flight);
+        }
     }
 
     pub fn on_sent(&mut self, number: u64, size: usize, content: Vec<Content>, now: Time) {
@@ -203,7 +210,8 @@ impl Path {
         self.pacer.sent(size);
         self.unused_window = false;
         self.sent_packets += 1;
-        self.sent.insert(number, Sent { at: now, size, content });
+        let packet = self.congestion.on_sent(number, size, self.in_flight, now);
+        self.sent.insert(number, Sent { packet, content });
     }
 
     pub fn on_ack(&mut self, ack: &Ack, now: Time) -> Outcome {
@@ -212,19 +220,20 @@ impl Path {
         let mut bytes = 0;
         let mut sample = None;
         // Otherwise something else was the limit, for example the peer's memory.
-        let window_used = !self.unused_window && self.in_flight >= self.cubic.window() / 2;
+        let window_used = !self.unused_window && self.in_flight >= self.congestion.window() / 2;
         for r in &ack.ranges {
             // New ones are few, even if the ranges are large.
             while let Some((&number, _)) = self.sent.range(r.clone()).next_back() {
                 let Some(p) = self.sent.remove(&number) else { break };
-                bytes += p.size;
+                let packet = p.packet;
+                bytes += packet.size;
                 if number == newest {
-                    sample = Some(now.saturating_sub(p.at));
+                    sample = Some(now.saturating_sub(packet.at));
                 }
                 out.acked.extend(p.content);
-                if self.event.as_ref().is_none_or(|e| p.at > e.start) && window_used {
-                    self.cubic.on_ack(p.size, self.rtt.get(), now);
-                }
+                let recovered = self.event.as_ref().is_none_or(|e| packet.at > e.start);
+                let grow = recovered && window_used;
+                self.congestion.on_packet_acked(&packet, grow, self.rtt.get(), now);
             }
         }
         self.newest_acked = self.newest_acked.max(Some(newest));
@@ -240,18 +249,19 @@ impl Path {
             self.rtt.update(sample, Duration::from_micros(ack.delay));
         }
         if self.probed >= COLLAPSE_AFTER {
-            self.cubic.collapse();
+            self.congestion.collapse(now);
             self.start_event(None, now);
         }
         (self.probed, self.probes) = (0, 0);
         (self.probe_at, self.revived) = (None, false);
         self.detect_loss(now, &mut out);
+        self.congestion.on_ack(sample, self.in_flight, now);
         out
     }
 
-    fn start_event(&mut self, before: Option<Cubic>, now: Time) {
+    fn start_event(&mut self, undo: Option<Option<Cubic>>, now: Time) {
         self.missing.clear();
-        self.event = Some(Event { start: now, before, missing: 0 });
+        self.event = Some(Event { start: now, undo, missing: 0 });
     }
 
     /// Learns from packets that were late, not lost.
@@ -261,24 +271,25 @@ impl Path {
                 let Some(p) = self.missing.remove(&number) else { break };
                 out.acked.extend(p.content);
                 self.lost_packets -= 1;
+                self.congestion.on_late_packet(&p.packet);
                 if let Some(e) = &mut self.event {
                     e.missing -= 1;
                 }
-                if self.interrupted_at.is_some_and(|at| p.at <= at) {
+                if self.interrupted_at.is_some_and(|at| p.packet.at <= at) {
                     // Only the acknowledgement was late.
                     continue;
                 }
                 let distance = self.newest_acked.unwrap_or_default().saturating_sub(number);
                 self.packet_threshold =
                     self.packet_threshold.max(distance + 1).min(MAX_PACKET_THRESHOLD);
-                let late = now.saturating_sub(p.at + self.rtt.loss_delay());
+                let late = now.saturating_sub(p.packet.at + self.rtt.loss_delay());
                 self.tolerance = self.tolerance.max(late).min(self.rtt.get());
             }
         }
         if let Some(before) =
-            self.event.as_mut().filter(|e| e.missing == 0).and_then(|e| e.before.take())
+            self.event.as_mut().filter(|e| e.missing == 0).and_then(|e| e.undo.take())
         {
-            self.cubic.undo(before);
+            self.congestion.undo(before);
             self.event = None;
         }
     }
@@ -291,21 +302,24 @@ impl Path {
         while let Some(first) = self.sent.first_entry()
             && *first.key() < newest
         {
-            if *first.key() + self.packet_threshold > newest && now < first.get().at + delay {
-                self.loss_at = Some(first.get().at + delay);
+            if *first.key() + self.packet_threshold > newest && now < first.get().packet.at + delay
+            {
+                self.loss_at = Some(first.get().packet.at + delay);
                 break;
             }
             let (number, p) = first.remove_entry();
-            self.in_flight -= p.size;
+            self.in_flight -= p.packet.size;
             self.lost_packets += 1;
             out.lost.extend(p.content.iter().cloned());
             lost.push((number, p));
         }
         let Some((_, last)) = lost.last() else { return };
-        if self.event.as_ref().is_none_or(|e| last.at > e.start) {
-            let before = self.cubic.clone();
-            self.cubic.on_loss();
-            self.start_event(Some(before), now);
+        if self.event.as_ref().is_none_or(|e| last.packet.at > e.start) {
+            let undo = self.congestion.on_loss();
+            self.start_event(Some(undo), now);
+        }
+        for (_, p) in &lost {
+            self.congestion.on_packet_lost(&p.packet, now);
         }
         if let Some(e) = &mut self.event {
             e.missing += lost.len();
@@ -356,9 +370,10 @@ impl Path {
     }
 
     /// Uses the path again after it was not needed for some time.
-    pub fn resume(&mut self) {
+    pub fn resume(&mut self, now: Time) {
         if self.sent.is_empty() {
-            (self.cubic, self.pacer) = Default::default();
+            self.congestion = Controller::new(self.congestion.kind(), now);
+            self.pacer = Pacer::default();
             (self.probed, self.probes, self.event) = (0, 0, None);
         }
     }
@@ -391,12 +406,12 @@ impl Path {
             lost_packets: self.lost_packets + newly_lost,
             measured_at: self.measured_at,
             misses: self.misses,
-            event: Some(Event { start: now, before: None, missing: missing.len() }),
+            event: Some(Event { start: now, undo: None, missing: missing.len() }),
             missing,
             interrupted_at: Some(now),
             packet_threshold: self.packet_threshold,
             tolerance: self.tolerance,
-            ..Self::new(self.id, self.remote, now)
+            ..Self::new(self.id, self.remote, self.congestion.kind(), now)
         };
         Outcome { lost, ..Outcome::default() }
     }

@@ -204,7 +204,7 @@ impl Connection {
             None => {
                 self.make_space(now);
                 let Ok(id) = self.session.open_path() else { return };
-                self.spare.push(Path::new(id, remote, now));
+                self.spare.push(Path::new(id, remote, self.settings.congestion, now));
                 self.spare.len() - 1
             }
         };
@@ -264,7 +264,7 @@ impl Connection {
 
     fn use_path(&mut self, i: usize, now: Time) {
         std::mem::swap(&mut self.path, &mut self.spare[i]);
-        self.path.resume();
+        self.path.resume(now);
         self.chosen_at = now;
         self.paced_until = None;
     }

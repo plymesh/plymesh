@@ -35,4 +35,4 @@ pub use plymesh_proto::control::Refusal;
 pub use plymesh_proto::identity::{NodeId, SecretKey};
 pub use proxy::Proxy;
 pub use stream::{RecvStream, SendStream, StreamError};
-pub use transport::{ConnectionError, MAX_DATAGRAM, Settings, Stats};
+pub use transport::{Congestion, ConnectionError, MAX_DATAGRAM, Settings, Stats};
