@@ -82,6 +82,7 @@ enum Event {
     Accepted(TcpStream, SocketAddr),
     Packet(u64, Vec<u8>),
     Disconnected(u64),
+    Scanned(io::Result<Vec<Interface>>),
 }
 
 enum Stream {
@@ -207,6 +208,7 @@ pub struct Driver {
     bound: Vec<Candidate>,
     last_scan: Instant,
     next_scan: Instant,
+    is_scanning: bool,
     network: Option<watch::Receiver<()>>,
     /// How the users call the relays at these addresses.
     hosts: HashMap<SocketAddr, String>,
@@ -263,6 +265,7 @@ impl Driver {
         for l in listeners {
             tasks.spawn(accept(l, sender.clone()));
         }
+        let network = changes();
         let mut driver = Self {
             shared: shared.clone(),
             udp,
@@ -274,7 +277,8 @@ impl Driver {
             bound,
             last_scan: start,
             next_scan: start,
-            network: changes(),
+            is_scanning: false,
+            network,
             hosts: HashMap::new(),
             links: HashMap::new(),
             next_link: 0,
@@ -285,18 +289,38 @@ impl Driver {
             space: Arc::new(Notify::new()),
         };
         // So that the addresses are known from the beginning.
-        driver.scan();
+        if let Ok(all) = interfaces() {
+            driver.on_scanned(&all);
+        }
+        driver.next_scan = start + driver.scan_interval();
         Ok((driver, shared))
+    }
+
+    /// Asks the system for the network interfaces. On Windows that can take longer than
+    /// packets should wait.
+    fn scan(&mut self) {
+        let now = Instant::now();
+        if std::mem::replace(&mut self.is_scanning, true) {
+            // An older result must not arrive last.
+            self.next_scan = now + SCAN_PAUSE;
+            return;
+        }
+        self.last_scan = now;
+        self.next_scan = now + self.scan_interval();
+        let sender = self.sender.clone();
+        self.tasks.spawn_blocking(move || {
+            let _ = sender.blocking_send(Event::Scanned(interfaces()));
+        });
+    }
+
+    fn scan_interval(&self) -> Duration {
+        if self.network.is_some() { SCAN_INTERVAL } else { SCAN_INTERVAL_ALONE }
     }
 
     /// Finds the addresses at which others on the same network can reach this node, and
     /// the network interfaces to use.
-    fn scan(&mut self) {
-        let interval = if self.network.is_some() { SCAN_INTERVAL } else { SCAN_INTERVAL_ALONE };
-        self.last_scan = Instant::now();
-        self.next_scan = self.last_scan + interval;
-        let Ok(all) = interfaces() else { return };
-        self.update_nics(&all);
+    fn on_scanned(&mut self, all: &[Interface]) {
+        self.update_nics(all);
         let mut ips: Vec<_> = all.iter().flat_map(|i| &i.networks).map(|(ip, _)| *ip).collect();
         ips.sort();
         ips.dedup();
@@ -678,6 +702,12 @@ impl Driver {
             }
             Event::Connected(owner, stream, addr) => self.add_link(Some(owner), stream, addr),
             Event::NotConnected(owner) => self.shared.lock().on_tcp_failed(owner, now),
+            Event::Scanned(all) => {
+                self.is_scanning = false;
+                if let Ok(all) = all {
+                    self.on_scanned(&all);
+                }
+            }
             Event::Accepted(stream, addr) => self.add_link(None, Stream::Tcp(stream), addr),
             Event::Packet(id, packet) => {
                 // It may have been closed with packets still waiting here.
@@ -949,11 +979,28 @@ mod tests {
             let stream = TcpStream::connect(addr).await.unwrap();
             d.add_link(None, Stream::Tcp(stream), addr);
         }
-        d.scan();
+        scan(&mut d).await;
         assert_eq!(d.links.len(), 2);
         // An address that this computer does not have.
         d.links.get_mut(&0).unwrap().local = Some(Ipv4Addr::new(203, 0, 113, 1).into());
-        d.scan();
+        scan(&mut d).await;
         assert_eq!(d.links.keys().collect::<Vec<_>>(), [&1]);
+    }
+
+    /// Two at once, of which the second has to wait.
+    async fn scan(d: &mut Driver) {
+        d.scan();
+        d.scan();
+        assert!(d.next_scan <= Instant::now() + SCAN_PAUSE && d.tasks.len() == 1);
+        loop {
+            let event = timeout(Duration::from_secs(5), d.events.recv()).await.unwrap().unwrap();
+            let is_scan = matches!(event, Event::Scanned(_));
+            d.on_event(event);
+            if is_scan {
+                break;
+            }
+        }
+        d.tasks.join_next().await;
+        assert!(!d.is_scanning);
     }
 }
