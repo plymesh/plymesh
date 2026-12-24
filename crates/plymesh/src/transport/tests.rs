@@ -709,6 +709,42 @@ fn datagrams_arrive_but_are_not_repeated() {
 }
 
 #[test]
+fn numbered_datagrams_arrive_once() {
+    let (mut peer, mut victim) = Hostile::new(Settings::default());
+    let send = |number: u32, data| Frame::Numbered { number, data };
+    peer.frames(&mut victim, &[send(7, b"a"), send(8, b"b"), send(7, b"a")]);
+    peer.frames(&mut victim, &[send(8, b"b"), send(6, b"c"), Frame::Datagram(b"a")]);
+    let all: Vec<_> = std::iter::from_fn(|| victim.recv_datagram(W).ok()).collect();
+    assert_eq!(all, [b"a", b"b", b"c", b"a"]);
+}
+
+/// The first version did not know numbered datagrams, and ends the connection if one comes.
+#[test]
+fn old_versions_get_datagrams_without_numbers() {
+    let [a, b] = sessions();
+    let settings = Settings::default();
+    let new = settings.encode();
+    let old = &new[..new.len() - 2];
+    let connect = |session, side, params: &[u8]| {
+        Connection::new(session, side, remote(), params, settings, Arc::default(), START).unwrap()
+    };
+    let mut sender = connect(a, false, old);
+    let mut receiver = connect(b, true, &new);
+    let count = |c: &mut Connection, sender: &mut Connection, kind| {
+        sender.send_datagram(b"data").unwrap();
+        while let Some((_, p)) = sender.poll(START + SECOND, &|_| true) {
+            c.receive(remote(), &p, START + SECOND);
+        }
+        let numbered = c.next_seen().is_some();
+        assert_eq!((c.recv_datagram(W), numbered), (Ok(b"data".to_vec()), kind));
+    };
+    count(&mut receiver, &mut sender, false);
+    let [a, b] = pair();
+    let (mut sender, mut receiver) = (a, b);
+    count(&mut receiver, &mut sender, true);
+}
+
+#[test]
 fn closing_ends_both_sides() {
     let mut net = Net::new(CLEAN, 1);
     let mut ends = pair();
@@ -901,7 +937,7 @@ fn arbitrary_frames_do_no_harm() {
             };
             let (n, m) = (number(3000), number(5000));
             let data = vec![1; rng.below(200) as usize];
-            let frame = match rng.below(12) {
+            let frame = match rng.below(13) {
                 0 => Frame::Ping,
                 1 => Frame::Reset { id, code: n, size: m },
                 2 => Frame::Stop { id, code: n },
@@ -909,6 +945,7 @@ fn arbitrary_frames_do_no_harm() {
                 4 => Frame::MaxStreamData { id, max: m },
                 5 => Frame::MaxStreams(n),
                 6 => Frame::Datagram(&data),
+                8 => Frame::Numbered { number: n as u32, data: &data },
                 7 => Frame::Ack(Ack { path: 0, delay: n, ranges: vec![0..rng.below(4) + 1] }),
                 _ => stream(id, n, &data, rng.below(50) == 0),
             };

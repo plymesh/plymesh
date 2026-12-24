@@ -3,6 +3,7 @@
 mod buffer;
 mod congestion;
 mod connection;
+mod datagrams;
 mod frame;
 mod path;
 mod probe;

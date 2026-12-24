@@ -47,6 +47,12 @@ pub enum Frame<'a> {
     /// Total number of streams the peer may open.
     MaxStreams(u64),
     Datagram(&'a [u8]),
+    /// The same with a number, so that it can be sent more than once. Zero follows on the
+    /// largest.
+    Numbered {
+        number: u32,
+        data: &'a [u8],
+    },
     /// Addresses of the sender, as encoded by [`control`](plymesh_proto::control).
     Candidates(&'a [u8]),
     /// Asks for an answer over the same route. `padding` more bytes show whether packets
@@ -82,6 +88,7 @@ mod kind {
     pub const CANDIDATES: u8 = 11;
     pub const CHALLENGE: u8 = 12;
     pub const ANSWER: u8 = 13;
+    pub const NUMBERED: u8 = 14;
 }
 
 pub fn put_number(out: &mut Vec<u8>, n: u64) {
@@ -213,6 +220,12 @@ impl<'a> Frame<'a> {
                 put(kind::DATAGRAM, &[data.len() as u64]);
                 out.extend_from_slice(data);
             }
+            Frame::Numbered { number, data } => {
+                out.push(kind::NUMBERED);
+                out.extend_from_slice(&number.to_be_bytes());
+                put_number(out, data.len() as u64);
+                out.extend_from_slice(data);
+            }
             Frame::Candidates(data) => {
                 put(kind::CANDIDATES, &[data.len() as u64]);
                 out.extend_from_slice(data);
@@ -248,6 +261,10 @@ impl<'a> Frame<'a> {
             kind::MAX_STREAM_DATA => Frame::MaxStreamData { id: r.number()?, max: r.number()? },
             kind::MAX_STREAMS => Frame::MaxStreams(r.number()?),
             kind::DATAGRAM => Frame::Datagram(r.sized()?),
+            kind::NUMBERED => {
+                let number = r.bytes(4)?.try_into().expect("4 bytes");
+                Frame::Numbered { number: u32::from_be_bytes(number), data: r.sized()? }
+            }
             kind::CANDIDATES => Frame::Candidates(r.sized()?),
             kind::CHALLENGE => Frame::Challenge { token: r.token()?, padding: r.sized()?.len() },
             kind::ANSWER => Frame::Answer(r.token()?),
@@ -271,6 +288,7 @@ mod tests {
             Frame::Stream { id: 0, offset: 0, data: b"", fin: true },
             Frame::Datagram(&[1; 100]),
             Frame::Datagram(b""),
+            Frame::Numbered { number: u32::MAX, data: b"abc" },
             Frame::Candidates(b"addresses"),
             Frame::Challenge { token: u64::MAX, padding: 0 },
             Frame::Challenge { token: 1, padding: 700 },

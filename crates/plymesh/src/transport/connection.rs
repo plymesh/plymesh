@@ -14,6 +14,7 @@ use plymesh_proto::{Error, Time};
 
 use super::buffer::{RecvBuffer, SendBuffer};
 use super::congestion::Congestion;
+use super::datagrams::Seen;
 use super::frame::{
     self, Ack, Frame, MAX_NUMBER, Violation, number_len, put_ack, put_number, put_stream_header,
     stream_overhead,
@@ -34,7 +35,9 @@ pub use traffic::{TierChange, Traffic};
 pub use trials::Merit;
 
 /// Largest datagram.
-pub const MAX_DATAGRAM: usize = MAX_PAYLOAD - 3;
+pub const MAX_DATAGRAM: usize = MAX_PAYLOAD - NUMBERED_OVERHEAD;
+/// Kind, number and length.
+const NUMBERED_OVERHEAD: usize = 7;
 
 /// Paths of the peer whose packets are acknowledged at the same time.
 const MAX_PEER_PATHS: usize = 64;
@@ -93,7 +96,12 @@ struct Params {
     max_stream_data: u64,
     max_streams: u64,
     idle_timeout: Duration,
+    /// What it understands beyond the first version, as bits.
+    features: u64,
 }
+
+/// Numbered datagrams.
+const NUMBERED: u64 = 1;
 
 impl Settings {
     /// To be sent in the handshake: pairs of a key and a number.
@@ -101,7 +109,7 @@ impl Settings {
         let mut out = Vec::new();
         let idle = self.idle_timeout.as_millis() as u64;
         let [stream, connection] = self.windows();
-        let values = [connection.size, stream.size, self.max_streams, idle];
+        let values = [connection.size, stream.size, self.max_streams, idle, NUMBERED];
         for (key, value) in (1..).zip(values) {
             put_number(&mut out, key);
             put_number(&mut out, value);
@@ -154,7 +162,7 @@ impl Window {
 impl Params {
     fn decode(bytes: &[u8]) -> Result<Self, Violation> {
         let mut r = frame::Reader(bytes);
-        let mut values = [None; 4];
+        let mut values = [None; 5];
         while !r.0.is_empty() {
             let (key, value) = (r.number()?, r.number()?);
             // Others are from later versions and can be ignored.
@@ -162,11 +170,13 @@ impl Params {
                 *v = Some(value);
             }
         }
-        let [Some(max_data), Some(max_stream_data), Some(max_streams), Some(idle)] = values else {
+        let [Some(max_data), Some(max_stream_data), Some(max_streams), Some(idle), more] = values
+        else {
             return Err(Violation("missing parameters"));
         };
         let idle_timeout = Duration::from_millis(idle.max(1000));
-        Ok(Self { max_data, max_stream_data, max_streams, idle_timeout })
+        let features = more.unwrap_or(0);
+        Ok(Self { max_data, max_stream_data, max_streams, idle_timeout, features })
     }
 }
 
@@ -380,6 +390,9 @@ pub struct Connection {
     controls: BTreeSet<Control>,
     datagrams_out: VecDeque<Vec<u8>>,
     datagrams_in: VecDeque<Vec<u8>>,
+    datagrams_seen: Seen,
+    /// Number of the next one, if the peer understands numbers.
+    next_datagram: Option<u32>,
 
     last_received: Time,
     last_activity: Time,
@@ -451,6 +464,8 @@ impl Connection {
             controls: BTreeSet::from([Control::Ping]),
             datagrams_out: VecDeque::new(),
             datagrams_in: VecDeque::new(),
+            datagrams_seen: Seen::default(),
+            next_datagram: (params.features & NUMBERED != 0).then_some(0),
             last_received: now,
             last_activity: now,
             last_data: now,
@@ -465,6 +480,11 @@ impl Connection {
 
     pub fn session_id(&self) -> u64 {
         self.session.local_id()
+    }
+
+    #[cfg(test)]
+    pub fn next_seen(&self) -> Option<u32> {
+        self.datagrams_seen.newest()
     }
 
     #[cfg(test)]
@@ -923,17 +943,24 @@ impl Connection {
                     self.max_opened = self.max_opened.max(max.min(MAX_NUMBER >> 2));
                     self.opening.wake();
                 }
-                Frame::Datagram(data) => {
-                    self.last_data = now;
-                    if self.datagrams_in.len() == MAX_WAITING_DATAGRAMS {
-                        self.datagrams_in.pop_front();
+                Frame::Datagram(data) => self.on_datagram(data, now),
+                Frame::Numbered { number, data } => {
+                    if self.datagrams_seen.is_new(number) {
+                        self.on_datagram(data, now);
                     }
-                    self.datagrams_in.push_back(data.to_vec());
-                    self.reading_datagrams.wake();
                 }
             }
         }
         Ok(answer)
+    }
+
+    fn on_datagram(&mut self, data: &[u8], now: Time) {
+        self.last_data = now;
+        if self.datagrams_in.len() == MAX_WAITING_DATAGRAMS {
+            self.datagrams_in.pop_front();
+        }
+        self.datagrams_in.push_back(data.to_vec());
+        self.reading_datagrams.wake();
     }
 
     /// Finds a stream, opening it if the peer just did. Returns `None` for streams
@@ -1401,10 +1428,16 @@ impl Connection {
 
     fn put_datagrams(&mut self, out: &mut Vec<u8>, content: &mut Vec<Content>) {
         while let Some(d) = self.datagrams_out.front()
-            && out.len() + 1 + number_len(d.len() as u64) + d.len() <= MAX_PAYLOAD
+            && out.len() + 5 + number_len(d.len() as u64) + d.len() <= MAX_PAYLOAD
         {
             self.selection.count(d.len() as u64);
-            Frame::Datagram(d).encode(out);
+            match &mut self.next_datagram {
+                Some(number) => {
+                    Frame::Numbered { number: *number, data: d }.encode(out);
+                    *number = number.wrapping_add(1);
+                }
+                None => Frame::Datagram(d).encode(out),
+            }
             self.datagrams_out.pop_front();
             content.push(Content::Datagram);
         }
