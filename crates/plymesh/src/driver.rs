@@ -570,6 +570,23 @@ impl Driver {
                     let _ = sender.send(event).await;
                 });
             }
+            Task::ConnectByProxy(owner, proxy, host) => {
+                let local = self.tcp_local.iter().map(|l| SocketAddr::new(l.ip(), 0));
+                let local: Vec<_> = local.collect();
+                self.tasks.spawn(async move {
+                    let open = async {
+                        let stream = proxy.connect(&host, &local).await?;
+                        let addr = stream.peer_addr()?;
+                        let (stream, received) = websocket::open(stream, &host).await?;
+                        io::Result::Ok((Stream::WebSocket(Box::new(stream), received), addr))
+                    };
+                    let event = match timeout(TASK_TIMEOUT, open).await {
+                        Ok(Ok((stream, addr))) => Event::Connected(owner, stream, addr),
+                        _ => Event::NotConnected(owner),
+                    };
+                    let _ = sender.send(event).await;
+                });
+            }
         }
     }
 
@@ -707,7 +724,7 @@ fn is_scoped(ip: IpAddr) -> bool {
 /// With a local address, others can use the same port at the same time. This is needed
 /// for connecting to a node behind a NAT over TCP, which must be done from the port that
 /// is connected to the relay.
-async fn connect_tcp(addr: SocketAddr, local: Option<SocketAddr>) -> io::Result<TcpStream> {
+pub async fn connect_tcp(addr: SocketAddr, local: Option<SocketAddr>) -> io::Result<TcpStream> {
     let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
     if let Some(local) = local {
         socket.set_reuseaddr(true)?;
@@ -787,6 +804,7 @@ mod tests {
             protocols: Vec::new(),
             filter: Arc::new(|_, _| true),
             relays: Vec::new(),
+            proxy: None,
             relay_only: false,
             settings: Settings::default(),
         };

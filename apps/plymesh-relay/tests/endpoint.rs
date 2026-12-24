@@ -15,7 +15,8 @@ use aws_lc_rs::digest::{Context, SHA256};
 use common::TOKEN;
 use plymesh::proto::membership::{Member, NetworkKey};
 use plymesh::{
-    Access, ConnectError, Connection, Endpoint, Refusal, RelayAddr, Route, SecretKey, StreamError,
+    Access, ConnectError, Connection, Endpoint, Proxy, Refusal, RelayAddr, Route, SecretKey,
+    StreamError,
 };
 use server::{Relay, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
@@ -216,6 +217,64 @@ async fn nodes_return_to_udp() {
         }
     };
     tokio::join!(test(Allowed::Tcp), test(Allowed::Tls));
+}
+
+/// An HTTP proxy that asks for a password, knows the relay by a name that nobody else knows,
+/// and only lets TLS through. Counts those it has let in.
+async fn proxy(relay: &Relay) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (addr, target) = (listener.local_addr().unwrap(), relay.addr);
+    let users = Arc::new(AtomicUsize::new(0));
+    let count = users.clone();
+    tokio::spawn(async move {
+        while let Ok((mut inside, _)) = listener.accept().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(inside.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("CONNECT relay.invalid:443 HTTP/1.1\r\n"));
+                // user:p@ss
+                if !request.contains("\r\nProxy-Authorization: Basic dXNlcjpwQHNz\r\n") {
+                    let answer = b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n";
+                    return inside.write_all(answer).await.unwrap();
+                }
+                inside.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+                assert_eq!(inside.read_u8().await.unwrap(), 22);
+                let mut outside = TcpStream::connect(target).await.unwrap();
+                outside.write_u8(22).await.unwrap();
+                count.fetch_add(1, Ordering::Relaxed);
+                let _ = copy_bidirectional(&mut inside, &mut outside).await;
+            });
+        }
+    });
+    (addr, users)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_reach_the_relay_through_a_proxy() {
+    let dir = TempDir::new();
+    let relay = Relay::start(&dir, NO_LIMIT);
+    let (proxy, users) = proxy(&relay).await;
+    let addr = RelayAddr::new(relay.id, "relay.invalid:443");
+    let node = |login: &str| {
+        let proxy: Proxy = format!("http://{login}@{proxy}").parse().unwrap();
+        let builder = Endpoint::builder().protocol(PROTOCOL).relay(addr.clone(), token());
+        builder.proxy(proxy).start().unwrap()
+    };
+    let inside = node("user:p%40ss");
+    timeout(LIMIT, inside.online()).await.unwrap().unwrap();
+    assert_eq!(users.load(Ordering::Relaxed), 1);
+    let outside = endpoint(relay_addr(&relay), token());
+    let ab = timeout(LIMIT, outside.connect(inside.node_id(), PROTOCOL)).await.unwrap().unwrap();
+    let ba = inside.accept().await.unwrap();
+    tokio::join!(transfer(&ab, &ba, 20_000_000), transfer(&ba, &ab, 20_000_000));
+
+    let wrong = node("user:wrong");
+    assert!(timeout(Duration::from_secs(4), wrong.online()).await.is_err());
+    assert_eq!(users.load(Ordering::Relaxed), 1);
 }
 
 /// Run with `cargo test --release -- --ignored --nocapture large`.

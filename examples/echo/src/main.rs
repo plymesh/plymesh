@@ -8,11 +8,11 @@
 //! An empty line shows the ways to the other node.
 //!
 //! A relay is given as `<node ID>@<host>:<port>`. Without one, both nodes must be in the same
-//! network.
+//! network. An HTTP proxy is taken from the environment variable `HTTPS_PROXY`.
 
 use std::error::Error;
 
-use plymesh::{Access, Connection, Endpoint, NodeAddr, RelayAddr};
+use plymesh::{Access, Connection, Endpoint, NodeAddr, Proxy, RelayAddr};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, copy, stdin};
 
 const PROTOCOL: &[u8] = b"plymesh-example-echo/1";
@@ -33,7 +33,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 async fn listen(relay: Option<RelayAddr>, access: Access) -> Result<(), Box<dyn Error>> {
-    let mut builder = Endpoint::builder().protocol(PROTOCOL);
+    let mut builder = Endpoint::builder().protocol(PROTOCOL).proxy(Proxy::from_env()?);
     if let Some(relay) = relay {
         builder = builder.relay(relay, access);
     }
@@ -64,7 +64,7 @@ async fn answer(connection: &Connection) -> Box<dyn Error + Send + Sync> {
 }
 
 async fn connect(addr: NodeAddr) -> Result<(), Box<dyn Error>> {
-    let endpoint = Endpoint::builder().start()?;
+    let endpoint = Endpoint::builder().proxy(Proxy::from_env()?).start()?;
     let connection = endpoint.connect(addr, PROTOCOL).await?;
     eprintln!("connected, {:?}", connection.route());
     let (mut send, recv) = connection.open_bi().await?;

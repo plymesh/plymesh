@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -30,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: sed -i 's/9749/443/; s/^# public = false/public = true/' deploy/plymesh-relay.toml
+      - run: sed -i 's/^# public = false/public = true/' deploy/plymesh-relay.toml
       - name: Container
         run: |
           sudo chown root deploy/plymesh-relay.toml && sudo chmod 600 deploy/plymesh-relay.toml
@@ -51,3 +52,46 @@ jobs:
           test "$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1/)" = 404
           sudo systemctl stop plymesh-relay
           test "$(systemctl is-failed plymesh-relay)" = inactive
+
+  # Publishes what docs/app/relay.md describes: the newest code as `main`, versions with their
+  # number and as `latest`, and each of them also with the commit.
+  image:
+    needs: [check, deploy]
+    if: github.event_name == 'push' && github.repository == 'plymesh/plymesh'
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/plymesh/plymesh-relay:${{ github.sha }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f deploy/Dockerfile --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
+      - run: docker run --rm "$IMAGE" --version
+      - run: echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+      - run: docker push "$IMAGE"
+
+  # Combines the images for both kinds of processors.
+  publish:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/plymesh/plymesh-relay
+    steps:
+      - run: echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+      - run: |
+          tags=(-t "$IMAGE:$GITHUB_SHA")
+          case "$GITHUB_REF" in
+            refs/heads/main) tags+=(-t "$IMAGE:main") ;;
+            refs/tags/v*-*) tags+=(-t "$IMAGE:${GITHUB_REF_NAME#v}") ;;
+            refs/tags/v*) tags+=(-t "$IMAGE:${GITHUB_REF_NAME#v}" -t "$IMAGE:latest") ;;
+          esac
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
+          docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA"

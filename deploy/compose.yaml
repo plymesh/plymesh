@@ -1,10 +1,11 @@
 # 用法见 docs/app/relay.md。
 services:
   relay:
+    # 由 main 分支的最新代码生成。加上 --build 则使用当前目录的代码。
+    image: ghcr.io/plymesh/plymesh-relay:main
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: plymesh-relay
     # 端口映射可能让中继看不到节点的真实地址，也会降低转发速度。
     network_mode: host
     restart: unless-stopped

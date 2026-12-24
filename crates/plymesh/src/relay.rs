@@ -1,7 +1,8 @@
 //! This node's connection to a relay, without I/O or a clock.
 //!
 //! UDP is tried first. If there is no answer, TCP is tried as well and then WebSocket, and
-//! whichever works first is used. After an interruption everything starts again, and
+//! whichever works first is used. If there is an HTTP proxy, it is tried together with
+//! WebSocket, even if the names of the relay cannot be resolved. After an interruption everything starts again, and
 //! because the relay assigns the same addresses, connections to other nodes just continue.
 //!
 //! Without UDP, nodes cannot find direct paths, and a lost TCP packet holds up all others.
@@ -65,6 +66,8 @@ pub enum Task {
     Resolve,
     ConnectTcp(SocketAddr),
     ConnectWebSocket(SocketAddr),
+    /// The same through a proxy, given the position in the list of the relay's hosts.
+    ConnectByProxy(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +108,8 @@ struct Other {
 
 struct Online {
     remote: Remote,
+    /// Where to try UDP, unless nobody knows the relay's address.
+    addr: Option<SocketAddr>,
     others: Vec<Other>,
     /// The session has moved to another way, and the relay did not confirm it yet.
     moving: bool,
@@ -131,6 +136,8 @@ enum State {
     },
     Resolving {
         until: Time,
+        /// When to start without an answer.
+        proxy_at: Time,
     },
     Connecting {
         started: Time,
@@ -139,6 +146,7 @@ enum State {
         /// Not tried yet.
         ways: VecDeque<Remote>,
         next_way: Time,
+        /// Empty if they are not known (yet), and only the proxy is left.
         addrs: Vec<SocketAddr>,
         /// Connections to make, in order.
         streams: VecDeque<(Time, Task)>,
@@ -162,6 +170,10 @@ pub struct Relay {
     opened: Time,
     /// The last session needed something other than UDP, so do not wait for UDP next time.
     without_udp: bool,
+    /// Hosts to reach through the proxy, if there is one.
+    proxied: usize,
+    /// The names of the relay are being resolved.
+    resolving: bool,
     /// How long to leave UDP alone, if it did not work for long the last time.
     udp_pause: Duration,
     next_request: u32,
@@ -178,6 +190,7 @@ impl Relay {
         node: NodeId,
         access: Vec<Access>,
         nics: Arc<Nics>,
+        proxied: usize,
         now: Time,
     ) -> Result<Self, Error> {
         let registrations = access.into_iter().map(|access| Registration {
@@ -199,6 +212,8 @@ impl Relay {
             opening: 0,
             opened: Time::ZERO,
             without_udp: false,
+            proxied: proxied.min(MAX_ADDRESSES),
+            resolving: false,
             udp_pause: Duration::ZERO,
             next_request: 0,
             tasks: VecDeque::new(),
@@ -264,20 +279,47 @@ impl Relay {
     // Connecting
 
     pub fn on_resolved(&mut self, mut addrs: Vec<SocketAddr>, now: Time) {
-        if !matches!(self.state, State::Resolving { .. }) {
-            return;
-        }
+        self.resolving = false;
         addrs.truncate(MAX_ADDRESSES);
-        if addrs.is_empty() {
-            return self.fail(now);
+        match &mut self.state {
+            State::Resolving { .. } if addrs.is_empty() && self.proxied == 0 => self.fail(now),
+            State::Resolving { .. } => self.start_connecting(addrs, Vec::new(), now),
+            // The proxy was faster.
+            State::Connecting { addrs: known, streams, .. } if known.is_empty() => {
+                if addrs.is_empty() {
+                    return self.check_attempts(now);
+                }
+                let started = std::mem::take(streams).into();
+                self.start_connecting(addrs, started, now);
+            }
+            State::Online(o) if o.addr.is_none() => {
+                o.addr = addrs.first().copied();
+                self.set_nics(self.nics.clone(), now);
+            }
+            _ => {}
         }
+    }
+
+    /// Without addresses, only the proxy is used. `streams` are those that are left from an
+    /// earlier call, which has started the proxy.
+    fn start_connecting(
+        &mut self,
+        addrs: Vec<SocketAddr>,
+        mut streams: Vec<(Time, Task)>,
+        now: Time,
+    ) {
         let ways = self.nics.all_ways(addrs.iter().copied()).into();
         let head_start = if self.without_udp { Duration::ZERO } else { HEAD_START };
-        let streams = addrs.iter().zip(0..).flat_map(|(a, i)| {
+        if !matches!(self.state, State::Connecting { .. }) {
+            let start = if addrs.is_empty() { now } else { now + head_start * 2 };
+            let proxied = (0..self.proxied).zip(0..);
+            streams.extend(proxied.map(|(h, i)| (start + STAGGER * i, Task::ConnectByProxy(h))));
+        }
+        for (a, i) in addrs.iter().zip(0..) {
             let at = now + head_start + STAGGER * i;
-            [(at, Task::ConnectTcp(*a)), (at + head_start, Task::ConnectWebSocket(*a))]
-        });
-        let mut streams: Vec<_> = streams.collect();
+            streams.push((at, Task::ConnectTcp(*a)));
+            streams.push((at + head_start, Task::ConnectWebSocket(*a)));
+        }
         streams.sort_by_key(|(at, _)| *at);
         let streams = streams.into();
         let until = now + CONNECT_TIMEOUT;
@@ -306,13 +348,20 @@ impl Relay {
     /// Starts all over soon if there is little left to wait for. Often the relay is just
     /// restarting.
     fn check_attempts(&mut self, now: Time) {
-        let State::Connecting { started, until, streams, .. } = &mut self.state else { return };
-        if !streams.is_empty() || self.opening > 0 {
+        let State::Connecting { started, until, streams, addrs, .. } = &mut self.state else {
+            return;
+        };
+        if !streams.is_empty() || self.opening > 0 || self.resolving {
             return;
         }
         // Perhaps the network is just slow.
         let more = 1 + self.failures.min(2);
-        let udp = if self.without_udp { now } else { *started + UDP_TIMEOUT * more };
+        let udp = match self.without_udp {
+            _ if addrs.is_empty() => now,
+            false => *started + UDP_TIMEOUT * more,
+            // After some failures, perhaps UDP is what works now.
+            true => *started + HEAD_START * self.failures.saturating_sub(1).min(3),
+        };
         let waiting = self.attempts.iter().any(|(r, _)| !r.is_udp());
         let stream = if waiting { self.opened + STREAM_TIMEOUT * more } else { now };
         *until = udp.max(stream).max(now);
@@ -360,7 +409,7 @@ impl Relay {
                 }
             }
             State::Online(o) => {
-                let ways = o.remote.addr().map_or(Vec::new(), |a| self.nics.ways(a));
+                let ways = o.addr.map_or(Vec::new(), |a| self.nics.ways(a));
                 o.others.retain(|w| ways.contains(&w.remote));
                 for remote in ways {
                     if remote != o.remote && !o.others.iter().any(|w| w.remote == remote) {
@@ -438,11 +487,19 @@ impl Relay {
         }
         self.without_udp = !remote.is_udp();
         let next_ping = if remote.is_udp() { now } else { now + self.udp_pause };
-        let ways = remote.addr().map_or(Vec::new(), |a| self.nics.ways(a));
+        // A connection through a proxy has the address of the proxy.
+        let addr = match &self.state {
+            State::Connecting { addrs, .. } => {
+                remote.addr().filter(|a| addrs.contains(a)).or(addrs.first().copied())
+            }
+            _ => remote.addr(),
+        };
+        let ways = addr.map_or(Vec::new(), |a| self.nics.ways(a));
         let others = ways.into_iter().filter(|r| *r != remote);
         let others = others.map(|remote| Other { remote, observed: None, next_ping, pings: 0 });
         self.state = State::Online(Box::new(Online {
             remote,
+            addr,
             others: others.collect(),
             moving: false,
             leaving: None,
@@ -697,10 +754,17 @@ impl Relay {
         self.end_attempts(|_, a| a.is_expired(now), now);
         match &mut self.state {
             State::Waiting { until } if now >= *until => {
-                self.state = State::Resolving { until: now + CONNECT_TIMEOUT };
+                let head_start = if self.without_udp { STAGGER } else { HEAD_START };
+                let proxy_at = if self.proxied > 0 { now + head_start } else { Time::MAX };
+                self.state = State::Resolving { until: now + CONNECT_TIMEOUT, proxy_at };
+                self.resolving = true;
                 self.tasks.push_back(Task::Resolve);
             }
-            State::Resolving { until } if now >= *until => self.fail(now),
+            State::Resolving { proxy_at, .. } if now >= *proxy_at => {
+                self.start_connecting(Vec::new(), Vec::new(), now);
+                self.on_timers(now);
+            }
+            State::Resolving { until, .. } if now >= *until => self.fail(now),
             State::Connecting { until, ways, next_way, streams, .. } => {
                 if now >= *until {
                     return self.fail(now);
@@ -796,7 +860,8 @@ impl Relay {
         }
         let attempts = self.attempts.iter().map(|(_, a)| a.next_wakeup()).min();
         let state = match &self.state {
-            State::Waiting { until } | State::Resolving { until } => Some(*until),
+            State::Waiting { until } => Some(*until),
+            State::Resolving { until, proxy_at } => Some(*until.min(proxy_at)),
             State::Connecting { until, ways, next_way, streams, .. } => {
                 let way = (!ways.is_empty()).then_some(*next_way);
                 let stream = streams.front().map(|(at, _)| *at);

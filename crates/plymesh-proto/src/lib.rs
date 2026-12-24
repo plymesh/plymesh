@@ -35,6 +35,7 @@ pub mod identity;
 pub mod listener;
 pub mod membership;
 mod packet;
+pub mod proxy;
 mod replay;
 pub mod session;
 pub mod simultaneous;

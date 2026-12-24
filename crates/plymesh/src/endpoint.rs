@@ -15,6 +15,7 @@ use crate::addr::{Access, NodeAddr, RelayAddr};
 use crate::driver::{Driver, Shared, bind, bind_default, listen};
 use crate::engine::{ConnectError, ConnectionId, Engine, Filter, Options, PathInfo, Route};
 use crate::lookup::Lookup;
+use crate::proxy::Proxy;
 use crate::stream::{RecvStream, SendStream};
 use crate::transport::{
     Connection as State, ConnectionError, MAX_DATAGRAM, ReadError, Settings, Stats, WriteError,
@@ -33,6 +34,7 @@ pub struct Builder {
     bind: Vec<SocketAddr>,
     tcp_local: Vec<SocketAddr>,
     listen_tcp: Vec<SocketAddr>,
+    proxy: Option<Proxy>,
     relay_only: bool,
     single_interface: bool,
     lookup: Option<Arc<dyn Lookup>>,
@@ -82,6 +84,13 @@ impl Builder {
     /// only relays are used over TCP.
     pub fn listen_tcp(mut self, addr: SocketAddr) -> Self {
         self.listen_tcp.push(addr);
+        self
+    }
+
+    /// Also tries to reach relays through this HTTP proxy, if neither UDP nor TCP works. By
+    /// default there is none, see [`Proxy::from_env`].
+    pub fn proxy(mut self, proxy: impl Into<Option<Proxy>>) -> Self {
+        self.proxy = proxy.into();
         self
     }
 
@@ -152,6 +161,7 @@ impl Builder {
             protocols: self.protocols,
             filter: self.filter,
             relays: self.relays,
+            proxy: self.proxy,
             relay_only: self.relay_only,
             settings: self.settings,
         };
@@ -195,6 +205,7 @@ impl Endpoint {
             bind: Vec::new(),
             tcp_local: Vec::new(),
             listen_tcp: Vec::new(),
+            proxy: None,
             relay_only: false,
             single_interface: false,
             lookup: None,

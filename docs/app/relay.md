@@ -8,7 +8,7 @@
 
 ## 安装和运行
 
-需要一台节点都能访问的机器，并在防火墙中放行同一端口的 UDP 和 TCP（默认 9749）。端口的选择见[接入方式](#接入方式)。
+需要一台节点都能访问的机器，并在防火墙中放行同一端口的 UDP 和 TCP（默认 443）。端口的选择见[接入方式](#接入方式)。
 
 ```sh
 cargo build --release -p plymesh-relay
@@ -22,6 +22,8 @@ plymesh-relay id config.toml      # 显示中继的 NodeId，首次运行时生�
 plymesh-relay run config.toml     # 运行，日志写到标准错误
 ```
 
+在 Linux 上，普通用户直接运行程序时通常不能使用 443 端口，会提示 `Permission denied`。下面的两种方式已处理好权限；只是试用时，也可以把 `listen` 的端口改为 1024 以上。
+
 节点连接时需要中继的地址和 `NodeId`。`NodeId` 用于确认连到的是你的中继，请通过可靠的途径告诉使用者。
 
 ### systemd
@@ -30,15 +32,23 @@ plymesh-relay run config.toml     # 运行，日志写到标准错误
 
 ### Docker
 
-需要 Linux 主机。目前没有现成的镜像，请在仓库中构建：
+需要 Linux 主机，x86-64 或 arm64。使用仓库中的 `deploy/` 目录，或只下载其中的 `compose.yaml` 和 `plymesh-relay.toml`：
 
 ```sh
 cd deploy                                 # 编辑其中的 plymesh-relay.toml
 sudo chown root plymesh-relay.toml && sudo chmod 600 plymesh-relay.toml
-docker compose up -d --build
+docker compose up -d                      # 加上 --build 则自行构建，需要完整的仓库
 docker compose logs                       # identity 一行是中继的 NodeId
 docker compose run --rm relay token       # 生成访问令牌
 ```
+
+镜像是 `ghcr.io/plymesh/plymesh-relay`，标签有：
+
+| 标签 | 内容 |
+|---|---|
+| `main` | `main` 分支的最新代码，`compose.yaml` 默认使用。更新：`docker compose pull && docker compose up -d` |
+| 完整的提交编号 | 该次提交的代码，不会改变。节点固定使用某次提交时，请选择相同的 |
+| 版本号、`latest` | 正式版本，目前还没有 |
 
 私钥保存在卷 `state` 中，`docker compose down -v` 会删除它。[`compose.yaml`](../../deploy/compose.yaml) 使用主机网络：用端口映射时，中继可能看不到节点的真实地址，节点就无法打洞直连，按来源的限额也会失效。
 
@@ -50,11 +60,11 @@ docker compose run --rm relay token       # 生成访问令牌
 |---|---|
 | UDP | 首选，开销最低。只有它能帮助节点打洞直连 |
 | TCP | UDP 1 秒内没有回应时 |
-| WebSocket（TLS） | TCP 也没有回应时，用于只放行 HTTPS 的网络 |
+| WebSocket（TLS） | TCP 也没有回应时，用于只放行 HTTPS 的网络。节点[设置了 HTTP 代理](../sdk/getting-started.md#http-代理)时也经代理连接 |
 
 节点自动选择，使用后两种时会定期尝试 UDP，可用后切换回去，连接不中断。使用不同方式的节点可以互通。
 
-- **端口**：只放行 HTTPS 的网络往往也只放行 443 端口。机器上没有网站时，建议把 `listen` 的端口改为 443。
+- **端口**：默认使用 443，因为只放行 HTTPS 的网络往往也只放行这个端口，HTTP 代理也是如此。机器上已有网站时，请给中继另用一个 IP 地址，或者修改 `listen` 的端口，但这些网络中的节点就可能连不上。
 - **证书**：默认每次启动时自动生成，不需要设置。节点靠 `NodeId` 确认中继，不检查证书；数据本身另有端到端加密，不依赖这层 TLS。只有节点所在的网络会检查证书时，才需要在 `[tls]` 中指定自己的证书，并让节点用域名连接。更新证书后需要重启。
 - **反向代理**：不建议放在 nginx 等代理之后。代理只能转发 WebSocket，节点因此无法直连；中继看到的来源都是代理的地址，按来源的限额会由所有节点共用。
 

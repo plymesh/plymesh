@@ -12,7 +12,8 @@ use serde::Deserialize;
 
 use crate::core::{GroupLimits, Settings, hash_token};
 
-pub const DEFAULT_PORT: u16 = 9749;
+/// The one of HTTPS, because some networks let nothing else through.
+pub const DEFAULT_PORT: u16 = 443;
 /// Shorter tokens could be guessed.
 const MIN_TOKEN: usize = 16;
 /// One megabit per second, in bytes.

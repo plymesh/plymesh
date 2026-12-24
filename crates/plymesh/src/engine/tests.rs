@@ -36,6 +36,10 @@ fn index(address: SocketAddr) -> Option<usize> {
     (0..=RELAY).find(|n| addr(*n) == address)
 }
 
+fn proxy_addr() -> SocketAddr {
+    ([10, 8, 8, 8], 3128).into()
+}
+
 /// Where a node accepts TCP connections.
 fn tcp_addr(node: usize) -> SocketAddr {
     (addr(node).ip(), 2).into()
@@ -271,6 +275,9 @@ struct World {
     /// The relay accepts connections and ends them at once.
     hangs_up: bool,
     websockets: usize,
+    websocket_to_relay: bool,
+    /// Attempts to use the proxy.
+    by_proxy: usize,
     /// Datagrams sent to the relay, whether they arrive or not.
     datagrams: usize,
     relay_addrs: Vec<SocketAddr>,
@@ -278,6 +285,12 @@ struct World {
     idle: BTreeMap<u64, Time>,
     udp_direct: bool,
     resolvable: bool,
+    resolve_delay: Duration,
+    /// Resolvers that have not answered yet: when they do, for which node and relay.
+    resolving: Vec<(Time, usize, u64)>,
+    proxy_works: bool,
+    /// Connections through the proxy.
+    proxied: HashSet<u64>,
     resolved: usize,
     /// Datagrams between these nodes, in this direction, are lost.
     broken: HashSet<(usize, usize)>,
@@ -310,6 +323,7 @@ fn options(key: Arc<SecretKey>, relays: Vec<(RelayAddr, Vec<Access>)>) -> Option
         protocols: vec![PROTOCOL.to_vec()],
         filter: Arc::new(|_, _| true),
         relays,
+        proxy: None,
         relay_only: false,
         settings: Settings::default(),
     }
@@ -346,11 +360,17 @@ impl World {
             opening: Vec::new(),
             hangs_up: false,
             websockets: 0,
+            websocket_to_relay: true,
+            by_proxy: 0,
             datagrams: 0,
             relay_addrs: vec![addr(RELAY)],
             idle: BTreeMap::new(),
             udp_direct: true,
             resolvable: true,
+            resolve_delay: Duration::ZERO,
+            resolving: Vec::new(),
+            proxy_works: true,
+            proxied: HashSet::new(),
             resolved: 0,
             broken: HashSet::new(),
             max_direct: usize::MAX,
@@ -443,6 +463,14 @@ impl World {
         (node < self.nodes.len()).then_some((node, source))
     }
 
+    fn finish_resolving(&mut self) {
+        let now = self.now;
+        let found = if self.resolvable { self.relay_addrs.clone() } else { vec![] };
+        for (_, n, relay) in self.resolving.extract_if(.., |r| now >= r.0) {
+            self.nodes[n].on_resolved(relay, found.clone(), now);
+        }
+    }
+
     fn connect_tcp(&mut self, node: usize, owner: Owner, to: SocketAddr) {
         if !self.tcp_setup.is_zero() && to == addr(RELAY) {
             return self.opening.push((self.now + self.tcp_setup, node, owner, to));
@@ -451,7 +479,8 @@ impl World {
     }
 
     fn finish_tcp(&mut self, node: usize, owner: Owner, to: SocketAddr) {
-        let peer = (0..=RELAY).find(|n| tcp_addr(*n) == to || *n == RELAY && addr(*n) == to);
+        let to_relay = [addr(RELAY), proxy_addr()].contains(&to);
+        let peer = (0..=RELAY).find(|n| tcp_addr(*n) == to || *n == RELAY && to_relay);
         let blocked = |peer| match peer {
             RELAY => !self.relay_up,
             _ => !self.tcp_direct,
@@ -461,6 +490,9 @@ impl World {
         };
         self.connections += 1;
         let connection = self.connections;
+        if to == proxy_addr() {
+            self.proxied.insert(connection);
+        }
         let remote = Remote::Stream { addr: to, connection };
         if !self.nodes[node].on_tcp_connected(owner, remote, self.now) {
             assert_ne!(peer, RELAY);
@@ -476,10 +508,16 @@ impl World {
         }
     }
 
+    /// The address that a node knows for its connection to the relay.
+    fn relay_side(&self, connection: u64) -> SocketAddr {
+        if self.proxied.contains(&connection) { proxy_addr() } else { addr(RELAY) }
+    }
+
     /// Ends a TCP connection for everyone but the node that closed it.
     fn end_tcp(&mut self, connection: u64, closed_by: Option<usize>) {
         let Some((a, b)) = self.tcp.remove(&connection) else { return };
-        for (n, other) in [(a, if b == RELAY { addr(b) } else { tcp_addr(b) }), (b, addr(a))] {
+        let far = if b == RELAY { self.relay_side(connection) } else { tcp_addr(b) };
+        for (n, other) in [(a, far), (b, addr(a))] {
             if n != RELAY && Some(n) != closed_by {
                 let remote = Remote::Stream { addr: other, connection };
                 self.nodes[n].on_disconnected(&remote, self.now);
@@ -540,7 +578,11 @@ impl World {
                 }
                 let to = if from == a { b } else { a };
                 // The side that made the connection knows the port of the other.
-                let source = if from == b && b != RELAY { tcp_addr(b) } else { addr(from) };
+                let source = match from == b {
+                    true if b == RELAY => self.relay_side(connection),
+                    true => tcp_addr(b),
+                    false => addr(from),
+                };
                 (to, Remote::Stream { addr: source, connection })
             }
             Remote::Relayed { .. } => panic!("relayed packets must be wrapped"),
@@ -559,6 +601,7 @@ impl World {
     /// Everything that happens now, then waits for the next event.
     fn step(&mut self) {
         self.close_idle_tcp();
+        self.finish_resolving();
         let now = self.now;
         for (_, node, owner, to) in self.opening.extract_if(.., |o| now >= o.0).collect::<Vec<_>>()
         {
@@ -570,8 +613,8 @@ impl World {
                     Task::Resolve(relay) => {
                         assert_eq!(self.nodes[n].relay_hosts(relay), ["relay.test:1"]);
                         self.resolved += 1;
-                        let found = if self.resolvable { self.relay_addrs.clone() } else { vec![] };
-                        self.nodes[n].on_resolved(relay, found, self.now);
+                        self.resolving.push((now + self.resolve_delay, n, relay));
+                        self.finish_resolving();
                     }
                     Task::ConnectTcp(owner, a) => {
                         if a == addr(RELAY) && self.tcp_is_silent {
@@ -584,7 +627,18 @@ impl World {
                     }
                     Task::ConnectWebSocket(owner, a) => {
                         self.websockets += 1;
-                        self.connect_tcp(n, owner, a);
+                        match self.websocket_to_relay {
+                            true => self.connect_tcp(n, owner, a),
+                            false => self.nodes[n].on_tcp_failed(owner, self.now),
+                        }
+                    }
+                    Task::ConnectByProxy(owner, _, host) => {
+                        assert_eq!(host, "relay.test:1");
+                        self.by_proxy += 1;
+                        match self.proxy_works {
+                            true => self.finish_tcp(n, owner, proxy_addr()),
+                            false => self.nodes[n].on_tcp_failed(owner, self.now),
+                        }
                     }
                 }
             }

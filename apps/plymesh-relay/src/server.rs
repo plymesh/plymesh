@@ -129,7 +129,16 @@ impl Server {
             Core::new(key, settings, Limits::default(), Time::ZERO).map_err(io::Error::other)?;
         state.restore(&mut core)?;
 
-        let named = |a: &SocketAddr, e: io::Error| io::Error::new(e.kind(), format!("{a}: {e}"));
+        let named = |a: &SocketAddr, e: io::Error| {
+            let hint = match e.kind() {
+                io::ErrorKind::PermissionDenied if a.port() < 1024 => {
+                    ", ports below 1024 may need a permission"
+                }
+                io::ErrorKind::AddrInUse => ", choose another one with `listen`",
+                _ => "",
+            };
+            io::Error::new(e.kind(), format!("{a}: {e}{hint}"))
+        };
         let mut sockets = Vec::new();
         match &config.listen {
             Some(addrs) => {

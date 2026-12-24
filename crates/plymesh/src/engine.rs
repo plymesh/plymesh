@@ -19,6 +19,7 @@ use plymesh_proto::{Error, Relayed, Time};
 
 use crate::addr::{Access, NodeAddr, RelayAddr};
 use crate::nics::Nics;
+use crate::proxy::Proxy;
 use crate::relay::{self, Change, Relay};
 use crate::transport::{Connection, PathStats, Settings, Wakers};
 use dial::Dial;
@@ -128,6 +129,8 @@ pub struct Options {
     pub protocols: Vec<Vec<u8>>,
     pub filter: Filter,
     pub relays: Vec<(RelayAddr, Vec<Access>)>,
+    /// Another way to the relays.
+    pub proxy: Option<Proxy>,
     /// Never use or reveal addresses of nodes.
     pub relay_only: bool,
     pub settings: Settings,
@@ -167,6 +170,8 @@ pub enum Task {
     ConnectTcp(Owner, SocketAddr),
     /// The result is treated like a TCP connection.
     ConnectWebSocket(Owner, SocketAddr),
+    /// The same through the proxy, to a host name with a port.
+    ConnectByProxy(Owner, Proxy, String),
 }
 
 /// What a TCP connection is for.
@@ -211,6 +216,7 @@ type Resolvers = Arc<Mutex<HashMap<Key, Resolver>>>;
 pub struct Engine {
     key: Arc<SecretKey>,
     settings: Settings,
+    proxy: Option<Proxy>,
     relay_only: bool,
     listener: Option<Listener>,
     resolvers: Resolvers,
@@ -274,6 +280,7 @@ impl Engine {
         let mut engine = Self {
             key,
             settings: options.settings,
+            proxy: options.proxy,
             relay_only: options.relay_only,
             listener,
             resolvers,
@@ -327,7 +334,9 @@ impl Engine {
         if !access.iter().all(Access::is_valid) {
             return Err(Error::TooLarge);
         }
-        let relay = Relay::new(self.key.clone(), addr.node, access, self.nics.clone(), now)?;
+        let proxied = if self.proxy.is_some() { addr.hosts.len() } else { 0 };
+        let nics = self.nics.clone();
+        let relay = Relay::new(self.key.clone(), addr.node, access, nics, proxied, now)?;
         let id = self.next_relay;
         self.next_relay += 1;
         self.relays.insert(id, Home { addr, relay, own, used: true });
@@ -367,6 +376,10 @@ impl Engine {
                     relay::Task::Resolve => Task::Resolve(*i),
                     relay::Task::ConnectTcp(a) => Task::ConnectTcp(Owner::Relay(*i), a),
                     relay::Task::ConnectWebSocket(a) => Task::ConnectWebSocket(Owner::Relay(*i), a),
+                    relay::Task::ConnectByProxy(host) => {
+                        let host = h.addr.hosts[host].clone();
+                        Task::ConnectByProxy(Owner::Relay(*i), self.proxy.clone()?, host)
+                    }
                 })
             })
         })

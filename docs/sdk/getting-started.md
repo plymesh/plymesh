@@ -29,7 +29,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 let endpoint = Endpoint::builder()
     .key(SecretKey::generate()?)
     .protocol(b"my-app/1")
-    .relay("pm1…@relay.example.com:9749".parse()?, Access::Token("…".into()))
+    .relay("pm1…@relay.example.com:443".parse()?, Access::Token("…".into()))
     .start()?;
 
 endpoint.online().await?;                 // 等到连上中继
@@ -117,11 +117,32 @@ endpoint.close().await;
 
 节点依次尝试 UDP、TCP 和 WebSocket（外观与 HTTPS 相同），用最先成功的一种。使用后两种时会定期尝试 UDP，可用后切换回去，连接不中断。为了在限制严格的网络中也能使用：
 
-- 中继最好使用 443 端口，见[自建中继](../app/relay.md#接入方式)。
+- 中继最好使用默认的 443 端口，见[自建中继](../app/relay.md#接入方式)。
 - 中继地址最好写域名而不是 IP，有些网络只放行带域名的 TLS 连接。
-- 目前不支持必须经过 HTTP 代理才能上网的网络。
+- 必须经过 HTTP 代理才能上网时，见下一节。
 
 中继拒绝时，`online()` 返回 `RelayRefused`，同时继续在后台重试。
+
+### HTTP 代理
+
+有些公司网络必须经过代理才能访问外部。默认不使用代理，需要由程序设置：
+
+```rust
+use plymesh::{Endpoint, Proxy};
+
+fn with_proxy() -> Result<plymesh::Builder, plymesh::InvalidAddr> {
+    // 读取环境变量 https_proxy 或 HTTPS_PROXY，没有时不使用代理。
+    // 也可以直接指定："http://用户名:密码@proxy.example.com:3128".parse::<Proxy>()?
+    Ok(Endpoint::builder().proxy(Proxy::from_env()?))
+}
+```
+
+- 代理只是多一种连接中继的方式，在 UDP 和 TCP 都没有回应时才会用到。它不会隐藏本机的地址，也不用于节点之间的直连，因此只能经中继通信。
+- 本机解析不了中继的域名时，由代理解析。
+- 代理必须允许 `CONNECT` 到中继的端口，多数代理只允许 443。
+- 支持不需要登录的代理，以及用户名和密码（Basic）。不支持 NTLM、Kerberos、SOCKS，以及本身使用 HTTPS 的代理（`https://`）。
+- 不会读取操作系统或浏览器中的代理设置，`NO_PROXY` 也不起作用。
+- 密码错误时与中继不可达的表现相同：`online()` 一直等待。
 
 ## 直连
 

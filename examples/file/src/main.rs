@@ -6,12 +6,12 @@
 //! ```
 //!
 //! A relay is given as `<node ID>@<host>:<port>`. Without one, both nodes must be in the same
-//! network.
+//! network. An HTTP proxy is taken from the environment variable `HTTPS_PROXY`.
 
 use std::error::Error;
 use std::time::Instant;
 
-use plymesh::{Access, Endpoint, NodeAddr, RelayAddr};
+use plymesh::{Access, Endpoint, NodeAddr, Proxy, RelayAddr};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, copy_buf};
 
@@ -41,7 +41,7 @@ async fn receive(
 ) -> Result<(), Box<dyn Error>> {
     // Fails if the file exists, instead of overwriting it.
     let mut file = File::create_new(path).await?;
-    let mut builder = Endpoint::builder().protocol(PROTOCOL);
+    let mut builder = Endpoint::builder().protocol(PROTOCOL).proxy(Proxy::from_env()?);
     if let Some(relay) = relay {
         builder = builder.relay(relay, access);
     }
@@ -71,7 +71,7 @@ async fn receive(
 async fn send(path: &str, addr: NodeAddr) -> Result<(), Box<dyn Error>> {
     let file = File::open(path).await?;
     let size = file.metadata().await?.len();
-    let endpoint = Endpoint::builder().start()?;
+    let endpoint = Endpoint::builder().proxy(Proxy::from_env()?).start()?;
     let connection = endpoint.connect(addr, PROTOCOL).await?;
     eprintln!("connected, {:?}", connection.route());
     let (mut send, mut answer) = connection.open_bi().await?;

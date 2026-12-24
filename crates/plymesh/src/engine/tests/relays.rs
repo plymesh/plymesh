@@ -217,6 +217,17 @@ fn nobody_waits_for_udp_if_it_did_not_work_before() {
     }
 }
 
+/// After a network without UDP comes one that refuses everything else.
+#[test]
+fn udp_gets_a_chance_after_some_failures() {
+    let mut w = World::new(1, 95);
+    w.udp_to_relay = false;
+    w.run(5 * SECOND);
+    (w.udp_to_relay, w.tcp_to_relay, w.websocket_to_relay) = (true, false, false);
+    w.restart_relay();
+    w.wait(10 * SECOND, |w| (uses_udp(w, 0) && !w.relay.clients.is_empty()).then_some(()));
+}
+
 /// The relay refuses connections while it starts.
 #[test]
 fn a_relay_that_returns_is_found_soon() {
@@ -355,4 +366,166 @@ fn datagrams_show_the_address_even_if_they_are_not_used() {
     w.broken.insert((RELAY, n));
     w.wait(61 * SECOND, |w| w.nodes[n].observed().next().map(drop));
     assert!(!uses_udp(&w, n));
+}
+
+/// A node with a proxy, in a network that lets nothing else through.
+fn behind_a_proxy(seed: u64) -> World {
+    let mut w = World::new(1, seed);
+    let relay = (w.relay_addr(), vec![Access::Listed]);
+    let proxy = Some("proxy.test:3128".parse().unwrap());
+    w.add(Options { proxy, ..options(new_key(), vec![relay]) });
+    (w.udp_to_relay, w.tcp_to_relay, w.websocket_to_relay) = (false, false, false);
+    w
+}
+
+fn uses_proxy(w: &World, node: usize) -> bool {
+    link(w, node).and_then(|r| r.addr()) == Some(proxy_addr())
+}
+
+/// Until node 1 is connected. Returns how long that took.
+fn wait_for_proxy(w: &mut World, limit: Duration) -> Duration {
+    let start = w.now;
+    w.wait(limit, |w| uses_proxy(w, 1).then_some(w.now - start))
+}
+
+#[test]
+fn a_proxy_helps_where_nothing_else_works() {
+    let mut w = behind_a_proxy(90);
+    let took = wait_for_proxy(&mut w, 5 * SECOND);
+    assert!((2000 * MS..2200 * MS).contains(&took), "{took:?}");
+    assert!(link(&w, 0).is_none());
+    // Next time at once.
+    w.restart_relay();
+    w.wait(SECOND, |w| link(w, 1).is_none().then_some(()));
+    let took = wait_for_proxy(&mut w, 5 * SECOND);
+    assert!(took < 700 * MS, "{took:?}");
+    // The other node uses UDP, and data arrives.
+    w.udp_to_relay = true;
+    w.broken.extend([(1, RELAY), (RELAY, 1)]);
+    w.wait(20 * SECOND, |w| link(w, 0).map(drop));
+    let a = w.connect(0, w.by_relay(1)).unwrap();
+    let b = w.accept(1);
+    w.transfer((0, a), (1, b), 1 << 20, |_, _| {});
+    // UDP is still tried, but at the address of the relay.
+    assert!(uses_proxy(&w, 1));
+    w.broken.clear();
+    wait_for_udp(&mut w, 1, 61 * SECOND);
+    w.transfer((1, b), (0, a), 1 << 20, |_, _| {});
+}
+
+#[test]
+fn a_proxy_is_not_used_without_need() {
+    let mut w = behind_a_proxy(91);
+    w.udp_to_relay = true;
+    w.run(60 * SECOND);
+    assert!(uses_udp(&w, 1) && w.by_proxy == 0);
+}
+
+/// Networks with a proxy often know no names from outside.
+#[test]
+fn a_proxy_needs_no_addresses() {
+    for delay in [Duration::ZERO, 8 * SECOND] {
+        let mut w = behind_a_proxy(92);
+        (w.resolvable, w.resolve_delay) = (false, delay);
+        w.step();
+        assert!(w.nodes[1].next_wakeup() <= START + SECOND);
+        let took = wait_for_proxy(&mut w, 5 * SECOND);
+        // At once if it is clear that there are none.
+        let limit = if delay.is_zero() { 200 * MS } else { 1200 * MS };
+        assert!(took < limit, "{took:?}");
+        w.run(100 * SECOND);
+        assert_eq!((uses_proxy(&w, 1), w.by_proxy), (true, 1));
+        // Nothing may be sent to the proxy over UDP.
+        assert_eq!(w.datagrams, 0);
+        w.restart_relay();
+        w.wait(SECOND, |w| link(w, 1).is_none().then_some(()));
+        wait_for_proxy(&mut w, 2 * SECOND);
+    }
+}
+
+/// The names are resolved after the proxy was started, or even after it was successful.
+#[test]
+fn late_addresses_are_used() {
+    for (delay, proxy_works) in [(1500 * MS, false), (1005 * MS, true), (3 * SECOND, true)] {
+        let mut w = behind_a_proxy(93);
+        (w.resolve_delay, w.proxy_works, w.udp_to_relay) = (delay, proxy_works, true);
+        let took = wait_for_udp(&mut w, 1, 5 * SECOND);
+        assert!(took >= delay && took < delay + 200 * MS, "{took:?} {delay:?}");
+        assert_eq!(w.by_proxy, 1);
+    }
+    // The proxy is not asked again when there is more to try.
+    let mut w = behind_a_proxy(96);
+    (w.resolve_delay, w.proxy_works, w.websocket_to_relay) = (1500 * MS, false, true);
+    w.wait(5 * SECOND, |w| link(w, 1).map(drop));
+    assert_eq!(w.by_proxy, 1);
+}
+
+/// It refuses, or it accepts but the relay does not answer.
+#[test]
+fn a_broken_proxy_does_no_harm() {
+    for hangs_up in [false, true] {
+        let mut w = behind_a_proxy(94);
+        (w.proxy_works, w.hangs_up) = (hangs_up, hangs_up);
+        w.run(20 * SECOND);
+        assert!(link(&w, 1).is_none() && w.by_proxy > 1);
+        w.hangs_up = false;
+        w.websocket_to_relay = true;
+        w.proxy_works = false;
+        w.wait(20 * SECOND, |w| link(w, 1).map(drop));
+        assert!(!uses_proxy(&w, 1));
+    }
+}
+
+/// Without addresses, there is nothing to wait for.
+#[test]
+fn a_proxy_that_returns_is_found_soon() {
+    let mut w = behind_a_proxy(97);
+    (w.resolvable, w.proxy_works) = (false, false);
+    w.run(8 * SECOND);
+    assert_eq!(w.by_proxy, 5);
+}
+
+/// Whatever happened before, a node with a proxy finds the only way that is left.
+#[test]
+fn any_way_is_found_after_any_change() {
+    for seed in 0..200 {
+        let mut w = behind_a_proxy(1000 + seed);
+        let mut events = Vec::new();
+        for _ in 0..w.rng.below(30) {
+            let event = w.rng.below(9);
+            events.push((w.now, event));
+            match event {
+                0 => w.udp_to_relay = !w.udp_to_relay,
+                1 => w.tcp_to_relay = !w.tcp_to_relay,
+                2 => w.websocket_to_relay = !w.websocket_to_relay,
+                3 => w.proxy_works = !w.proxy_works,
+                4 => w.resolvable = !w.resolvable,
+                5 => w.resolve_delay = MS * w.rng.below(10_000) as u32,
+                6 => w.hangs_up = !w.hangs_up,
+                7 => w.restart_relay(),
+                _ => {
+                    let local = ([10, 9, 9, w.rng.below(200) as u8], 1).into();
+                    let local = Candidate { transport: Transport::Udp, addr: local };
+                    w.nodes[1].set_local(vec![local], w.now);
+                }
+            }
+            let ms = w.rng.below(6000) as u32;
+            w.run(MS * ms);
+        }
+        let left = w.rng.below(4);
+        (w.udp_to_relay, w.tcp_to_relay) = (left == 0, left == 1);
+        (w.websocket_to_relay, w.proxy_works) = (left == 2, left == 3);
+        w.hangs_up = false;
+        w.resolvable = left != 3 || w.rng.below(2) == 0;
+        w.resolve_delay = w.resolve_delay.min(5 * SECOND);
+        // What was made in another way may still be there.
+        w.restart_relay();
+        w.run(SECOND);
+        let start = w.now;
+        while !(link(&w, 1).is_some() && !w.relay.clients.is_empty()) {
+            assert!(w.now < start + 45 * SECOND, "seed {seed}, only {left}: {events:?}");
+            w.step();
+        }
+        assert_eq!(uses_proxy(&w, 1), left == 3, "seed {seed}");
+    }
 }

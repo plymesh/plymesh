@@ -15,6 +15,7 @@ use plymesh_proto::session::Session;
 
 use crate::addr::{NodeAddr, RelayAddr};
 use crate::nics::{Nic, Nics};
+use crate::proxy::Proxy;
 use crate::transport::{Connection, Settings};
 
 static CONFIGS: LazyLock<[Config; 2]> = LazyLock::new(|| {
@@ -119,6 +120,7 @@ pub fn addresses(data: &[u8]) {
     if let Ok(a) = text.parse::<NodeAddr>() {
         assert_eq!(a.to_string().parse(), Ok(a));
     }
+    let _ = text.parse::<Proxy>();
     if let Ok(a) = text.parse::<RelayAddr>() {
         assert_eq!(a.to_string(), text);
     }

@@ -28,10 +28,10 @@ pub fn head_len(received: &[u8]) -> Result<Option<usize>, Error> {
 }
 
 /// The first line and the headers.
-struct Head<'a>(std::str::Split<'a, &'static str>);
+pub(crate) struct Head<'a>(std::str::Split<'a, &'static str>);
 
 impl<'a> Head<'a> {
-    fn parse(head: &'a [u8]) -> Result<(&'a str, Self), Error> {
+    pub fn parse(head: &'a [u8]) -> Result<(&'a str, Self), Error> {
         let text = str::from_utf8(head).map_err(|_| Error::Decode("not HTTP"))?;
         let mut lines = text.split("\r\n");
         let first = lines.next().unwrap_or_default();
@@ -61,7 +61,7 @@ fn accept(key: &str) -> String {
     base64(digest(&SHA1_FOR_LEGACY_USE_ONLY, text.as_bytes()).as_ref())
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
@@ -74,6 +74,11 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Whether the text can be part of a request. It should be a host name with a port.
+pub(crate) fn is_host(text: &str) -> bool {
+    (1..=MAX_HOST).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// The side that connects.
 pub struct Request {
     accept: String,
@@ -83,7 +88,7 @@ impl Request {
     /// Also returns the bytes to send. The host is the one the user has given, with the
     /// port.
     pub fn new(host: &str) -> Result<(Self, Vec<u8>), Error> {
-        if host.len() > MAX_HOST || !host.bytes().all(|b| b.is_ascii_graphic()) {
+        if !is_host(host) {
             return Err(Error::Decode("not a host name"));
         }
         let mut key = [0; 16];

@@ -70,7 +70,7 @@ impl From<NodeId> for NodeAddr {
 
 /// The text is not a valid address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidAddr(&'static str);
+pub struct InvalidAddr(pub(crate) &'static str);
 
 impl fmt::Display for InvalidAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -184,8 +184,8 @@ mod tests {
     #[test]
     fn text_form_survives() {
         let ids = [(); 2].map(|()| SecretKey::generate().unwrap().node_id());
-        let mut relay = RelayAddr::new(ids[1], "relay.example.org:9749");
-        relay.hosts.push("[2001:db8::1]:9749".into());
+        let mut relay = RelayAddr::new(ids[1], "relay.example.org:443");
+        relay.hosts.push("[2001:db8::1]:443".into());
         let mut addr = NodeAddr::new(ids[0]);
         for _ in 0..2 {
             let text = addr.to_string();
