@@ -60,20 +60,27 @@ pub enum Content {
     },
 }
 
+/// A path and the number of a packet on it.
+pub type PacketId = (PathId, u64);
+
 #[derive(Debug)]
 struct Sent {
     packet: congestion::Sent,
     content: Vec<Content>,
     /// The content was passed on to be sent on another path.
     copied: bool,
+    /// When it will probably arrive there, if the other path does nothing else for it.
+    copy_arrives: Option<Time>,
     /// The content was sent on another path before, and might arrive there.
     repeats: bool,
+    /// As this packet, if nothing else was in it.
+    original: Option<PacketId>,
 }
 
 impl Sent {
     /// Not for control frames, which only the lead sends. It would go on forever.
-    fn may_be_repeated(&self) -> bool {
-        let is_data = |c: &Content| matches!(c, Content::Stream { .. });
+    fn may_be_repeated(&self, is_wanted: impl Fn(u64) -> bool) -> bool {
+        let is_data = |c: &Content| matches!(c, Content::Stream { id, .. } if is_wanted(*id));
         !self.copied && !self.repeats && self.content.iter().any(is_data)
     }
 }
@@ -92,6 +99,17 @@ struct Event {
 pub struct Outcome {
     pub acked: Vec<Content>,
     pub lost: Vec<Content>,
+    /// The same for copies of packets on other paths, which may still arrive.
+    pub lost_copies: Vec<(PacketId, Vec<Content>)>,
+}
+
+impl Outcome {
+    fn lose(&mut self, p: &Sent) {
+        match p.original {
+            Some(original) => self.lost_copies.push((original, p.content.clone())),
+            None => self.lost.extend(p.content.iter().cloned()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -141,6 +159,8 @@ pub struct Path {
     pub blocked: bool,
     /// When pacing allows the next packet, if there is one to send.
     pub send_at: Option<Time>,
+    /// There was something to send here since the last packet of any path.
+    pub wanted: bool,
     /// The next time at which the policy lets this path have data.
     pub slot: Option<Time>,
     /// Bytes sent in the current period, and per second in the last one.
@@ -184,6 +204,7 @@ impl Path {
             acked_bytes: 0,
             merit: Merit::default(),
             blocked: false,
+            wanted: false,
             send_at: None,
             slot: None,
             sent_bytes: 0,
@@ -259,6 +280,11 @@ impl Path {
         self.probes > 0 || self.in_flight < self.congestion.window()
     }
 
+    /// The same for large amounts of data, while something small should not wait behind them.
+    pub fn has_room_beside_others(&self) -> bool {
+        self.probes > 0 || self.in_flight < self.congestion.short_window()
+    }
+
     /// When the next packet may be sent, if not now.
     pub fn paced_until(&mut self, now: Time) -> Option<Time> {
         if self.probes > 0 {
@@ -291,7 +317,17 @@ impl Path {
         self.unused_window = false;
         self.sent_packets += 1;
         let packet = self.congestion.on_sent(number, size, self.in_flight, now);
-        self.sent.insert(number, Sent { packet, content, copied: false, repeats: false });
+        self.sent.insert(
+            number,
+            Sent {
+                packet,
+                content,
+                copied: false,
+                copy_arrives: None,
+                repeats: false,
+                original: None,
+            },
+        );
     }
 
     pub fn on_ack(&mut self, ack: &Ack, now: Time) -> Outcome {
@@ -389,8 +425,10 @@ impl Path {
             let (number, p) = first.remove_entry();
             self.in_flight -= p.packet.size;
             self.lost_packets += 1;
-            if !p.copied {
-                out.lost.extend(p.content.iter().cloned());
+            // Repeating it is faster than waiting for the copy on a slow path.
+            let is_late = p.copy_arrives.is_some_and(|at| at > now + self.rtt.get() / 2);
+            if !p.copied || is_late {
+                out.lose(&p);
             }
             lost.push((number, p));
         }
@@ -445,19 +483,17 @@ impl Path {
         self.probes = 2;
         self.waiting_since = now;
         if others {
-            out.lost.extend(self.uncopied());
+            self.lose_all(&mut out);
             self.sent.values_mut().for_each(|p| p.copied = true);
         } else {
-            for p in self.sent.values().take(2) {
-                out.lost.extend(p.content.iter().cloned());
-            }
+            self.sent.values().take(2).for_each(|p| out.lose(p));
         }
         out
     }
 
-    fn uncopied(&self) -> Vec<Content> {
-        let uncopied = self.sent.values().filter(|p| !p.copied);
-        uncopied.flat_map(|p| p.content.iter().cloned()).collect()
+    /// Everything that was not passed on to another path.
+    fn lose_all(&self, out: &mut Outcome) {
+        self.sent.values().filter(|p| !p.copied).for_each(|p| out.lose(p));
     }
 
     /// The newest packet contains what is still on its way on another path.
@@ -474,23 +510,55 @@ impl Path {
         p.get().content.clone()
     }
 
-    /// The next packet that is overdue, or that something arriving then would overtake.
-    pub fn overtake(&mut self, arrival: Time, now: Time) -> Vec<Content> {
-        let due = self.overdue().filter(|(at, _)| now >= *at).map(|(_, number)| number);
-        let next = due.or_else(|| self.late(arrival.saturating_sub(congestion::GRANULARITY), now));
+    pub fn last_number(&self) -> Option<u64> {
+        self.sent.last_key_value().map(|(number, _)| *number)
+    }
+
+    /// The newest packet is a copy of this one.
+    pub fn last_copies(&mut self, original: PacketId) {
+        if let Some(mut p) = self.sent.last_entry() {
+            (p.get_mut().repeats, p.get_mut().original) = (true, Some(original));
+        }
+    }
+
+    /// The copy of this packet was lost. Returns whether the packet itself may still arrive.
+    pub fn is_not_copied(&mut self, number: u64) -> bool {
+        let p = self.sent.get_mut(&number);
+        p.map(|p| (p.copied, p.copy_arrives) = (false, None)).is_some()
+    }
+
+    /// The content of this packet was also sent on another path, where it arrives then.
+    pub fn is_copied(&mut self, number: u64, arrival: Time) {
+        if let Some(p) = self.sent.get_mut(&number) {
+            (p.copied, p.copy_arrives) = (true, Some(arrival));
+        }
+    }
+
+    /// The next packet that is overdue, or that something arriving then would overtake. Only
+    /// with data of streams that are wanted.
+    pub fn overtake(
+        &mut self,
+        arrival: Time,
+        now: Time,
+        is_wanted: impl Fn(u64) -> bool,
+    ) -> Vec<Content> {
+        let due = self.overdue(&is_wanted).filter(|(at, _)| now >= *at).map(|(_, number)| number);
+        let next = due.or_else(|| {
+            self.late(arrival.saturating_sub(congestion::GRANULARITY), now, &is_wanted)
+        });
         let Some(number) = next else { return Vec::new() };
         let Some(p) = self.sent.get_mut(&number) else { return Vec::new() };
         p.copied = true;
         let content = p.content.clone();
         // Earlier ones may still be on time.
         let mut rest = self.sent.range(self.overtaken..);
-        let next = rest.find(|(_, p)| p.may_be_repeated()).map(|(number, _)| *number);
+        let next = rest.find(|(_, p)| p.may_be_repeated(|_| true)).map(|(number, _)| *number);
         self.overtaken = next.unwrap_or(number + 1);
         content
     }
 
     /// The first packet that arrives later than this and was not repeated elsewhere.
-    fn late(&self, arrival: Time, now: Time) -> Option<u64> {
+    fn late(&self, arrival: Time, now: Time, is_wanted: impl Fn(u64) -> bool) -> Option<u64> {
         let own = self.delay();
         let bandwidth = self.bandwidth();
         // The acknowledgement of the first one is still to come, and the others follow as
@@ -505,7 +573,7 @@ impl Path {
         }
         let mut before = 0;
         for (number, p) in &self.sent {
-            if *number >= self.overtaken && p.may_be_repeated() && is_late(p, before) {
+            if *number >= self.overtaken && p.may_be_repeated(&is_wanted) && is_late(p, before) {
                 return Some(*number);
             }
             before += p.packet.size;
@@ -515,8 +583,9 @@ impl Path {
 
     /// The first packet that was not repeated elsewhere, and when it should have been
     /// acknowledged.
-    fn overdue(&self) -> Option<(Time, u64)> {
-        let mut next = self.sent.range(self.overtaken..).filter(|(_, p)| p.may_be_repeated());
+    fn overdue(&self, is_wanted: impl Fn(u64) -> bool) -> Option<(Time, u64)> {
+        let mut next =
+            self.sent.range(self.overtaken..).filter(|(_, p)| p.may_be_repeated(&is_wanted));
         let (number, first) = next.next()?;
         // The peer waits a little for another one.
         let asked = match next.next() {
@@ -527,8 +596,8 @@ impl Path {
     }
 
     /// When another path should repeat something if it has nothing else to do.
-    pub fn overdue_at(&self) -> Option<Time> {
-        self.overdue().map(|(at, _)| at)
+    pub fn overdue_at(&self, is_wanted: impl Fn(u64) -> bool) -> Option<Time> {
+        self.overdue(is_wanted).map(|(at, _)| at)
     }
 
     /// Uses the path again. Forgets how fast it was if that was long ago.
@@ -544,7 +613,8 @@ impl Path {
     /// may have arrived before.
     pub fn on_interrupted(&mut self, now: Time) -> Outcome {
         // The other missing packets have been dealt with.
-        let lost = self.uncopied();
+        let mut out = Outcome::default();
+        self.lose_all(&mut out);
         let newly_lost = self.sent.len() as u64;
         let mut missing = std::mem::take(&mut self.missing);
         missing.append(&mut self.sent);
@@ -572,7 +642,7 @@ impl Path {
             tolerance: self.tolerance,
             ..Self::new(self.id, self.remote, self.congestion.kind(), now)
         };
-        Outcome { lost, ..Outcome::default() }
+        out
     }
 }
 

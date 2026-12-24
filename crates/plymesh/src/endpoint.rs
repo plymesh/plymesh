@@ -432,6 +432,12 @@ impl Connection {
         }
     }
 
+    /// The class of all datagrams of this connection in the [`Policy`], like
+    /// [`SendStream::set_class`].
+    pub fn set_datagram_class(&self, class: &str) {
+        self.0.with(|c| c.set_class(None, class));
+    }
+
     pub async fn read_datagram(&self) -> Result<Vec<u8>, ConnectionError> {
         poll_fn(|cx| match self.0.with(|c| c.recv_datagram(cx.waker())) {
             Ok(d) => Poll::Ready(Ok(d)),
@@ -463,8 +469,8 @@ impl Connection {
         self.0.endpoint.shared.with(|e, now| e.set_policy_of(self.0.id, policy, now))
     }
 
-    /// What currently happens to the data of the application, according to the policy.
-    pub fn traffic(&self) -> Traffic {
+    /// What currently happens to the data of the application, for each class of the policy.
+    pub fn traffic(&self) -> Vec<Traffic> {
         let traffic = self.0.endpoint.shared.with(|e, now| e.traffic(self.0.id, now));
         traffic.expect("connections stay while they are in use")
     }

@@ -23,14 +23,18 @@ use super::path::{Answer, Content, Control, Outcome, Path, Receiving};
 use super::probe::Prober;
 use crate::nics::Nics;
 use crate::policy::Rules;
+use classes::Load;
 use paths::{Role, TcpTarget, Turn};
-use traffic::Selection;
+use traffic::{Carriers, Flow, Selection};
 use trials::Trial;
 
+mod classes;
+mod copies;
 mod paths;
 mod traffic;
 mod trials;
 
+pub use copies::Protection;
 pub use traffic::{TierChange, Traffic};
 pub use trials::Merit;
 
@@ -301,8 +305,9 @@ struct RecvHalf {
 struct Stream {
     send: SendHalf,
     recv: RecvHalf,
-    /// Whether it is in the queue for sending.
+    /// Whether it is in the queue of its class for sending.
     queued: bool,
+    load: Load,
 }
 
 impl Stream {
@@ -360,6 +365,8 @@ pub struct Connection {
     chosen_at: Time,
     trial: Option<Trial>,
     selection: Selection,
+    /// One for each class of the policy.
+    flows: Vec<Flow>,
     /// The path in use is broken, and there is no other.
     is_lost: bool,
     relay_only: bool,
@@ -386,11 +393,13 @@ pub struct Connection {
     /// Bytes in all send buffers.
     buffered: usize,
 
-    ready: VecDeque<u64>,
     controls: BTreeSet<Control>,
     datagrams_out: VecDeque<Vec<u8>>,
+    datagram_load: Load,
     datagrams_in: VecDeque<Vec<u8>>,
     datagrams_seen: Seen,
+    /// Those in the packet that is being built, if they might be sent again.
+    copied: Vec<(u32, Vec<u8>)>,
     /// Number of the next one, if the peer understands numbers.
     next_datagram: Option<u32>,
 
@@ -439,6 +448,8 @@ impl Connection {
             peer_revision: None,
             chosen_at: now,
             trial: None,
+            flows: rules.classes.iter().map(|_| Flow::new(now)).collect(),
+            datagram_load: Load::new(&rules),
             selection: Selection::new(rules, now),
             is_lost: false,
             relay_only: false,
@@ -459,12 +470,12 @@ impl Connection {
             max_data_received: settings.windows()[1].size,
             window: settings.windows()[1],
             buffered: 0,
-            ready: VecDeque::new(),
             // To know how fast the path is when others are found.
             controls: BTreeSet::from([Control::Ping]),
             datagrams_out: VecDeque::new(),
             datagrams_in: VecDeque::new(),
             datagrams_seen: Seen::default(),
+            copied: Vec::new(),
             next_datagram: (params.features & NUMBERED != 0).then_some(0),
             last_received: now,
             last_activity: now,
@@ -575,7 +586,10 @@ impl Connection {
         // The other end of the buffers is gone.
         self.datagrams_out.clear();
         self.answers.clear();
-        self.ready.clear();
+        for f in &mut self.flows {
+            f.ready.clear();
+            f.copies.clear();
+        }
         self.controls.clear();
         for w in [
             &mut self.opening,
@@ -636,7 +650,8 @@ impl Connection {
             finished: false,
             waker: None,
         };
-        self.streams.insert(id, Stream { send, recv, queued: false });
+        let load = Load::new(&self.selection.rules);
+        self.streams.insert(id, Stream { send, recv, queued: false, load });
     }
 
     /// The next stream opened by the peer.
@@ -672,7 +687,11 @@ impl Connection {
             return Err(WriteError::Blocked);
         }
         s.send.buffer.write(&data[..n]);
+        let is_large = s.load.on_waiting(s.send.buffer.unsent(u64::MAX));
         self.buffered += n;
+        if is_large {
+            self.classify(Some(id));
+        }
         self.queue(id);
         Ok(n)
     }
@@ -818,7 +837,7 @@ impl Connection {
             && !s.queued
         {
             s.queued = true;
-            self.ready.push_back(id);
+            self.flows[s.load.class].ready.push_back(id);
         }
     }
 
@@ -1084,7 +1103,14 @@ impl Connection {
                 }
             }
         }
-        for content in outcome.lost {
+        let mut lost = outcome.lost;
+        for ((path, number), content) in outcome.lost_copies {
+            let path = self.paths.iter_mut().find(|p| p.id == path);
+            if !path.is_some_and(|p| p.is_not_copied(number)) {
+                lost.extend(content);
+            }
+        }
+        for content in lost {
             match content {
                 Content::Stream { id, range, fin } => {
                     let Some(s) = self.streams.get_mut(&id) else { continue };
@@ -1175,18 +1201,63 @@ impl Connection {
             return self.session.seal(path, &payload, now).ok().map(|p| (to, p));
         }
         let lead = self.lead(now);
-        let carriers = self.select(lead, now);
-        self.on_trials(&carriers, now);
+        self.on_period(now);
+        self.paths.iter_mut().for_each(|p| p.wanted = false);
+        let last = (0..self.flows.len()).rev().find(|c| self.has_work(*c));
+        if last.is_none() {
+            self.cancel_trial(now);
+        }
+        for class in 0..self.flows.len() {
+            if !self.has_work(class) && self.paths.len() < 2 {
+                continue;
+            }
+            let carriers = self.select(class, lead, now);
+            if Some(class) == last {
+                self.on_trials(class, &carriers, now);
+            }
+            if let Some(packet) = self.next_copy(class, now) {
+                return Some(packet);
+            }
+            if let Some(packet) = self.next_of_class(class, lead, &carriers, now) {
+                return Some(packet);
+            }
+        }
+        // What does not depend on the data of the application.
+        for i in 0..self.paths.len() {
+            if self.paths[i].blocked {
+                continue;
+            }
+            let role = if i == lead { Role::Control } else { Role::None };
+            if let Some((payload, content)) = self.next_payload(None, i, role, true, now) {
+                let packet = self.send_payload(i, &payload, content, false, now)?;
+                return Some((self.paths[i].remote, packet));
+            }
+        }
+        None
+    }
+
+    fn next_of_class(
+        &mut self,
+        class: usize,
+        lead: usize,
+        carriers: &Carriers,
+        now: Time,
+    ) -> Option<(Remote, Vec<u8>)> {
+        let has_work = self.has_work(class);
         let mut faster = 0.0;
-        for Turn { path: i, role, is_spare } in self.turns(lead, &carriers, now) {
+        for Turn { path: i, role, is_spare } in self.turns(class, lead, carriers) {
             if self.paths[i].blocked {
                 continue;
             }
             let role = match role {
-                Role::Help { .. } => self.help(i, carriers.paths[0].0, faster, is_spare),
+                Role::Help { .. } => self.help(class, i, carriers.paths[0].0, faster, is_spare),
                 role => role,
             };
-            if let Some(packet) = self.next_packet_on(i, role, now) {
+            let repeats = role.has_data() && self.is_idle(class) && self.overtake(class, i, now);
+            if role != Role::None
+                && (has_work || repeats)
+                && let Some(packet) = self.next_packet_on(class, i, role, repeats, carriers, now)
+            {
                 return Some((self.paths[i].remote, packet));
             }
             if role.has_data() {
@@ -1196,20 +1267,61 @@ impl Connection {
         None
     }
 
-    fn next_packet_on(&mut self, i: usize, role: Role, now: Time) -> Option<Vec<u8>> {
-        if i != 0 && role != Role::None && role != Role::Control {
+    fn next_packet_on(
+        &mut self,
+        class: usize,
+        i: usize,
+        role: Role,
+        repeats: bool,
+        carriers: &Carriers,
+        now: Time,
+    ) -> Option<Vec<u8>> {
+        if i != 0 && role != Role::Control {
             self.paths[i].resume(now);
         }
-        let repeats = role.has_data() && self.is_idle() && self.overtake(i, now);
-        let mut next = self.next_payload(i, role, !repeats, now);
+        self.copied.clear();
+        let mut next = self.next_payload(Some(class), i, role, !repeats, now);
         if repeats && next.is_none() {
             // The peer has it already.
-            next = self.next_payload(i, role, true, now);
+            next = self.next_payload(Some(class), i, role, true, now);
         }
         let (payload, content) = next?;
+        let other = carriers.paths.iter().find(|(o, _)| carriers.twice && *o != i);
+        let twice = other.filter(|_| role.has_data() && !repeats).map(|(o, _)| self.paths[*o].id);
+        let sent = if twice.is_some() { content.clone() } else { None };
+        let packet = self.send_payload(i, &payload, content, true, now)?;
+        if role != Role::Control {
+            self.flows[class].sent_at = Some(now);
+        }
+        if repeats {
+            self.paths[i].last_repeats();
+        }
+        if role == Role::Probe {
+            let lost = self.paths[i].copy_last();
+            self.process(Outcome { lost, ..Outcome::default() });
+        }
+        if let (Some(other), Some(content)) = (twice, sent)
+            && let Some(number) = self.paths[i].last_number()
+        {
+            let datagrams = std::mem::take(&mut self.copied);
+            let of = (self.paths[i].id, number);
+            self.queue_copy(class, other, of, &content, datagrams, now);
+        }
+        Some(packet)
+    }
+
+    /// Encrypts a packet. `content` is what the peer has to acknowledge.
+    fn send_payload(
+        &mut self,
+        i: usize,
+        payload: &[u8],
+        content: Option<Vec<Content>>,
+        has_data: bool,
+        now: Time,
+    ) -> Option<Vec<u8>> {
         let id = self.paths[i].id;
         let number = self.session.next_number(id)?;
-        let packet = match self.session.seal(id, &payload, now) {
+        let packet = match self.session.seal(id, payload, now) {
             Ok(p) => p,
             Err(_) => {
                 self.end(ConnectionError::Expired, None);
@@ -1217,25 +1329,21 @@ impl Connection {
             }
         };
         if let Some(content) = content {
-            let is_data = |c: &Content| matches!(c, Content::Stream { .. } | Content::Datagram);
+            let class_of = |c: &Content| match c {
+                Content::Stream { id, .. } => self.streams.get(id).map(|s| s.load.class),
+                _ => None,
+            };
             debug_assert!(
-                self.may_carry(&self.paths[i])
-                    || !content.iter().any(|c| matches!(c, Content::Stream { .. })),
+                content.iter().filter_map(class_of).all(|c| self.may_carry(c, &self.paths[i])),
                 "the policy denies this path"
             );
-            if content.iter().any(is_data) && role != Role::None {
+            let is_data = |c: &Content| matches!(c, Content::Stream { .. } | Content::Datagram);
+            if has_data && content.iter().any(is_data) {
                 self.use_slot(i, now);
                 self.last_data = now;
                 self.paths[i].carried_at = Some(now);
             }
             self.paths[i].on_sent(number, packet.len(), content, now);
-            if repeats {
-                self.paths[i].last_repeats();
-            }
-            if role == Role::Probe {
-                let lost = self.paths[i].copy_last();
-                self.process(Outcome { lost, ..Outcome::default() });
-            }
             self.last_activity = now;
         }
         Some(packet)
@@ -1269,6 +1377,7 @@ impl Connection {
     /// would be taken by the path that is too slow.
     fn next_payload(
         &mut self,
+        class: Option<usize>,
         i: usize,
         role: Role,
         with_acks: bool,
@@ -1277,14 +1386,17 @@ impl Connection {
         let mut out = Vec::with_capacity(MAX_PAYLOAD);
         let mut content = Vec::new();
         let ack_due = self.is_ack_due(i, now);
-        let mut has_data = match role {
-            Role::Lead | Role::Data => !self.datagrams_out.is_empty() || !self.ready.is_empty(),
-            Role::Help { .. } => !self.ready.is_empty(),
+        let mut has_data = class.is_some_and(|c| match role {
+            Role::Lead | Role::Data => self.has_work(c),
+            Role::Help { .. } => !self.flows[c].ready.is_empty(),
             _ => false,
-        };
-        let is_empty = !has_data;
+        });
         let mut limit = None;
-        if has_data && self.paths[i].has_room() {
+        let has_room = match class {
+            Some(c) => self.has_room(c, i, now),
+            None => self.paths[i].has_room(),
+        };
+        if has_data && has_room {
             limit = self.allowed_at(i, now).filter(|at| now < *at);
             has_data = limit.is_none();
         }
@@ -1292,33 +1404,18 @@ impl Connection {
         let path = &mut self.paths[i];
         let mut ping = path.is_probe_due();
         let mut may_send = false;
-        if (wants || ping) && path.has_room() {
+        if (wants || ping) && has_room {
             path.send_at = path.paced_until(now);
             may_send = path.send_at.is_none();
         }
-        if !wants {
+        path.wanted |= wants;
+        if class.is_none() && !path.wanted {
             path.on_nothing_to_send();
         }
         path.send_at = path.send_at.or(limit);
-        if is_empty && matches!(role, Role::Lead | Role::Data) {
-            self.cancel_trial(now);
-        }
         if with_acks && (ack_due || may_send) {
-            let mut crowded = false;
-            let here = self.receiving.iter().filter(|(_, r)| self.ack_path(r) == Some(i));
-            let here: Vec<_> = here.map(|(p, _)| *p).collect();
-            for path in here {
-                let Some(r) = self.receiving.get_mut(&path) else { continue };
-                if r.is_unanswered() && out.len() < MAX_PAYLOAD / 2 {
-                    crowded |= r.is_crowded();
-                    if let Some((ranges, newest, delay)) = r.acknowledge(now) {
-                        put_ack(&mut out, path, ranges, delay.as_micros() as u64);
-                        content.push(Content::Ack { path, newest });
-                    }
-                }
-            }
             // The peer confirms the acknowledgement together with it.
-            if crowded && self.paths[i].in_flight() == 0 {
+            if self.put_acks(i, &mut out, &mut content, now) && self.paths[i].in_flight() == 0 {
                 (ping, may_send) = (true, true);
             }
         }
@@ -1328,11 +1425,11 @@ impl Connection {
                 self.put_controls(&mut out, &mut content, now);
             }
             if has_data && matches!(role, Role::Lead | Role::Data) {
-                self.put_datagrams(&mut out, &mut content);
+                self.put_datagrams(class, &mut out, &mut content);
             }
-            if has_data || role == Role::Probe {
+            if let Some(class) = class.filter(|_| has_data || role == Role::Probe) {
                 let only_new = role == Role::Help { only_new: true };
-                self.put_streams(only_new, &mut out, &mut content);
+                self.put_streams(class, only_new, &mut out, &mut content);
             }
             if content.len() == acks {
                 match ping {
@@ -1349,17 +1446,37 @@ impl Connection {
         (!out.is_empty()).then(|| (out, eliciting.then_some(content)))
     }
 
-    /// Whether nothing can be sent for the first time or once more.
-    fn is_idle(&self) -> bool {
-        self.controls.is_empty() && self.datagrams_out.is_empty() && self.waiting(0) == (0, 0)
+    /// Acknowledges what arrived this way. Returns whether the peer should confirm that, so
+    /// that later acknowledgements can be shorter.
+    fn put_acks(
+        &mut self,
+        i: usize,
+        out: &mut Vec<u8>,
+        content: &mut Vec<Content>,
+        now: Time,
+    ) -> bool {
+        let mut crowded = false;
+        let here = self.receiving.iter().filter(|(_, r)| self.ack_path(r) == Some(i));
+        let here: Vec<_> = here.map(|(p, _)| *p).collect();
+        for path in here {
+            let Some(r) = self.receiving.get_mut(&path) else { continue };
+            if r.is_unanswered() && out.len() < MAX_PAYLOAD / 2 {
+                crowded |= r.is_crowded();
+                if let Some((ranges, newest, delay)) = r.acknowledge(now) {
+                    put_ack(out, path, ranges, delay.as_micros() as u64);
+                    content.push(Content::Ack { path, newest });
+                }
+            }
+        }
+        crowded
     }
 
-    /// Bytes in streams to be sent again, and those with new ones that the peer allows to
-    /// send. Stops counting when there is more than enough to be sent again.
-    fn waiting(&self, enough: u64) -> (u64, u64) {
+    /// Bytes in streams of a class to be sent again, and those with new ones that the peer
+    /// allows to send. Stops counting when there is more than enough to be sent again.
+    fn waiting(&self, class: usize, enough: u64) -> (u64, u64) {
         let credit = self.max_data_sent - self.data_sent;
         let (mut lost, mut all) = (0, 0);
-        for s in self.ready.iter().filter_map(|id| self.streams.get(id)) {
+        for s in self.flows[class].ready.iter().filter_map(|id| self.streams.get(id)) {
             let limit = s.send.limit.min(s.send.buffer.sent().saturating_add(credit));
             if s.send.reset.is_some() {
                 continue;
@@ -1426,14 +1543,26 @@ impl Connection {
         }
     }
 
-    fn put_datagrams(&mut self, out: &mut Vec<u8>, content: &mut Vec<Content>) {
+    fn put_datagrams(
+        &mut self,
+        class: Option<usize>,
+        out: &mut Vec<u8>,
+        content: &mut Vec<Content>,
+    ) {
+        let Some(class) = class.filter(|c| self.has_datagrams(*c)) else { return };
+        let twice = self.sends_twice(class);
+        let mut is_large = false;
         while let Some(d) = self.datagrams_out.front()
             && out.len() + 5 + number_len(d.len() as u64) + d.len() <= MAX_PAYLOAD
         {
-            self.selection.count(d.len() as u64);
+            self.flows[class].bytes += d.len() as u64;
+            is_large |= self.datagram_load.count(d.len() as u64);
             match &mut self.next_datagram {
                 Some(number) => {
                     Frame::Numbered { number: *number, data: d }.encode(out);
+                    if twice {
+                        self.copied.push((*number, d.clone()));
+                    }
                     *number = number.wrapping_add(1);
                 }
                 None => Frame::Datagram(d).encode(out),
@@ -1441,11 +1570,22 @@ impl Connection {
             self.datagrams_out.pop_front();
             content.push(Content::Datagram);
         }
+        if is_large {
+            self.classify(None);
+        }
     }
 
-    fn put_streams(&mut self, only_new: bool, out: &mut Vec<u8>, content: &mut Vec<Content>) {
-        for _ in 0..self.ready.len() {
-            let Some(id) = self.ready.pop_front() else { return };
+    fn put_streams(
+        &mut self,
+        class: usize,
+        only_new: bool,
+        out: &mut Vec<u8>,
+        content: &mut Vec<Content>,
+    ) {
+        let flow = &mut self.flows[class];
+        let mut large = Vec::new();
+        for _ in 0..flow.ready.len() {
+            let Some(id) = flow.ready.pop_front() else { break };
             let Some(s) = self.streams.get_mut(&id) else { continue };
             s.queued = false;
             if s.send.reset.is_some() {
@@ -1460,7 +1600,7 @@ impl Connection {
             };
             if only_new && next.is_none() {
                 s.queued = true;
-                self.ready.push_back(id);
+                flow.ready.push_back(id);
                 continue;
             }
             // The end alone, if all data was sent already.
@@ -1471,8 +1611,8 @@ impl Connection {
             let overhead = stream_overhead(id, offset, space);
             if space < overhead + if only_end { 0 } else { MIN_FRAGMENT } {
                 s.queued = true;
-                self.ready.push_front(id);
-                return;
+                flow.ready.push_front(id);
+                break;
             }
             let before = buffer.sent();
             let range: Range<u64> = match only_end {
@@ -1487,7 +1627,10 @@ impl Connection {
                 }
             };
             self.data_sent += buffer.sent() - before;
-            self.selection.count(buffer.sent() - before);
+            flow.bytes += buffer.sent() - before;
+            if s.load.count(buffer.sent() - before) {
+                large.push(id);
+            }
             let fin = s.send.end != End::Open && range.end == buffer.end();
             if fin && s.send.end == End::Due {
                 s.send.end = End::Sent;
@@ -1496,10 +1639,11 @@ impl Connection {
             buffer.copy(range.clone(), out);
             if buffer.next_offset(limit).is_some() || s.send.end == End::Due {
                 s.queued = true;
-                self.ready.push_back(id);
+                flow.ready.push_back(id);
             }
             content.push(Content::Stream { id, range, fin });
         }
+        large.into_iter().for_each(|id| self.classify(Some(id)));
     }
 
     /// When to call [`poll`](Self::poll) next.
@@ -1526,15 +1670,11 @@ impl Connection {
         if self.main().blocked {
             return always.chain(timeout.filter(|_| self.fallback(now).is_some())).min();
         }
-        let can_send = |i: usize| {
-            let p = &self.paths[i];
-            p.has_room() && p.send_at.is_none() && !p.blocked
-        };
+        let is_free = |i: usize| self.paths[i].send_at.is_none() && !self.paths[i].blocked;
+        let can_send = |class: usize, i: usize| is_free(i) && self.has_room(class, i, now);
         let lead = self.lead(now);
-        let has_data = !self.datagrams_out.is_empty() || !self.ready.is_empty();
-        let first = || self.carriers(lead, now).paths.first().map(|(i, _)| *i);
-        let send_now = !self.controls.is_empty() && can_send(lead)
-            || has_data && first().is_some_and(can_send);
+        let send_now = !self.controls.is_empty() && is_free(lead) && self.paths[lead].has_room()
+            || (0..self.flows.len()).any(|c| self.can_send(c, lead, |i| can_send(c, i), now));
         self.receiving
             .values()
             .filter_map(Receiving::ack_at)

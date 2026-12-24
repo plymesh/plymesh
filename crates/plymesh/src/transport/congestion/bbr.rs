@@ -215,6 +215,9 @@ pub struct Bbr {
     gentle_seen: f64,
 }
 
+/// For [`Bbr::short_window`], in round trips. This is also what a search for more speed needs.
+const SHORT_WINDOW: f64 = 1.25;
+
 impl Bbr {
     pub fn new(now: Time) -> Self {
         Self {
@@ -295,6 +298,11 @@ impl Bbr {
     /// Bytes per second that arrive, or zero if that is not known yet.
     pub fn bandwidth(&self) -> f64 {
         self.bw
+    }
+
+    /// Enough to use the path, and to notice if it can take a little more.
+    pub fn short_window(&self) -> f64 {
+        self.window().min(self.bdp(SHORT_WINDOW) + 3.0 * MSS)
     }
 
     /// Bytes per second.

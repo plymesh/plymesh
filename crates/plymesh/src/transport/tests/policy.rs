@@ -6,30 +6,31 @@ use crate::nics::Nics;
 use crate::policy::{Line as PolicyLine, Policy, Relays, Rules, Tier};
 use plymesh_proto::RelayAddress;
 use plymesh_proto::identity::NodeId;
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 /// The lines `a`, `b` and `c` are the first paths of the simulation.
-fn policy() -> Policy {
+pub(super) fn policy() -> Policy {
     let network = |i: u8| PolicyLine::direct().peer_network([10, 0, i, 0].into(), 24);
     Policy::new().line("a", network(0)).line("b", network(1)).line("c", network(2))
 }
 
-fn rules(policy: &Policy) -> Arc<Rules> {
+pub(super) fn rules(policy: &Policy) -> Arc<Rules> {
     Arc::new(Rules::new(policy, Arc::default()).unwrap())
 }
 
-fn relayed_by(relay: u64) -> Remote {
+pub(super) fn relayed_by(relay: u64) -> Remote {
     let (local, peer) = (RelayAddress(1), RelayAddress(2));
     Remote::Relayed { relay, local, peer }
 }
 
-fn relayed() -> Remote {
+pub(super) fn relayed() -> Remote {
     relayed_by(7)
 }
 
 /// One connection over links with 10 Mbit/s each, where the first one has the lowest delay.
 /// The paths are known after a second.
-fn world(paths: usize, app: App, policy: &Policy) -> World {
+pub(super) fn world(paths: usize, app: App, policy: &Policy) -> World {
     let mut w = World::new(&vec![line(10.0, 50 * MS); paths], 1);
     let trips: Vec<_> = (0..paths as u64).map(|i| 20 + 15 * i).collect();
     w.add(&ways(&trips), app, Settings::default(), SECOND);
@@ -38,13 +39,13 @@ fn world(paths: usize, app: App, policy: &Policy) -> World {
 }
 
 /// These rates, each from this many seconds after the start on.
-fn steady(rates: impl IntoIterator<Item = (u32, f64)>) -> App {
+pub(super) fn steady(rates: impl IntoIterator<Item = (u32, f64)>) -> App {
     let rates: Vec<_> = rates.into_iter().map(|(from, rate)| (from * SECOND, rate)).collect();
     App::Steady(Vec::leak(rates))
 }
 
 /// Megabits per second that were sent on each path between these times.
-fn used(w: &mut World, from: Duration, to: Duration) -> Vec<f64> {
+pub(super) fn used(w: &mut World, from: Duration, to: Duration) -> Vec<f64> {
     w.rates(from, to);
     let time = (to - from).as_secs_f64();
     let unused = vec![0; w.flows[0].ways.len()];
@@ -62,7 +63,7 @@ fn the_rate_decides_which_lines_are_used() {
     let mut w = world(3, steady([(0, 1.0), (3, 5.0), (6, 0.5)]), &p);
     let u = used(&mut w, SECOND, 4 * SECOND);
     assert!(u[0] < 0.1 && u[1] > 1.0 && u[2] < 0.1, "{u:?}");
-    let traffic = |w: &World| w.flows[0].ends[0].traffic(w.now);
+    let traffic = |w: &World| w.flows[0].ends[0].traffic(w.now).remove(0);
     assert_eq!(traffic(&w).tier, 0);
     assert!((0.8..1.2).contains(&traffic(&w).mbit));
     // A moment later.
@@ -88,7 +89,7 @@ fn a_changing_rate_does_not_change_the_tier_all_the_time() {
         let (mut changes, mut last) = (0, 0);
         for i in 0..1200 {
             w.run(SECOND + i * 100 * MS);
-            let tier = w.flows[0].ends[0].traffic(w.now).tier;
+            let tier = w.flows[0].ends[0].traffic(w.now)[0].tier;
             changes += u32::from(tier != last);
             last = tier;
         }
@@ -110,7 +111,7 @@ fn the_highest_tier_that_fits_is_chosen_when_the_rate_falls() {
     let mut tiers = Vec::new();
     for i in 20..120 {
         w.run(i * 100 * MS);
-        tiers.push(w.flows[0].ends[0].traffic(w.now).tier);
+        tiers.push(w.flows[0].ends[0].traffic(w.now)[0].tier);
     }
     tiers.dedup();
     assert_eq!(tiers, [2, 1, 0]);
@@ -235,7 +236,7 @@ fn interfaces_may_get_other_names() {
         let nics = Nics { list: Vec::new(), source_of: Arc::new(move |_| Some(ip)), names };
         w.flows[0].ends[0].set_nics(Arc::new(nics), w.now);
         w.run((i as u32 + 2) * SECOND);
-        assert_eq!(w.flows[0].ends[0].traffic(w.now).lines_fail, fails);
+        assert_eq!(w.flows[0].ends[0].traffic(w.now)[0].lines_fail, fails);
     }
 }
 
@@ -244,11 +245,11 @@ fn full_lines_are_reported() {
     let p = policy().tiers([Tier::fastest(["a"]), Tier::aggregate(["a", "b"]).from_mbit(50.0)]);
     let mut w = world(2, App::Bulk, &p);
     w.run(4 * SECOND);
-    let t = w.flows[0].ends[0].traffic(w.now);
+    let t = w.flows[0].ends[0].traffic(w.now).remove(0);
     assert!(t.is_full && t.tier == 0, "{t:?}");
     let mut w = world(2, steady([(0, 2.0)]), &p);
     w.run(4 * SECOND);
-    assert!(!w.flows[0].ends[0].traffic(w.now).is_full);
+    assert!(!w.flows[0].ends[0].traffic(w.now)[0].is_full);
 }
 
 #[test]
@@ -339,7 +340,7 @@ fn data_never_takes_lines_that_are_denied() {
     assert!(u[0] > 8.0 && u[1] < 0.05, "{u:?}");
     let u = used(&mut w, 3500 * MS, 6 * SECOND);
     assert!(u[1] < 0.05, "{u:?}");
-    assert!(w.flows[0].ends[0].traffic(w.now).lines_fail);
+    assert!(w.flows[0].ends[0].traffic(w.now)[0].lines_fail);
     let u = used(&mut w, 8 * SECOND, 10 * SECOND);
     assert!(u[0] > 8.0 && u[1] < 0.05, "{u:?}");
 }
@@ -383,6 +384,7 @@ fn nothing_is_lost_while_policies_change() {
         let trips = [0; 4].map(|_| 5 + rng.below(100));
         w.add_at(&remotes, &ways(&trips), App::File(6_000_000), Settings::default(), SECOND);
         let names = ["a", "b", "c", "direct", "relay", "all"];
+        let mut datagrams = HashSet::new();
         for i in 0..80 {
             let mut some = || {
                 let mut n: Vec<_> = names.into_iter().filter(|_| rng.below(3) == 0).collect();
@@ -393,22 +395,42 @@ fn nothing_is_lost_while_policies_change() {
                 n.rotate_left(first);
                 n
             };
-            let tiers = [some(), some()].into_iter().enumerate().map(|(i, l)| {
-                let t = match l.len() % 3 {
-                    0 => Tier::fastest(l),
-                    1 => Tier::overflow(l),
-                    _ => Tier::aggregate(l),
-                };
-                t.from_mbit(5.0 * i as f64).or_wait()
-            });
-            let tiers: Vec<_> = tiers.collect();
-            let mut p = policy().tiers(tiers);
+            let mut tiers = || {
+                let tiers = [some(), some()].into_iter().enumerate().map(|(i, l)| {
+                    let t = match l.join("").len() % 4 {
+                        0 => Tier::fastest(l),
+                        1 => Tier::overflow(l),
+                        2 => Tier::duplicate(l).max_extra_mbit(10.0),
+                        _ => Tier::aggregate(l),
+                    };
+                    t.from_mbit(5.0 * i as f64).or_wait()
+                });
+                tiers.collect::<Vec<_>>()
+            };
+            let mut p = match i % 3 {
+                0 => policy().tiers(tiers()),
+                1 => policy().traffic("bulk", tiers()).traffic("x", tiers()),
+                _ => policy().traffic("x", tiers()).traffic("interactive", tiers()),
+            };
             if i % 4 == 0 {
                 p = p.deny([names[rng.below(5) as usize]]);
             }
-            w.flows[0].ends[0].set_policy(rules(&p), w.now);
+            let id = w.flows[0].id;
+            let [sender, receiver] = &mut w.flows[0].ends;
+            if rng.below(2) == 0 {
+                let stream = (rng.below(2) == 0).then_some(id);
+                sender.set_class(stream, ["interactive", "bulk", "x"][rng.below(3) as usize]);
+            }
+            sender.set_policy(rules(&p), w.now);
+            for n in 0..rng.below(20) as u8 {
+                sender.send_datagram(&[i as u8, n]).unwrap();
+            }
+            while let Ok(d) = receiver.recv_datagram(W) {
+                assert!(datagrams.insert(d), "{seed}: a datagram arrived twice");
+            }
             w.run(i * 100 * MS + rng.below(100) as u32 * MS);
         }
+        assert!(datagrams.len() > 200, "{seed}: {}", datagrams.len());
         w.flows[0].ends[0].set_policy(rules(&policy()), w.now);
         w.run(40 * SECOND);
         let f = &w.flows[0];

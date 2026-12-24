@@ -75,6 +75,8 @@ impl Merit {
 /// All paths test how much they can get, with or without one of them.
 #[derive(Debug)]
 pub struct Trial {
+    /// The last class that has something to send. It gets what others leave.
+    class: usize,
     path: PathId,
     is_paused: bool,
     /// Measured from then on. What was sent before has arrived.
@@ -114,7 +116,7 @@ impl Connection {
     }
 
     /// Continues the trial, or starts one if it is time.
-    pub(super) fn on_trials(&mut self, carriers: &Carriers, now: Time) {
+    pub(super) fn on_trials(&mut self, class: usize, carriers: &Carriers, now: Time) {
         if self.paths.len() < 2 {
             return;
         }
@@ -123,7 +125,10 @@ impl Connection {
                 p.merit.useless = false;
             }
         }
-        let Some(t) = &self.trial else { return self.start_trial(carriers, now) };
+        let Some(t) = &self.trial else { return self.start_trial(class, carriers, now) };
+        if t.class != class {
+            return self.cancel_trial(now);
+        }
         let (path, from, until, counted, is_paused) =
             (t.path, t.from, t.until, t.counted, t.is_paused);
         if now < from {
@@ -145,19 +150,19 @@ impl Connection {
         let (others, own) = (rate(before.0, after.0), rate(before.1, after.1));
         if !is_paused {
             p.merit.before = Some((others, own));
-            return self.start_trial(carriers, now);
+            return self.start_trial(class, carriers, now);
         }
         let Some((with, own)) = p.merit.before.take() else { return };
         p.merit.add(others - with, own, now.saturating_sub(from), now);
     }
 
-    fn start_trial(&mut self, carriers: &Carriers, now: Time) {
+    fn start_trial(&mut self, class: usize, carriers: &Carriers, now: Time) {
         let waits = |p: &Path| {
             let m = &p.merit;
             m.useless || m.before.is_none() && m.next.is_some_and(|at| now < at)
         };
         let mut helping = carriers.paths.iter().skip(1).map(|(i, _)| &self.paths[*i]);
-        if helping.all(waits) || self.is_idle() {
+        if carriers.twice || helping.all(waits) || self.is_idle(class) {
             return;
         }
         let takes_part = |i: &usize| !self.paths[*i].merit.useless;
@@ -189,7 +194,7 @@ impl Connection {
         let from = now + trip;
         let until = from + (LENGTH * trip).max(MIN_LENGTH);
         let path = self.paths[i].id;
-        self.trial = Some(Trial { path, is_paused: !is_first, from, until, counted: None });
+        self.trial = Some(Trial { class, path, is_paused: !is_first, from, until, counted: None });
     }
 }
 

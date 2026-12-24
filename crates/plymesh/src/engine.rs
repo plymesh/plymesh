@@ -1007,7 +1007,7 @@ impl Engine {
     }
 
     /// What happens to the data of the application.
-    pub fn traffic(&self, id: ConnectionId, now: Time) -> Option<Traffic> {
+    pub fn traffic(&self, id: ConnectionId, now: Time) -> Option<Vec<Traffic>> {
         Some(self.connections.get(&id)?.conn.traffic(now))
     }
 

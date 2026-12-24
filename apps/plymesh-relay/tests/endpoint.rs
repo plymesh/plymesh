@@ -15,8 +15,8 @@ use aws_lc_rs::digest::{Context, SHA256};
 use common::TOKEN;
 use plymesh::proto::membership::{Member, NetworkKey};
 use plymesh::{
-    Access, ConnectError, Connection, Endpoint, Line, Policy, Proxy, Refusal, RelayAddr, Route,
-    SecretKey, StreamError, Tier,
+    Access, ConnectError, Connection, Endpoint, Line, Policy, Protection, Proxy, Refusal,
+    RelayAddr, Route, SecretKey, StreamError, Tier,
 };
 use server::{Relay, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
@@ -311,7 +311,7 @@ async fn policies_can_choose_a_relay() {
         let policy = Policy::new().line("chosen", line).tiers([tier]);
         ends[0].set_policy(&policy).unwrap();
         let started = Instant::now();
-        while ab.traffic().lines_fail {
+        while ab.traffic()[0].lines_fail {
             assert!(started.elapsed() < LIMIT);
             sleep(Duration::from_millis(5)).await;
         }
@@ -446,6 +446,52 @@ async fn direct_paths_are_found() {
     tokio::task::spawn_blocking(move || relay.stop()).await.unwrap();
     transfer(&ab, &ba, 20_000_000).await;
     transfer(&ba, &ab, 20_000_000).await;
+}
+
+/// Directly and through the relay, so that it does not matter if the relay fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_little_data_takes_two_ways() {
+    let dir = TempDir::new();
+    let relay = Relay::start(&dir, NO_LIMIT);
+    let node = || {
+        let builder = Endpoint::builder().protocol(PROTOCOL);
+        builder.relay(relay_addr(&relay), token()).start().unwrap()
+    };
+    let ends = [node(), node()];
+    let ab = timeout(LIMIT, ends[0].connect(ends[1].node_id(), PROTOCOL)).await.unwrap().unwrap();
+    let ba = ends[1].accept().await.unwrap();
+    // Computers with several network interfaces do not need the relay for this.
+    let policy = Policy::new().tiers([Tier::duplicate(["direct", "relay"])]);
+    ab.set_policy(Some(&policy)).unwrap();
+    let started = Instant::now();
+    let is_protected = || ab.traffic()[0].protection == Some(Protection::Relay);
+    while !matches!(ab.route(), Route::Direct(_)) || !is_protected() {
+        assert!(started.elapsed() < LIMIT, "{:?}", ab.paths());
+        sleep(Duration::from_millis(20)).await;
+    }
+    let sent = || {
+        let paths = ab.paths();
+        let relayed = paths.iter().find(|p| matches!(p.route, Route::Relay(_)));
+        relayed.map_or(0, |p| p.sent_packets)
+    };
+    let before = sent();
+    let mut relay = Some(relay);
+    let mut stopping = None;
+    let mut arrived = Vec::new();
+    for i in 0..200_u32 {
+        ab.send_datagram(&i.to_be_bytes()).unwrap();
+        if i == 100 {
+            assert!(sent() - before > 80, "{}", sent() - before);
+            let mut relay = relay.take().unwrap();
+            stopping = Some(tokio::task::spawn_blocking(move || relay.stop()));
+        }
+        while let Ok(d) = timeout(Duration::from_millis(5), ba.read_datagram()).await {
+            arrived.push(u32::from_be_bytes(d.unwrap().try_into().unwrap()));
+        }
+    }
+    stopping.unwrap().await.unwrap();
+    arrived.sort_unstable();
+    assert_eq!(arrived, Vec::from_iter(0..200));
 }
 
 #[tokio::test(flavor = "multi_thread")]

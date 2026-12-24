@@ -75,6 +75,16 @@ impl SendStream {
         Self { connection, id, finished: false }
     }
 
+    /// Which class of the [`Policy`](crate::Policy) the stream belongs to. Without this it is
+    /// `interactive` or `bulk`, depending on how much is sent. The policy may contain any
+    /// other name. If it does not, nothing changes.
+    ///
+    /// This is for what this side sends. The peer decides for the other direction.
+    pub fn set_class(&self, class: &str) {
+        let id = self.id;
+        self.connection.with(|c| c.set_class(Some(id), class));
+    }
+
     /// Ends the stream. Everything written before still arrives, even if this and the
     /// [`Connection`](crate::Connection) are dropped, unless the network or the peer
     /// fails. Use [`delivered`](Self::delivered) to be sure.

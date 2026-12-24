@@ -604,13 +604,13 @@ fn policies_can_choose_interfaces() {
         w.nodes[node].set_policy_of(id, None, w.now).unwrap();
         let sent = sent_over(&mut w, ends);
         assert!(sent[1] > 1500 && sent[0] < 100 && sent[2] < 100, "{sent:?}");
-        let traffic = w.nodes[node].traffic(id, w.now).unwrap();
+        let traffic = w.nodes[node].traffic(id, w.now).unwrap().remove(0);
         assert!(!traffic.lines_fail, "{traffic:?}");
         // Anything else is used if the interface disappears.
         w.plug(node, 1, false);
         let sent = sent_over(&mut w, ends);
         assert!(sent[0] > 1500, "{sent:?}");
-        assert!(w.nodes[node].traffic(id, w.now).unwrap().lines_fail);
+        assert!(w.nodes[node].traffic(id, w.now).unwrap()[0].lines_fail);
         w.plug(node, 1, true);
         w.run(5 * SECOND);
         let sent = sent_over(&mut w, ends);

@@ -20,6 +20,7 @@ use super::connection::*;
 use super::frame::{Ack, Frame};
 use plymesh_proto::control::{Candidate, Candidates, Transport};
 
+mod duplicate;
 mod multipath;
 mod policy;
 mod shared;

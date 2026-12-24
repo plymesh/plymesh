@@ -121,6 +121,19 @@ impl SendBuffer {
         copy_out(&self.data, (r.start - self.start) as usize, &mut out[old..]);
     }
 
+    /// The part of a range that the peer may not have. It may have something in the middle.
+    pub fn unacked(&self, r: Range<u64>) -> Range<u64> {
+        let mut r = r.start.max(self.start)..r.end;
+        for a in self.acked.iter().filter(|a| a.end > a.start) {
+            if a.start <= r.start {
+                r.start = r.start.max(a.end);
+            } else if a.start < r.end && a.end >= r.end {
+                r.end = a.start;
+            }
+        }
+        r.start.min(r.end)..r.end
+    }
+
     /// Returns how many bytes of memory this freed.
     pub fn ack(&mut self, r: Range<u64>) -> usize {
         let r = r.start.max(self.start)..r.end;
@@ -277,6 +290,20 @@ mod tests {
     fn below(seed: &mut u64, n: u64) -> u64 {
         *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         (*seed >> 33) % n
+    }
+
+    #[test]
+    fn only_what_the_peer_has_is_left_out() {
+        let mut b = SendBuffer::default();
+        b.write(&[0; 100]);
+        assert_eq!(b.unacked(0..100), 0..100);
+        b.ack(0..10);
+        b.ack(20..30);
+        b.ack(60..100);
+        assert_eq!(b.unacked(0..100), 10..60);
+        assert_eq!(b.unacked(20..50), 30..50);
+        assert!(b.unacked(0..5).is_empty() && b.unacked(22..28).is_empty());
+        assert!(b.unacked(20..30).is_empty() && b.unacked(70..80).is_empty());
     }
 
     /// Sends a stream in random pieces, some of which get lost or arrive twice.

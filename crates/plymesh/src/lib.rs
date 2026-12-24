@@ -38,5 +38,5 @@ pub use policy::{InvalidPolicy, Line, Mode, Policy, Tier};
 pub use proxy::Proxy;
 pub use stream::{RecvStream, SendStream, StreamError};
 pub use transport::{
-    Congestion, ConnectionError, MAX_DATAGRAM, Settings, Stats, TierChange, Traffic,
+    Congestion, ConnectionError, MAX_DATAGRAM, Protection, Settings, Stats, TierChange, Traffic,
 };

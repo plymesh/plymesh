@@ -334,34 +334,34 @@ impl Connection {
         }
     }
 
-    /// All paths that may have something to do. Those for data come in the order in which
-    /// they are used.
-    pub(super) fn turns(&self, lead: usize, carriers: &Carriers, now: Time) -> Vec<Turn> {
+    /// All paths that may have something to do for a class. Those for data come in the order
+    /// in which they are used.
+    pub(super) fn turns(&self, class: usize, lead: usize, carriers: &Carriers) -> Vec<Turn> {
         let turn = |path: usize, role: Role| Turn { path, role, is_spare: false };
         // Then there is only something to repeat, which any path may do.
-        let is_idle = self.is_idle();
+        let is_idle = self.is_idle(class);
         let mut out = Vec::new();
         let first = carriers.paths.first().map(|(i, _)| *i);
         let carries = |i: usize| carriers.paths.iter().any(|(c, _)| *c == i);
         for (i, p) in self.paths.iter().enumerate() {
-            if i != lead && p.is_probe_due() && !carries(i) && self.may_carry(p) {
+            if i != lead && p.is_probe_due() && !carries(i) && self.may_carry(class, p) {
                 out.push(turn(i, Role::Probe));
             }
         }
         out.push(turn(lead, if first == Some(lead) { Role::Lead } else { Role::Control }));
         for (i, is_spare) in &carriers.paths {
             let helps = first != Some(*i);
-            if helps && !is_idle && self.is_paused(&self.paths[*i]) || !helps && *i == lead {
+            let is_useless = match carriers.twice {
+                // Without a copy on the first path it would only be a slower one.
+                true => !self.flows[class].may_copy(),
+                false => self.is_paused(&self.paths[*i]),
+            };
+            if helps && !is_idle && is_useless || !helps && *i == lead {
                 continue;
             }
-            let role = if helps { Role::Help { only_new: true } } else { Role::Data };
+            let has_all = !helps || carriers.twice && !is_useless;
+            let role = if has_all { Role::Data } else { Role::Help { only_new: true } };
             out.push(Turn { path: *i, role, is_spare: *is_spare });
-        }
-        for (i, p) in self.paths.iter().enumerate() {
-            let has_turn = out.iter().any(|t| t.path == i);
-            if !has_turn && (i == 0 || p.is_probe_due() || self.is_ack_due(i, now)) {
-                out.push(turn(i, Role::None));
-            }
         }
         out
     }
@@ -369,8 +369,15 @@ impl Connection {
     /// What to send on a path now, so that it arrives earlier than if only faster paths took
     /// all that is waiting. They have this bandwidth together. A spare one waits until they
     /// cannot take everything.
-    pub(super) fn help(&self, i: usize, first: usize, faster: f64, is_spare: bool) -> Role {
-        if self.is_idle() {
+    pub(super) fn help(
+        &self,
+        class: usize,
+        i: usize,
+        first: usize,
+        faster: f64,
+        is_spare: bool,
+    ) -> Role {
+        if self.is_idle(class) {
             // It can still repeat something, but that is no reason to use a spare one.
             return if is_spare { Role::None } else { Role::Help { only_new: false } };
         }
@@ -379,7 +386,7 @@ impl Connection {
         if is_spare {
             meanwhile += self.overflow(faster);
         }
-        let (lost, all) = self.waiting(meanwhile);
+        let (lost, all) = self.waiting(class, meanwhile);
         match all >= meanwhile {
             true => Role::Help { only_new: lost <= meanwhile },
             false => Role::None,
@@ -389,12 +396,14 @@ impl Connection {
     /// Repeats what is still on its way on other paths, if it probably got lost or arrives
     /// earlier on this one. There is nothing else to do, so either this is the end, or the
     /// peer cannot take more before it has that.
-    pub(super) fn overtake(&mut self, i: usize, now: Time) -> bool {
-        if !self.paths[i].has_room() {
+    pub(super) fn overtake(&mut self, class: usize, i: usize, now: Time) -> bool {
+        if self.paths.len() < 2 || !self.has_room(class, i, now) {
             return false;
         }
+        let streams = &self.streams;
+        let is_own = |id: u64| streams.get(&id).is_some_and(|s| s.load.class == class);
         if let Some(at) = self.paths[i].paced_until(now) {
-            let is_due = |p: &Path| p.overdue_at().is_some_and(|at| now >= at);
+            let is_due = |p: &Path| p.overdue_at(is_own).is_some_and(|at| now >= at);
             if (0..self.paths.len()).any(|o| o != i && is_due(&self.paths[o])) {
                 self.paths[i].send_at = Some(at);
             }
@@ -402,7 +411,7 @@ impl Connection {
         }
         let arrival = now + self.paths[i].delay();
         for other in (0..self.paths.len()).filter(|o| *o != i) {
-            let lost = self.paths[other].overtake(arrival, now);
+            let lost = self.paths[other].overtake(arrival, now, is_own);
             if !lost.is_empty() {
                 self.process(Outcome { lost, ..Outcome::default() });
                 return true;
@@ -413,14 +422,23 @@ impl Connection {
 
     /// When [`overtake`](Self::overtake) has something to do.
     pub(super) fn overtake_at(&self, now: Time) -> Option<Time> {
-        if self.paths.len() < 2 || !self.is_idle() {
+        if self.paths.len() < 2 {
             return None;
         }
-        let carriers = self.carriers(self.lead(now), now).paths;
-        let is_free = |i: usize| !self.paths[i].blocked && self.paths[i].has_room();
+        let idle = (0..self.flows.len()).filter(|c| self.is_idle(*c));
+        idle.filter_map(|c| self.overtake_class_at(c, now)).min()
+    }
+
+    fn overtake_class_at(&self, class: usize, now: Time) -> Option<Time> {
+        let is_own = |id: u64| self.streams.get(&id).is_some_and(|s| s.load.class == class);
+        if self.paths.iter().all(|p| p.overdue_at(is_own).is_none()) {
+            return None;
+        }
+        let carriers = self.carriers(class, self.lead(now), now).paths;
+        let is_free = |i: usize| !self.paths[i].blocked && self.has_room(class, i, now);
         let due = |(i, p): (usize, &Path)| {
             let mut others = carriers.iter().filter(|(o, is_spare)| *o != i && !is_spare);
-            p.overdue_at().filter(|_| others.any(|(o, _)| is_free(*o)))
+            p.overdue_at(is_own).filter(|_| others.any(|(o, _)| is_free(*o)))
         };
         self.paths.iter().enumerate().filter_map(due).filter(|at| *at > now).min()
     }

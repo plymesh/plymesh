@@ -34,6 +34,8 @@ pub(super) enum App {
     File(u64),
     /// Sends this many bytes at once, again and again after this time.
     Messages(u64, Duration),
+    /// The same with datagrams, one each time.
+    Datagrams(usize, Duration),
     /// Sends this many megabits per second, each from some time after the start on.
     Steady(&'static [(Duration, f64)]),
 }
@@ -48,6 +50,8 @@ pub(super) struct Flow {
     pub id: u64,
     pub written: u64,
     pub read: u64,
+    /// Another stream of the connection that sends as much as possible.
+    pub background: Option<u64>,
     /// Bytes read in the measured time.
     pub measured: u64,
     /// When the last byte of the file arrived.
@@ -79,6 +83,27 @@ static CONTENT: [u8; 64 * 1024] = {
     }
     out
 };
+
+/// Each contains its number. Returns when to send the next one.
+fn use_datagrams(f: &mut Flow, size: usize, every: Duration, now: Time, from: Time) -> Time {
+    while f.start + every * f.written as u32 <= now {
+        let mut data = vec![0; size];
+        data[..8].copy_from_slice(&f.written.to_le_bytes());
+        assert_eq!(f.ends[0].send_datagram(&data), Ok(true));
+        f.written += 1;
+    }
+    while let Ok(d) = f.ends[1].recv_datagram(W) {
+        assert_eq!(d.len(), size);
+        let number = u64::from_le_bytes(d[..8].try_into().unwrap());
+        let sent = f.start + every * number as u32;
+        f.read += 1;
+        if sent >= from {
+            f.latencies.push(now - sent);
+        }
+    }
+    f.start + every * f.written as u32
+}
+
 /// No multiple of what a packet takes, or of a power of two.
 const PERIOD: usize = 32_003;
 
@@ -131,6 +156,7 @@ impl World {
             app,
             start,
             id,
+            background: None,
             written,
             read,
             measured,
@@ -149,6 +175,10 @@ impl World {
         let wanted = match f.app {
             App::Bulk => u64::MAX,
             App::File(size) => size,
+            App::Datagrams(size, every) => {
+                again = Some(use_datagrams(f, size, every, self.now, self.from));
+                0
+            }
             App::Messages(size, every) => {
                 let n = ((self.now - f.start).as_nanos() / every.as_nanos()) as u64 + 1;
                 again = Some(f.start + every * n as u32);
@@ -171,6 +201,10 @@ impl World {
             f.written += n as u64;
         }
         let mut buf = [0; 32 * 1024];
+        if let Some(id) = f.background {
+            while f.ends[0].write(id, &CONTENT, W).is_ok() {}
+            while let Ok(1..) = f.ends[1].read(id, &mut buf, W) {}
+        }
         while let Ok(n @ 1..) = f.ends[1].read(f.id, &mut buf, W) {
             let before = f.read;
             let from = before as usize % PERIOD;
@@ -218,6 +252,11 @@ impl World {
         self.order += 1;
         let arrival = at + round_trip / 2;
         self.on_way.push(Reverse((arrival, self.order, i, 1 - end, path, packet)));
+    }
+
+    /// Adds a stream to a connection that sends as much as possible.
+    pub fn add_background(&mut self, i: usize) {
+        self.flows[i].background = Some(self.flows[i].ends[0].open(W).unwrap());
     }
 
     /// Continues until this time after the start, or until all files have arrived.

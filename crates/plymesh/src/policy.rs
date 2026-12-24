@@ -16,6 +16,12 @@ use crate::nics::{Nics, in_network};
 const BUILT_IN: [&str; 3] = ["direct", "relay", "all"];
 /// Lines are numbered, and sets of them are bits of a number.
 const MAX_LINES: usize = 64;
+const MAX_CLASSES: usize = 32;
+
+/// Names of classes with a meaning.
+pub const INTERACTIVE: &str = "interactive";
+pub const BULK: &str = "bulk";
+pub const ALL: &str = "all";
 
 /// Which paths the data of the application takes, depending on how much there is.
 ///
@@ -35,13 +41,19 @@ const MAX_LINES: usize = 64;
 ///     ]);
 /// ```
 ///
-/// Without a policy, all direct paths are used at the same time if there is more to send than
+/// Without a policy, small amounts are sent on two paths if there are two, which may include
+/// a relay, so that they arrive even if one of them fails. This costs at most about 2 Mbit/s.
+/// For large amounts, all direct paths are used at the same time if there is more to send than
 /// one can take, and a relay if there is no direct path.
+///
+/// Each stream has a class. By default, it is `interactive` or `bulk`, depending on how much
+/// is sent, see [`traffic`](Self::traffic).
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub struct Policy {
     lines: Vec<(String, Line)>,
-    tiers: Vec<Tier>,
+    /// By class.
+    traffic: Vec<(String, Vec<Tier>)>,
     denied: Vec<String>,
     keep: f64,
     delay: Duration,
@@ -58,7 +70,7 @@ impl Policy {
     pub fn new() -> Self {
         Self {
             lines: Vec::new(),
-            tiers: vec![Tier::aggregate(["direct"])],
+            traffic: Vec::new(),
             denied: Vec::new(),
             keep: 0.7,
             delay: Duration::from_millis(2500),
@@ -77,8 +89,28 @@ impl Policy {
     /// The rate is what the application sends over one connection. It cannot be higher than
     /// what the lines of the current tier can take, so use [`Tier::overflow`] to add a line
     /// when others are full.
-    pub fn tiers(mut self, tiers: impl IntoIterator<Item = Tier>) -> Self {
-        self.tiers = tiers.into_iter().collect();
+    ///
+    /// This is for all data, no matter how much one stream sends. Use
+    /// [`traffic`](Self::traffic) to tell them apart.
+    pub fn tiers(self, tiers: impl IntoIterator<Item = Tier>) -> Self {
+        self.traffic(ALL, tiers)
+    }
+
+    /// The same for one class of streams.
+    ///
+    /// - `interactive`: streams that send little, and datagrams if they are not many. They come
+    ///   before all others.
+    /// - `bulk`: streams that send more than 2 Mbit/s, or have 64 KiB waiting. They become
+    ///   `interactive` again some time after they have less.
+    /// - `all`: streams without a class of their own. Cannot be used together with the above.
+    /// - Any other name: streams for which the application has chosen it, see
+    ///   [`SendStream::set_class`](crate::SendStream::set_class).
+    pub fn traffic(
+        mut self,
+        class: impl Into<String>,
+        tiers: impl IntoIterator<Item = Tier>,
+    ) -> Self {
+        self.traffic.push((class.into(), tiers.into_iter().collect()));
         self
     }
 
@@ -208,6 +240,8 @@ pub enum Mode {
     Overflow,
     /// All at the same time, each as much as it can take.
     Aggregate,
+    /// The same data on two paths.
+    Duplicate,
 }
 
 /// What to do from a certain data rate on.
@@ -218,12 +252,13 @@ pub struct Tier {
     lines: Vec<String>,
     mode: Mode,
     waits: bool,
+    max_extra_mbit: f64,
 }
 
 impl Tier {
     fn new<S: Into<String>>(mode: Mode, lines: impl IntoIterator<Item = S>) -> Self {
         let lines = lines.into_iter().map(Into::into).collect();
-        Self { from_mbit: 0.0, lines, mode, waits: false }
+        Self { from_mbit: 0.0, lines, mode, waits: false, max_extra_mbit: 2.0 }
     }
 
     /// Uses only the path with the lowest delay among these lines.
@@ -239,6 +274,20 @@ impl Tier {
     /// Uses these lines at the same time if there is more to send than one can take.
     pub fn aggregate<S: Into<String>>(lines: impl IntoIterator<Item = S>) -> Self {
         Self::new(Mode::Aggregate, lines)
+    }
+
+    /// Sends everything on two paths, so that it arrives even if one of them fails. They are
+    /// chosen to have as little as possible in common, and from different lines if there are
+    /// several.
+    pub fn duplicate<S: Into<String>>(lines: impl IntoIterator<Item = S>) -> Self {
+        Self::new(Mode::Duplicate, lines)
+    }
+
+    /// How many megabits per second [`duplicate`](Self::duplicate) may add for each
+    /// connection, 2 by default. What exceeds this is sent once.
+    pub fn max_extra_mbit(mut self, max: f64) -> Self {
+        self.max_extra_mbit = max;
+        self
     }
 
     /// Begins at this many megabits per second instead of zero.
@@ -296,13 +345,23 @@ pub struct Rule {
     pub lines: Vec<usize>,
     pub mode: Mode,
     pub waits: bool,
+    /// Bytes per second that may be sent twice.
+    pub extra: f64,
+}
+
+/// What to do with some of the streams.
+#[derive(Debug)]
+pub struct Class {
+    pub name: String,
+    pub tiers: Vec<Rule>,
 }
 
 /// A policy that was checked, for all connections that have it.
 #[derive(Debug)]
 pub struct Rules {
     lines: Vec<(String, Line, Option<Mutex<Budget>>)>,
-    pub tiers: Vec<Rule>,
+    /// `interactive` comes first if it exists, and `bulk` or `all` last.
+    pub classes: Vec<Class>,
     pub denied: LineSet,
     /// Lines of tiers that are not denied, except for those that are always looked for.
     pub sought: LineSet,
@@ -347,37 +406,41 @@ impl Rules {
             let i = named.iter().position(|(n, _)| n == name);
             i.ok_or_else(|| InvalidPolicy(format!("{place}: there is no line {name:?}")))
         };
-        let mut tiers = Vec::new();
-        for (i, t) in policy.tiers.iter().enumerate() {
-            let place = format!("tier {}", i + 1);
-            let lines: Vec<_> =
-                t.lines.iter().map(|l| find(l, &place)).collect::<Result<_, _>>()?;
-            if lines.is_empty() {
-                return error(format!("{place} has no lines"));
+        let mut traffic = policy.traffic.clone();
+        let has = |traffic: &[(String, _)], class: &str| traffic.iter().any(|(n, _)| n == class);
+        if !has(&traffic, ALL) {
+            if !has(&traffic, INTERACTIVE) {
+                traffic.push((INTERACTIVE.into(), vec![Tier::duplicate(["all"])]));
             }
-            if (0..lines.len()).any(|i| lines[..i].contains(&lines[i])) {
-                return error(format!("{place} has the same line twice"));
+            if !has(&traffic, BULK) {
+                traffic.push((BULK.into(), vec![Tier::aggregate(["direct"])]));
             }
-            let from = t.from_mbit * 1e6 / 8.0;
-            let before = tiers.last().map(|t: &Rule| t.from);
-            match before {
-                None if from != 0.0 => return error("the first tier must begin at 0".into()),
-                Some(before) if !from.is_finite() || from <= before => {
-                    return error(format!("{place} must begin at a higher rate than the last"));
-                }
-                _ => {}
-            }
-            tiers.push(Rule { from, lines, mode: t.mode, waits: t.waits });
+        } else if has(&traffic, INTERACTIVE) || has(&traffic, BULK) {
+            return error("the class \"all\" already contains \"interactive\" and \"bulk\"".into());
         }
-        if tiers.is_empty() {
-            return error("there are no tiers".into());
+        traffic.sort_by_key(|(name, _)| match name.as_str() {
+            INTERACTIVE => 0,
+            BULK | ALL => 2,
+            _ => 1,
+        });
+        if traffic.len() > MAX_CLASSES {
+            return error(format!("more than {MAX_CLASSES} classes"));
+        }
+        let mut classes: Vec<Class> = Vec::new();
+        for (name, tiers) in &traffic {
+            if classes.iter().any(|c| c.name == *name) {
+                return error(format!("the class {name:?} exists already"));
+            }
+            let tiers = Self::tiers(name, tiers, find)?;
+            classes.push(Class { name: name.clone(), tiers });
         }
         if !(0.0..=1.0).contains(&policy.keep) {
             return error("the share for returning to a lower tier must be from 0 to 1".into());
         }
         let denied = policy.denied.iter().map(|l| find(l, "deny"));
         let denied = denied.collect::<Result<Vec<_>, _>>()?.iter().fold(0, |all, i| all | 1 << i);
-        let used = tiers.iter().flat_map(|t| &t.lines).fold(0, |all, i| all | 1 << i);
+        let tiers = classes.iter().flat_map(|c| &c.tiers);
+        let used = tiers.flat_map(|t| &t.lines).fold(0, |all, i| all | 1 << i);
         let sought = used & !denied & !((1 << BUILT_IN.len()) - 1);
         let is_sought = |(i, _): &(usize, _)| sought >> i & 1 == 1;
         let relays_sought = named.iter().enumerate().filter(is_sought);
@@ -395,7 +458,7 @@ impl Rules {
         Ok(Self {
             limited: limited.fold(0, |all, (i, _)| all | 1 << i),
             lines,
-            tiers,
+            classes,
             denied,
             sought,
             named: relay_ids,
@@ -403,6 +466,52 @@ impl Rules {
             delay: policy.delay,
             relays,
         })
+    }
+
+    fn tiers(
+        class: &str,
+        tiers: &[Tier],
+        find: impl Fn(&String, &str) -> Result<usize, InvalidPolicy>,
+    ) -> Result<Vec<Rule>, InvalidPolicy> {
+        let mut out: Vec<Rule> = Vec::new();
+        for (i, t) in tiers.iter().enumerate() {
+            let place = format!("tier {} of {class:?}", i + 1);
+            let error = |text: &str| Err(InvalidPolicy(format!("{place} {text}")));
+            let lines: Vec<_> =
+                t.lines.iter().map(|l| find(l, &place)).collect::<Result<_, _>>()?;
+            if lines.is_empty() {
+                return error("has no lines");
+            }
+            if (0..lines.len()).any(|i| lines[..i].contains(&lines[i])) {
+                return error("has the same line twice");
+            }
+            if !t.max_extra_mbit.is_finite() || t.max_extra_mbit <= 0.0 {
+                return error("has no valid limit for what is sent twice");
+            }
+            let from = t.from_mbit * 1e6 / 8.0;
+            match out.last().map(|t| t.from) {
+                None if from != 0.0 => return error("must begin at 0"),
+                Some(before) if !from.is_finite() || from <= before => {
+                    return error("must begin at a higher rate than the last");
+                }
+                _ => {}
+            }
+            let extra = t.max_extra_mbit * 1e6 / 8.0;
+            out.push(Rule { from, lines, mode: t.mode, waits: t.waits, extra });
+        }
+        match out.is_empty() {
+            true => Err(InvalidPolicy(format!("the class {class:?} has no tiers"))),
+            false => Ok(out),
+        }
+    }
+
+    /// The class of a stream for which the application has chosen a name or not, and which
+    /// sends much or not.
+    pub fn class_of(&self, name: Option<&str>, is_bulk: bool) -> usize {
+        let find = |name: &str| self.classes.iter().position(|c| c.name == name);
+        name.and_then(find)
+            .or_else(|| find(if is_bulk { BULK } else { INTERACTIVE }))
+            .unwrap_or(self.classes.len() - 1)
     }
 
     pub fn name(&self, line: usize) -> &str {
@@ -491,12 +600,20 @@ mod tests {
         let line = |l: Line| problem(Policy::new().line("x", l));
         let tiers = |t: &[Tier]| problem(Policy::new().tiers(t.iter().cloned()));
         let any = || Tier::fastest(["all"]);
-        assert_eq!(tiers(&[]), "there are no tiers");
-        assert_eq!(tiers(&[any().from_mbit(1.0)]), "the first tier must begin at 0");
-        assert_eq!(tiers(&[Tier::fastest(["x"])]), "tier 1: there is no line \"x\"");
-        assert_eq!(tiers(&[Tier::fastest([""; 0])]), "tier 1 has no lines");
-        assert_eq!(tiers(&[Tier::fastest(["all", "all"])]), "tier 1 has the same line twice");
-        let late = "tier 3 must begin at a higher rate than the last";
+        assert_eq!(tiers(&[]), "the class \"all\" has no tiers");
+        assert_eq!(tiers(&[any().from_mbit(1.0)]), "tier 1 of \"all\" must begin at 0");
+        let unknown = "tier 1 of \"all\": there is no line \"x\"";
+        assert_eq!(tiers(&[Tier::fastest(["x"])]), unknown);
+        assert_eq!(tiers(&[Tier::fastest([""; 0])]), "tier 1 of \"all\" has no lines");
+        let twice = "tier 1 of \"all\" has the same line twice";
+        assert_eq!(tiers(&[Tier::fastest(["all", "all"])]), twice);
+        let extra = "tier 1 of \"all\" has no valid limit for what is sent twice";
+        assert_eq!(tiers(&[Tier::duplicate(["all"]).max_extra_mbit(0.0)]), extra);
+        let late = "tier 3 of \"all\" must begin at a higher rate than the last";
+        let with = |class: &str| Policy::new().tiers([any()]).traffic(class, [any()]);
+        let contained = "the class \"all\" already contains \"interactive\" and \"bulk\"";
+        assert_eq!(problem(with("bulk")), contained);
+        assert_eq!(problem(with("all")), "the class \"all\" exists already");
         for from in [2.0, 1.0, f64::NAN, f64::INFINITY] {
             let all = [any(), any().from_mbit(2.0), any().from_mbit(from)];
             assert_eq!(tiers(&all), late);
@@ -515,6 +632,27 @@ mod tests {
         let many = |n: usize| (0..n).fold(Policy::new(), |p, i| p.line(i.to_string(), Line::any()));
         assert_eq!(problem(many(62)), "more than 61 lines");
         assert!(Rules::new(&many(61), Arc::default()).is_ok());
+    }
+
+    #[test]
+    fn every_stream_has_a_class() {
+        let names = |p: &Policy, all: &[(Option<&str>, bool)]| {
+            let rules = Rules::new(p, Arc::default()).unwrap();
+            let name = |(name, is_bulk): &(_, _)| {
+                rules.classes[rules.class_of(*name, *is_bulk)].name.clone()
+            };
+            all.iter().map(name).collect::<Vec<_>>().join(" ")
+        };
+        let all = [(None, false), (None, true), (Some("x"), true), (Some("bulk"), false)];
+        assert_eq!(names(&Policy::new(), &all), "interactive bulk bulk bulk");
+        let any = || [Tier::fastest(["all"])];
+        let own = Policy::new().traffic("x", any());
+        assert_eq!(names(&own, &all), "interactive bulk x bulk");
+        assert_eq!(names(&own.tiers(any()), &all), "all all x all");
+        assert_eq!(
+            names(&Policy::new().traffic("bulk", any()), &all),
+            "interactive bulk bulk bulk"
+        );
     }
 
     #[test]

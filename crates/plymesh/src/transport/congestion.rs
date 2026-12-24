@@ -129,6 +129,15 @@ impl Controller {
         }
     }
 
+    /// The same if hardly anything should wait on the way. This costs some speed if the path
+    /// does not deliver steadily.
+    pub fn short_window(&self) -> usize {
+        match self {
+            Self::Bbr(b) if b.knows_speed() => b.short_window() as usize,
+            _ => self.window(),
+        }
+    }
+
     /// Bytes per second that the path can take, as far as is known.
     pub fn bandwidth(&self, rtt: Duration) -> f64 {
         let window = self.window() as f64 / rtt.max(GRANULARITY).as_secs_f64();

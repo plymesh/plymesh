@@ -4,7 +4,8 @@
 //! if the policy sends all data elsewhere.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,13 +16,15 @@ use plymesh_proto::session::{MAX_PAYLOAD, PathId};
 
 use super::super::path::Path;
 use super::Connection;
+use super::classes::{HIGH, PERIOD};
+use super::copies::{Allowance, Copy, Protection};
 use super::paths::rank;
-use crate::policy::{LineSet, Mode, Rules};
+use crate::policy::{LineSet, Mode, Rule, Rules};
 
-/// Time over which the data rate is measured.
-const PERIOD: Duration = Duration::from_millis(100);
 /// A tier that was left sooner than this was not worth it.
 const BRIEF: Duration = Duration::from_secs(10);
+/// Large amounts leave room for small ones for this long after the last of those.
+const RECENT: Duration = Duration::from_secs(1);
 /// How long to wait before the next attempt then. Doubles each time.
 const FIRST_PENALTY: Duration = Duration::from_secs(1);
 const MAX_PENALTY: Duration = Duration::from_secs(60);
@@ -43,11 +46,12 @@ pub enum TierChange {
     NewPolicy,
 }
 
-/// What a connection does with the data of the application, see
+/// What a connection does with one class of the data of the application, see
 /// [`Policy`](crate::Policy).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Traffic {
+    pub class: String,
     /// Number of the tier in use, starting with 0.
     pub tier: usize,
     /// The data rate during the last tenth of a second, without anything that was repeated.
@@ -60,6 +64,8 @@ pub struct Traffic {
     /// The lines cannot take everything, but the next tier begins at a higher rate than they
     /// can take. [`Tier::overflow`](crate::Tier::overflow) would use more of them.
     pub is_full: bool,
+    /// If the data is sent twice, how much this helps.
+    pub protection: Option<Protection>,
     /// Why this tier was chosen last, and how long ago.
     pub changed: Option<(TierChange, Duration)>,
 }
@@ -69,14 +75,26 @@ pub(super) struct Selection {
     pub rules: Arc<Rules>,
     /// Lines of remotes, until something changes.
     known: RefCell<HashMap<Remote, LineSet>>,
+    /// Start of the period in which rates are measured now.
+    period: Time,
+}
+
+/// The data of one class.
+#[derive(Debug)]
+pub(super) struct Flow {
+    /// Streams that have something to send.
+    pub ready: VecDeque<u64>,
+    pub copies: VecDeque<Copy>,
+    pub extra: Allowance,
+    /// New data sent in the current period.
+    pub bytes: u64,
+    /// When something was sent last.
+    pub sent_at: Option<Time>,
+    /// Bytes per second in the last one.
+    rate: f64,
     tier: usize,
     entered_at: Time,
     changed: Option<(TierChange, Time)>,
-    /// Start of the current period, and new data of the application sent in it.
-    period: Time,
-    bytes: u64,
-    /// Bytes per second in the last one.
-    rate: f64,
     /// Since when the rate is too low for this tier, and the highest one it was enough for.
     low: Option<(Time, usize)>,
     penalty: Duration,
@@ -93,19 +111,32 @@ pub(super) struct Carriers {
     pub paths: Vec<(usize, bool)>,
     /// These are not what the policy asks for.
     is_fallback: bool,
+    /// Each of the two gets everything.
+    pub twice: bool,
 }
 
 impl Selection {
     pub fn new(rules: Arc<Rules>, now: Time) -> Self {
+        Self { rules, known: RefCell::default(), period: now }
+    }
+
+    pub fn forget_lines(&mut self) {
+        self.known.get_mut().clear();
+    }
+}
+
+impl Flow {
+    pub fn new(now: Time) -> Self {
         Self {
-            rules,
-            known: RefCell::default(),
+            ready: VecDeque::new(),
+            copies: VecDeque::new(),
+            extra: Allowance::new(now),
+            bytes: 0,
+            sent_at: None,
+            rate: 0.0,
             tier: 0,
             entered_at: now,
             changed: None,
-            period: now,
-            bytes: 0,
-            rate: 0.0,
             low: None,
             penalty: Duration::ZERO,
             held_until: now,
@@ -113,28 +144,19 @@ impl Selection {
         }
     }
 
-    /// New data was sent.
-    pub fn count(&mut self, bytes: u64) {
-        self.bytes += bytes;
+    /// Whether anything may be sent twice now.
+    pub fn may_copy(&self) -> bool {
+        self.extra.is_enough(0.0)
     }
 
-    pub fn forget_lines(&mut self) {
-        self.known.get_mut().clear();
-    }
-
-    /// Returns whether a period is over.
-    fn update(&mut self, now: Time) -> bool {
-        let time = now.saturating_sub(self.period);
-        if time < PERIOD {
-            return false;
-        }
-        self.rate = self.bytes as f64 / time.as_secs_f64();
-        (self.period, self.bytes) = (now, 0);
+    /// A period of this length is over.
+    fn on_period(&mut self, tiers: &[Rule], rules: &Rules, time: Duration, now: Time) {
+        self.rate = std::mem::take(&mut self.bytes) as f64 / time.as_secs_f64();
         let highest = |factor: f64| {
-            let enough = self.rules.tiers.iter().rposition(|t| t.from * factor <= self.rate);
+            let enough = tiers.iter().rposition(|t| t.from * factor <= self.rate);
             enough.unwrap_or(0)
         };
-        let (higher, kept) = (highest(1.0), highest(self.rules.keep));
+        let (higher, kept) = (highest(1.0), highest(rules.keep));
         if higher > self.tier && now >= self.held_until {
             self.enter(higher, TierChange::RateRose, now);
         } else if kept >= self.tier {
@@ -144,8 +166,8 @@ impl Selection {
             let (since, best) = self.low.unwrap_or((now - time + PERIOD, 0));
             let best = best.max(kept);
             self.low = Some((since, best));
-            if now >= since + self.rules.delay {
-                let was_brief = now < self.entered_at + BRIEF + self.rules.delay;
+            if now >= since + rules.delay {
+                let was_brief = now < self.entered_at + BRIEF + rules.delay;
                 self.penalty = match was_brief {
                     true => (2 * self.penalty).clamp(FIRST_PENALTY, MAX_PENALTY),
                     false => Duration::ZERO,
@@ -154,7 +176,6 @@ impl Selection {
                 self.enter(best, TierChange::RateFell, now);
             }
         }
-        true
     }
 
     fn enter(&mut self, tier: usize, why: TierChange, now: Time) {
@@ -166,12 +187,27 @@ impl Selection {
 impl Connection {
     /// Which paths to use for data from now on.
     pub fn set_policy(&mut self, rules: Arc<Rules>, now: Time) {
-        let old = &self.selection;
-        let mut new = Selection::new(rules, now);
-        (new.rate, new.lead) = (old.rate, old.lead);
-        let tier = new.rules.tiers.iter().rposition(|t| t.from <= new.rate).unwrap_or(0);
-        new.enter(tier, TierChange::NewPolicy, now);
-        self.selection = new;
+        let old = std::mem::replace(&mut self.selection, Selection::new(rules, now));
+        self.selection.period = old.period;
+        self.classify_all();
+        let rules = self.selection.rules.clone();
+        let mut flows: Vec<_> = rules.classes.iter().map(|_| Flow::new(now)).collect();
+        for f in &self.flows {
+            for id in &f.ready {
+                if let Some(s) = self.streams.get(id) {
+                    flows[s.load.class].ready.push_back(*id);
+                }
+            }
+        }
+        let loads = self.streams.values().map(|s| &s.load).chain([&self.datagram_load]);
+        loads.for_each(|l| flows[l.class].rate += l.rate);
+        for (new, class) in flows.iter_mut().zip(&rules.classes) {
+            let mut before = old.rules.classes.iter().zip(&self.flows);
+            new.lead = before.find(|(c, _)| c.name == class.name).and_then(|(_, f)| f.lead);
+            let tier = class.tiers.iter().rposition(|t| t.from <= new.rate).unwrap_or(0);
+            new.enter(tier, TierChange::NewPolicy, now);
+        }
+        self.flows = flows;
         self.paths.iter_mut().for_each(|p| p.slot = None);
         self.forget_trials();
     }
@@ -206,18 +242,23 @@ impl Connection {
             && lines & sought & !self.paths.iter().fold(0, |all, p| all | has(p)) != 0
     }
 
-    /// Whether data may be sent there to find out if it works.
-    pub(super) fn may_carry(&self, p: &Path) -> bool {
+    /// What the policy says about a class now.
+    pub(super) fn rule(&self, class: usize) -> &Rule {
+        &self.selection.rules.classes[class].tiers[self.flows[class].tier]
+    }
+
+    /// Whether data of a class may be sent there to find out if it works.
+    pub(super) fn may_carry(&self, class: usize, p: &Path) -> bool {
         let lines = self.lines_of(&p.remote);
-        let rule = &self.selection.rules.tiers[self.selection.tier];
+        let rule = self.rule(class);
         lines & self.selection.rules.denied == 0
             && (!rule.waits || rule.lines.iter().any(|l| lines >> l & 1 == 1))
     }
 
-    /// The paths for data. `lead` is the one for control frames.
-    pub(super) fn carriers(&self, lead: usize, now: Time) -> Carriers {
+    /// The paths for data of a class. `lead` is the one for control frames.
+    pub(super) fn carriers(&self, class: usize, lead: usize, now: Time) -> Carriers {
         let rules = &self.selection.rules;
-        let rule = &rules.tiers[self.selection.tier];
+        let rule = self.rule(class);
         let lines: Vec<_> = self.paths.iter().map(|p| self.lines_of(&p.remote)).collect();
         let is_usable = |i: usize| i == lead || self.is_fresh(&self.paths[i], now);
         let is_allowed = |i: usize| is_usable(i) && lines[i] & rules.denied == 0;
@@ -225,6 +266,7 @@ impl Connection {
         let works = |i: &usize| !self.paths[*i].is_probing();
         let rank = |i: usize| rank(&self.paths[i].remote);
 
+        let twice = rule.mode == Mode::Duplicate;
         let mut found: Vec<(usize, bool)> = Vec::new();
         for (n, line) in rule.lines.iter().enumerate() {
             let is_new = |i: &usize| {
@@ -237,7 +279,13 @@ impl Connection {
             }
             found.extend(new.into_iter().map(|i| (i, n > 0 && rule.mode == Mode::Overflow)));
         }
-        let mut out = Carriers { paths: found, is_fallback: false };
+        if twice && found.len() == 1 {
+            // It costs nothing to go on until it is certain that a path has failed.
+            let listed = rule.lines.iter().fold(0, |all: LineSet, l| all | 1 << l);
+            let may_work = |i: &usize| lines[*i] & listed != 0 && !self.paths[*i].is_suspicious();
+            found.extend(all().filter(|i| !works(i)).filter(may_work).map(|i| (i, false)));
+        }
+        let mut out = Carriers { paths: found, is_fallback: false, twice };
         if out.paths.is_empty() {
             out.is_fallback = true;
             // The best ones of what is left. Several relays rarely help.
@@ -251,13 +299,14 @@ impl Connection {
                 out.paths.extend(all().filter(works).filter(same).map(|i| (i, false)));
             } else {
                 // Nothing works for sure, but one of these might.
-                let may_work = all().filter(|i| self.may_carry(&self.paths[*i]));
+                let may_work = all().filter(|i| self.may_carry(class, &self.paths[*i]));
                 out.paths.extend(may_work.min_by_key(|i| !is_lead(i)).map(|i| (i, false)));
             }
         }
         // Of the first line, the best comes first.
         let first = out.paths.iter().filter(|(_, spare)| !spare).map(|(i, _)| *i);
-        let current = self.selection.lead.and_then(|id| self.paths.iter().position(|p| p.id == id));
+        let current =
+            self.flows[class].lead.and_then(|id| self.paths.iter().position(|p| p.id == id));
         let contains = |i: &usize| first.clone().any(|f| f == *i);
         let chosen = match rule.mode {
             Mode::Fastest if !out.is_fallback => {
@@ -280,26 +329,98 @@ impl Connection {
         };
         let delay = |i: usize| self.paths[i].delay();
         out.paths.sort_by_key(|(i, spare)| (Some(*i) != chosen, *spare, delay(*i)));
-        if rule.mode == Mode::Fastest {
-            out.paths.truncate(1);
+        match rule.mode {
+            Mode::Fastest => out.paths.truncate(1),
+            Mode::Duplicate => self.keep_two(rule, &mut out.paths),
+            _ => {}
         }
         out
     }
 
-    /// Chooses the tier and the paths for data.
-    pub(super) fn select(&mut self, lead: usize, now: Time) -> Carriers {
-        if self.selection.update(now) {
-            for p in &mut self.paths {
-                p.start_period(now);
+    /// Of all paths, leaves the first one and that which has the least in common with it.
+    fn keep_two(&self, rule: &Rule, paths: &mut Vec<(usize, bool)>) {
+        let Some((first, _)) = paths.first().copied() else { return };
+        let listed = rule.lines.iter().fold(0, |all: LineSet, l| all | 1 << l);
+        let lines = |i: usize| self.lines_of(&self.paths[i].remote) & listed;
+        let ip = |i: usize| self.paths[i].remote.addr().map(|a| a.ip());
+        let family = |i: usize| ip(i).map(|ip| ip.is_ipv4());
+        let common = |i: usize| {
+            let protection = Protection::of(&self.paths[first].remote, &self.paths[i].remote);
+            let has_other_peer = family(i) == family(first) && ip(i) != ip(first);
+            (
+                lines(i) & lines(first) != 0,
+                Reverse(protection),
+                !has_other_peer,
+                rank(&self.paths[i].remote),
+                self.paths[i].delay(),
+            )
+        };
+        let second = paths[1..].iter().copied().min_by_key(|(i, _)| common(*i));
+        paths.truncate(1);
+        paths.extend(second);
+    }
+
+    /// Measures how much is sent, and chooses the tiers according to that.
+    pub(super) fn on_period(&mut self, now: Time) {
+        let time = now.saturating_sub(self.selection.period);
+        for (class, f) in self.selection.rules.classes.iter().zip(&mut self.flows) {
+            f.extra.update(class.tiers[f.tier].extra, now);
+        }
+        if time < PERIOD {
+            return;
+        }
+        self.selection.period = now;
+        let rules = &self.selection.rules;
+        for (class, f) in rules.classes.iter().zip(&mut self.flows) {
+            f.on_period(&class.tiers, rules, time, now);
+        }
+        self.measure_loads(time, now);
+        for p in &mut self.paths {
+            p.start_period(now);
+        }
+    }
+
+    /// Chooses the paths for data of a class.
+    pub(super) fn select(&mut self, class: usize, lead: usize, now: Time) -> Carriers {
+        let carriers = self.carriers(class, lead, now);
+        let first = carriers.paths.first().map(|(i, _)| self.paths[*i].id);
+        let flow = &mut self.flows[class];
+        if first.is_some() && first != flow.lead {
+            flow.lead = first;
+            if !carriers.twice {
+                self.forget_trials();
             }
         }
-        let carriers = self.carriers(lead, now);
-        let first = carriers.paths.first().map(|(i, _)| self.paths[*i].id);
-        if first.is_some() && first != self.selection.lead {
-            self.selection.lead = first;
-            self.forget_trials();
-        }
         carriers
+    }
+
+    /// Whether a class has something for a path that is free now.
+    pub(super) fn can_send(
+        &self,
+        class: usize,
+        lead: usize,
+        is_free: impl Fn(usize) -> bool,
+        now: Time,
+    ) -> bool {
+        if self.can_copy(class, &is_free) {
+            return true;
+        }
+        if !self.has_work(class) {
+            return false;
+        }
+        let carriers = self.carriers(class, lead, now);
+        let count = if carriers.twice && self.flows[class].may_copy() { 2 } else { 1 };
+        carriers.paths.iter().take(count).any(|(i, _)| is_free(*i))
+    }
+
+    /// Whether a path has room for data of a class. Large amounts must not delay small ones of
+    /// a class that comes before.
+    pub(super) fn has_room(&self, class: usize, i: usize, now: Time) -> bool {
+        let is_small = |f: &Flow| f.rate < HIGH && f.sent_at.is_some_and(|at| now < at + RECENT);
+        match self.flows[..class].iter().any(is_small) {
+            true => self.paths[i].has_room_beside_others(),
+            false => self.paths[i].has_room(),
+        }
     }
 
     /// How much has to be waiting before a path takes what others cannot.
@@ -336,29 +457,39 @@ impl Connection {
         self.paths[i].bandwidth().min(limit)
     }
 
-    /// What happens to the data of the application.
-    pub fn traffic(&self, now: Time) -> Traffic {
-        let s = &self.selection;
-        let rule = &s.rules.tiers[s.tier];
+    /// What happens to the data of the application, for each class.
+    pub fn traffic(&self, now: Time) -> Vec<Traffic> {
+        (0..self.flows.len()).map(|c| self.traffic_of(c, now)).collect()
+    }
+
+    fn traffic_of(&self, class: usize, now: Time) -> Traffic {
+        let rules = &self.selection.rules;
+        let (flow, rule) = (&self.flows[class], self.rule(class));
         // Nothing was sent since then.
-        let is_old = now > s.period + 2 * PERIOD;
+        let is_old = now > self.selection.period + 2 * PERIOD;
         let mbit = |rate: f64| if is_old { 0.0 } else { rate * 8e-6 };
         let rate = |line: usize| {
             let on_line = self.paths.iter().filter(|p| self.lines_of(&p.remote) >> line & 1 == 1);
             mbit(on_line.map(Path::sent_rate).sum())
         };
-        let carriers = self.carriers(self.lead(now), now);
+        let carriers = self.carriers(class, self.lead(now), now);
         let capacity: f64 = carriers.paths.iter().map(|(i, _)| self.capacity(*i)).sum();
         let enough = self.overflow(capacity).max(1);
+        let protection = || match carriers.paths[..] {
+            [(a, _), (b, _)] => Protection::of(&self.paths[a].remote, &self.paths[b].remote),
+            _ => Protection::None,
+        };
         Traffic {
-            tier: s.tier,
-            mbit: mbit(s.rate),
-            lines: rule.lines.iter().map(|l| (s.rules.name(*l).to_owned(), rate(*l))).collect(),
+            class: rules.classes[class].name.clone(),
+            tier: flow.tier,
+            mbit: mbit(flow.rate),
+            lines: rule.lines.iter().map(|l| (rules.name(*l).to_owned(), rate(*l))).collect(),
             lines_fail: carriers.is_fallback,
-            is_full: s.tier + 1 < s.rules.tiers.len()
-                && now >= s.held_until
-                && self.waiting(enough).1 >= enough,
-            changed: s.changed.map(|(why, at)| (why, now.saturating_sub(at))),
+            is_full: flow.tier + 1 < rules.classes[class].tiers.len()
+                && now >= flow.held_until
+                && self.waiting(class, enough).1 >= enough,
+            protection: carriers.twice.then(protection),
+            changed: flow.changed.map(|(why, at)| (why, now.saturating_sub(at))),
         }
     }
 }
