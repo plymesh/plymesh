@@ -37,6 +37,7 @@ fn settings() -> Settings {
         node_rate: 0,
         total_rate: 0,
         sessions: 100,
+        peers: Vec::new(),
     }
 }
 

@@ -100,6 +100,8 @@ pub enum Change {
     /// The relay sees this node at another address than before.
     Observed,
     Refused,
+    /// A node that was looked up is not there.
+    Missing,
     /// This node has other addresses there, or packets from them take another way.
     Addresses,
     /// How much this node may send from one of its addresses.
@@ -146,6 +148,15 @@ struct Scouting {
     next: Time,
 }
 
+struct Lookup {
+    node: NodeId,
+    /// The address of this node.
+    from: RelayAddress,
+    due: Time,
+    /// It was not there the last time.
+    is_missing: bool,
+}
+
 struct Online {
     remote: Remote,
     /// Where to try UDP, unless nobody knows the relay's address.
@@ -165,7 +176,7 @@ struct Online {
     session: Session,
     path: PathId,
     /// Requests for each registered address, and when to repeat them.
-    lookups: HashMap<u32, (NodeId, RelayAddress, Time)>,
+    lookups: HashMap<u32, Lookup>,
     next_ping: Time,
     /// Without an answer.
     pings: u32,
@@ -247,7 +258,6 @@ pub struct Relay {
     registrations: Vec<Registration>,
     state: State,
     attempts: Vec<(Remote, Attempt)>,
-    /// Nodes to find.
     /// Nodes to look for, and since when.
     wanted: Vec<(NodeId, Time)>,
     failures: u32,
@@ -638,8 +648,8 @@ impl Relay {
             None => self.wanted.push((node, now)),
         }
         if let State::Online(o) = &mut self.state {
-            for (_, _, due) in o.lookups.values_mut().filter(|(n, ..)| *n == node) {
-                *due = (*due).min(now + LOOKUP_AGAIN);
+            for l in o.lookups.values_mut().filter(|l| l.node == node) {
+                l.due = l.due.min(now + LOOKUP_AGAIN);
             }
         }
         self.start_lookups(now);
@@ -647,6 +657,13 @@ impl Relay {
 
     pub fn is_looking_for(&self, node: &NodeId) -> bool {
         self.wanted.iter().any(|(n, _)| n == node)
+    }
+
+    /// Whether the relay has said that it cannot reach this node.
+    pub fn lacks(&self, node: &NodeId) -> bool {
+        let State::Online(o) = &self.state else { return false };
+        let mut all = o.lookups.values().filter(|l| l.node == *node).peekable();
+        all.peek().is_some() && all.all(|l| l.is_missing)
     }
 
     pub fn forget(&mut self, node: &NodeId) {
@@ -657,7 +674,7 @@ impl Relay {
     pub fn forget_unless(&mut self, is_wanted: impl Fn(&NodeId) -> bool) {
         self.wanted.retain(|(n, _)| is_wanted(n));
         if let State::Online(o) = &mut self.state {
-            o.lookups.retain(|_, (n, ..)| is_wanted(n));
+            o.lookups.retain(|_, l| is_wanted(&l.node));
         }
     }
 
@@ -665,9 +682,10 @@ impl Relay {
         let State::Online(o) = &mut self.state else { return };
         for (node, _) in &self.wanted {
             for address in self.registrations.iter().filter_map(|r| r.address) {
-                if !o.lookups.values().any(|(n, from, _)| n == node && *from == address) {
+                if !o.lookups.values().any(|l| l.node == *node && l.from == address) {
                     self.next_request += 1;
-                    o.lookups.insert(self.next_request, (*node, address, now));
+                    let new = Lookup { node: *node, from: address, due: now, is_missing: false };
+                    o.lookups.insert(self.next_request, new);
                 }
             }
         }
@@ -778,15 +796,19 @@ impl Relay {
                 self.start_lookups(now);
             }
             FromRelay::Found { request, address } => {
-                let Some((node, local, _)) = o.lookups.get(&request).copied() else { return };
+                let Some(l) = o.lookups.get_mut(&request) else { return };
+                let (node, local) = (l.node, l.from);
                 if let Some(peer) = address {
                     self.forget(&node);
                     self.changes.push_back(Change::Found { node, local, peer });
-                } else if let Some((_, _, due)) = o.lookups.get_mut(&request) {
+                } else {
+                    if !std::mem::replace(&mut l.is_missing, true) {
+                        self.changes.push_back(Change::Missing);
+                    }
                     // The longer it takes, the less often.
                     let since = self.wanted.iter().find(|(n, _)| *n == node).map(|(_, at)| *at);
                     let time = now.saturating_sub(since.unwrap_or(now));
-                    *due = now + (time / 20).clamp(LOOKUP_AGAIN, MAX_LOOKUP_PAUSE);
+                    l.due = now + (time / 20).clamp(LOOKUP_AGAIN, MAX_LOOKUP_PAUSE);
                 }
             }
             FromRelay::Refused { request, reason } => {
@@ -800,7 +822,7 @@ impl Relay {
                 }
             }
             FromRelay::Removed { address, reason } => {
-                o.lookups.retain(|_, (_, from, _)| *from != address);
+                o.lookups.retain(|_, l| l.from != address);
                 for r in self.registrations.iter_mut().filter(|r| r.address == Some(address)) {
                     self.next_request += 1;
                     (r.request, r.address) = (self.next_request, None);
@@ -984,10 +1006,10 @@ impl Relay {
                 }
             }
         }
-        for (request, (node, from, due)) in &mut o.lookups {
-            if now >= *due {
-                *due = now + RESEND;
-                messages.push(ToRelay::Lookup { request: *request, from: *from, node: *node });
+        for (request, l) in &mut o.lookups {
+            if now >= l.due {
+                l.due = now + RESEND;
+                messages.push(ToRelay::Lookup { request: *request, from: l.from, node: l.node });
             }
         }
         if now >= o.next_ping {
@@ -1060,7 +1082,7 @@ impl Relay {
             }
             State::Online(o) => {
                 let registrations = self.registrations.iter().filter_map(|r| r.due);
-                let lookups = o.lookups.values().map(|(_, _, due)| *due);
+                let lookups = o.lookups.values().map(|l| l.due);
                 registrations
                     .chain(lookups)
                     .chain(o.session.next_wakeup())

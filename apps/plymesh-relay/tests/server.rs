@@ -207,6 +207,44 @@ fn metrics_tell_how_much_is_used() {
 }
 
 #[test]
+fn metrics_tell_what_passes_between_relays() {
+    let dirs = [(); 2].map(|()| TempDir::new());
+    let metrics = "access = true\nrate_mbit = 80\n[metrics]\nlisten = '127.0.0.1:0'";
+    let id = Relay::id_in(&dirs[1]);
+    let first = format!("[[peer]]\nname = 'gz'\nid = '{id}'\n{metrics}");
+    let first = Relay::start(&dirs[0], &first);
+    let (id, addr) = (first.id, first.addr);
+    let second = format!("[[peer]]\nname = 'hk'\naddress = '{id}@{addr}'\n{metrics}");
+    let second = Relay::start(&dirs[1], &second);
+    let mut a = Node::udp(key(), first.id, first.addr);
+    let mut b = Node::tcp(key(), second.id, second.addr);
+    let get = |r: &Relay| ask_for_metrics(r.metrics.unwrap(), b"GET /metrics HTTP/1.1\r\n\r\n");
+    let wait_for = |relay: &Relay, name: &str, value: &str| {
+        let line = format!("plymesh_relay_peer_{name}\"}} {value}");
+        let started = Instant::now();
+        while !get(relay).lines().any(|l| l == line) {
+            assert!(started.elapsed() < LIMIT, "{line} is not in\n{}", get(relay));
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for(&first, "up{peer=\"gz", "1");
+    wait_for(&second, "up{peer=\"hk", "1");
+    wait_for(&second, "limit_bytes_per_second{peer=\"hk", "10000000");
+    let (at_a, at_b) = (a.token(), b.token());
+    assert_ne!(at_a.relay(), at_b.relay());
+    for _ in 0..10 {
+        a.relay(at_a, at_b, &[0; 1200]);
+        b.run("receiving", |c| !c.relayed.is_empty());
+        b.client.relayed.clear();
+    }
+    wait_for(&first, "packets_total{peer=\"gz\",direction=\"sent", "10");
+    wait_for(&second, "packets_total{peer=\"hk\",direction=\"received", "10");
+    wait_for(&first, "packets_total{peer=\"gz\",direction=\"received", "0");
+    drop(second);
+    wait_for(&first, "up{peer=\"gz", "0");
+}
+
+#[test]
 fn metrics_are_off_and_nonsense_is_no_problem() {
     let dir = TempDir::new();
     assert_eq!(Relay::start(&dir, "").metrics, None);

@@ -13,7 +13,7 @@ use plymesh_proto::carrier::Remote;
 use plymesh_proto::identity::NodeId;
 use plymesh_proto::simultaneous::GRACE;
 
-use super::{CONNECT_TIMEOUT, ConnectError, Engine, Entry, Key, Owner, UNUSED, config};
+use super::{CONNECT_TIMEOUT, ConnectError, Engine, Entry, Home, Key, Owner, UNUSED, config};
 use crate::addr::{Access, NodeAddr};
 use crate::nics::Nics;
 use crate::transport::Wakers;
@@ -42,6 +42,8 @@ struct Try {
 pub struct Dial {
     pub addr: NodeAddr,
     pub relays: Vec<u64>,
+    /// Those of them that were not given, but may know how to reach the node.
+    others: Vec<u64>,
     deadline: Time,
     /// What to try, and when.
     due: Vec<(Time, Way)>,
@@ -53,7 +55,7 @@ pub struct Dial {
 }
 
 impl Dial {
-    fn new(addr: NodeAddr, relays: Vec<u64>, nics: &Nics, now: Time) -> Self {
+    fn new(addr: NodeAddr, relays: Vec<u64>, others: Vec<u64>, nics: &Nics, now: Time) -> Self {
         let udp = nics.all_ways(addr.direct.iter().copied()).into_iter().map(Way::To);
         let mut due: Vec<_> =
             (0..).zip(udp.take(MAX_ADDRESSES)).map(|(i, w)| (now + STAGGER * i, w)).collect();
@@ -63,6 +65,7 @@ impl Dial {
         Self {
             addr,
             relays,
+            others,
             deadline: now + CONNECT_TIMEOUT,
             due,
             tries: Vec::new(),
@@ -164,7 +167,15 @@ impl Engine {
                 relays.push(i);
             }
         }
-        let dial = Dial::new(addr, relays, &self.nics, now);
+        // This node's own relays may exchange packets with those.
+        let is_other = |(i, h): &(&u64, &Home)| h.own && !relays.contains(i);
+        let others: Vec<_> = match relays.is_empty() {
+            true => Vec::new(),
+            false => self.relays.iter().filter(is_other).map(|(i, _)| *i).collect(),
+        };
+        others.iter().for_each(|i| self.find(*i, addr.node, now));
+        relays.extend(&others);
+        let dial = Dial::new(addr, relays, others, &self.nics, now);
         let p = self.peers.entry(key.clone()).or_default();
         p.dial = Some(dial);
         p.error = None;
@@ -179,9 +190,15 @@ impl Engine {
         let mut refused = Vec::new();
         for (key, p) in &mut self.peers {
             let Some(d) = p.dial.as_ref().filter(|d| d.is_relay_only()) else { continue };
-            let mut all = d.relays.iter().map(|i| self.relays.get(i)?.relay.refusal());
+            let refusal = |i: &u64| self.relays.get(i)?.relay.refusal();
+            let given = d.relays.iter().filter(|i| !d.others.contains(i));
+            let mut all = given.map(refusal);
+            let is_useless = |i: &u64| {
+                refusal(i).is_some() || self.relays.get(i).is_none_or(|h| h.relay.lacks(&key.0))
+            };
             if let Some(Some(first)) = all.next()
                 && all.all(|r| r.is_some())
+                && d.others.iter().all(is_useless)
             {
                 p.error = Some(ConnectError::RelayRefused(first));
                 refused.push(key.clone());

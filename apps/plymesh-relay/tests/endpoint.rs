@@ -15,8 +15,8 @@ use aws_lc_rs::digest::{Context, SHA256};
 use common::TOKEN;
 use plymesh::proto::membership::{Member, NetworkKey};
 use plymesh::{
-    Access, ConnectError, Connection, Endpoint, Line, Policy, Protection, Proxy, Refusal,
-    RelayAddr, Route, SecretKey, StreamError, Tier,
+    Access, ConnectError, Connection, Endpoint, Line, MAX_DATAGRAM, Policy, Protection, Proxy,
+    Refusal, RelayAddr, Route, SecretKey, StreamError, Tier,
 };
 use server::{Relay, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
@@ -318,6 +318,121 @@ async fn policies_can_choose_a_relay() {
         let sent = sent().await;
         assert!(sent[i] > 2000 && sent[1 - i] < 200, "{sent:?} {i}");
     }
+}
+
+// Relays that exchange packets
+
+/// Settings for one that waits for the other, and one that connects to it at this address.
+fn waiting(dirs: &[TempDir; 2], more: &str) -> String {
+    format!("{NO_LIMIT}\n[[peer]]\nname = 'second'\nid = '{}'\n{more}", Relay::id_in(&dirs[1]))
+}
+
+fn connecting(to: &RelayAddr, more: &str) -> String {
+    let (id, addr) = (to.node, &to.hosts[0]);
+    format!("{NO_LIMIT}\n[[peer]]\nname = 'first'\naddress = '{id}@{addr}'\n{more}")
+}
+
+/// Each node only knows its own relay and the ID of the other node.
+async fn at_different_relays(relays: [&Relay; 2]) -> ([Endpoint; 2], [Connection; 2]) {
+    let ends = relays.map(|r| endpoint(relay_addr(r), token()));
+    let ab = timeout(LIMIT, ends[0].connect(ends[1].node_id(), PROTOCOL)).await.unwrap().unwrap();
+    let ba = ends[1].accept().await.unwrap();
+    for (connection, relay) in [&ab, &ba].into_iter().zip(relays) {
+        assert_eq!(connection.route(), Route::Relay(relay.id));
+        assert!(connection.paths()[0].through_two_relays);
+    }
+    (ends, [ab, ba])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_at_different_relays_reach_each_other() {
+    let dirs = [(); 2].map(|()| TempDir::new());
+    let first = Relay::start(&dirs[0], &waiting(&dirs, "access = true"));
+    let [tcp, tls] = without_udp(&first).await;
+    for between in [relay_addr(&first), tcp, tls] {
+        let second = Relay::start(&dirs[1], &connecting(&between, "access = true"));
+        let (_ends, [ab, ba]) = at_different_relays([&first, &second]).await;
+        tokio::join!(transfer(&ab, &ba, 20_000_000), transfer(&ba, &ab, 20_000_000));
+        // Packets of the full size fit, too.
+        let hello = vec![7; MAX_DATAGRAM];
+        ab.send_datagram(&hello).unwrap();
+        assert_eq!(timeout(LIMIT, ba.read_datagram()).await.unwrap().unwrap(), hello);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_survive_restarts_of_relays_that_are_connected() {
+    let dirs = [(); 2].map(|()| TempDir::new());
+    let first = Relay::start(&dirs[0], &waiting(&dirs, "access = true"));
+    let second = connecting(&relay_addr(&first), "access = true");
+    let settings = [waiting(&dirs, "access = true"), second];
+    let mut relays = [first, Relay::start(&dirs[1], &settings[1])];
+    let (_ends, [ab, ba]) = at_different_relays(relays.each_ref()).await;
+    for i in [0, 1] {
+        let (ab, ba) = (ab.clone(), ba.clone());
+        let transferring = tokio::spawn(async move { transfer(&ab, &ba, 60_000_000).await });
+        sleep(Duration::from_millis(100)).await;
+        relays[i].stop();
+        assert!(!transferring.is_finished());
+        sleep(Duration::from_millis(500)).await;
+        relays[i] = Relay::start_at(&dirs[i], relays[i].addr, &settings[i]);
+        timeout(LIMIT, transferring).await.unwrap().unwrap();
+    }
+}
+
+/// Members of a network that both relays share, one that only the first allows them to share,
+/// and nodes with a token.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_shared_networks_reach_the_other_relay() {
+    let networks = [(); 2].map(|()| NetworkKey::generate().unwrap());
+    let ids = networks.each_ref().map(|n| n.id().to_string());
+    let dirs = [(); 2].map(|()| TempDir::new());
+    let known = ids.each_ref().map(|id| format!("[[network]]\nid = '{id}'\n")).concat();
+    let both = format!("access = true\nnetworks = ['{}', '{}']\n{known}", ids[0], ids[1]);
+    let first = Relay::start(&dirs[0], &waiting(&dirs, &both));
+    let one = format!("networks = ['{}']\n{known}", ids[0]);
+    let second = Relay::start(&dirs[1], &connecting(&relay_addr(&first), &one));
+    let node = |relay: &Relay, network: Option<&NetworkKey>| {
+        let key = SecretKey::generate().unwrap();
+        let access = network.map_or_else(token, |n| certificate(n, &key));
+        let b = Endpoint::builder().protocol(PROTOCOL).relay(relay_addr(relay), access);
+        b.key(key).relay_only().start().unwrap()
+    };
+    let shared = [&first, &second].map(|r| node(r, Some(&networks[0])));
+    let there = shared[0].connect(shared[1].node_id(), PROTOCOL);
+    let there = timeout(LIMIT, there).await.unwrap().unwrap();
+    let back = shared[1].accept().await.unwrap();
+    transfer(&there, &back, 1_000_000).await;
+    let fails = async |network| {
+        let ends = [&first, &second].map(|r| node(r, network));
+        ends[1].online().await.unwrap();
+        let hidden = ends[0].connect(ends[1].node_id(), PROTOCOL);
+        assert!(timeout(Duration::from_secs(3), hidden).await.is_err());
+    };
+    tokio::join!(fails(Some(&networks[1])), fails(None));
+}
+
+/// The address of the other node names a relay that does not let this one in.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_own_relay_helps_to_reach_nodes_at_others() {
+    let networks = [(); 2].map(|()| NetworkKey::generate().unwrap());
+    let id = networks[0].id();
+    let share = format!("networks = ['{id}']\n[[network]]\nid = '{id}'\n");
+    let dirs = [(); 2].map(|()| TempDir::new());
+    let first = Relay::start(&dirs[0], &waiting(&dirs, &share));
+    let second = Relay::start(&dirs[1], &connecting(&relay_addr(&first), &share));
+    let node = |relay: &Relay| {
+        let key = SecretKey::generate().unwrap();
+        let access = certificate(&networks[0], &key);
+        let b = Endpoint::builder().protocol(PROTOCOL).relay(relay_addr(relay), access);
+        b.key(key).relay_only().start().unwrap()
+    };
+    let (a, b) = (node(&first), node(&second));
+    timeout(LIMIT, b.online()).await.unwrap().unwrap();
+    let ab = timeout(LIMIT, a.connect(b.addr(), PROTOCOL)).await.unwrap().unwrap();
+    let ba = b.accept().await.unwrap();
+    transfer(&ab, &ba, 1_000_000).await;
+    assert!(ab.paths().iter().any(|p| p.route == Route::Relay(first.id) && p.through_two_relays));
 }
 
 /// Run with `cargo test --release -- --ignored --nocapture large`.

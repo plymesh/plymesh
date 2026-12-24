@@ -5,9 +5,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use plymesh_proto::Time;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::identity::NodeId;
+use plymesh_proto::{RelayTag, Time};
 
 use crate::nics::{Nics, in_network};
 
@@ -143,6 +143,7 @@ pub struct Line {
     via: Via,
     interface: Option<String>,
     relay: Option<NodeId>,
+    exit_relay: Option<NodeId>,
     peer_network: Option<(IpAddr, u8)>,
     max_mbit: Option<f64>,
 }
@@ -158,7 +159,14 @@ enum Via {
 
 impl Line {
     fn new(via: Via) -> Self {
-        Self { via, interface: None, relay: None, peer_network: None, max_mbit: None }
+        Self {
+            via,
+            interface: None,
+            relay: None,
+            exit_relay: None,
+            peer_network: None,
+            max_mbit: None,
+        }
     }
 
     /// Every path.
@@ -187,6 +195,13 @@ impl Line {
     /// Through the relay with this ID.
     pub fn through(relay: NodeId) -> Self {
         Self { relay: Some(relay), ..Self::relay() }
+    }
+
+    /// Through a relay, where the other node is connected to the one with this ID. That can be
+    /// the same as the one this node uses, or another one that exchanges packets with it.
+    pub fn exit_relay(mut self, relay: NodeId) -> Self {
+        self.exit_relay = Some(relay);
+        self
     }
 
     /// Over this local network interface, where `*` stands for any characters. For a relay, it
@@ -223,9 +238,11 @@ impl Line {
             (Via::Direct, _) => true,
         };
         let ip = remote.addr().map(|a: SocketAddr| a.ip().to_canonical());
-        via && self
-            .peer_network
-            .is_none_or(|(net, len)| ip.is_some_and(|ip| len == 0 || in_network(ip, net, len)))
+        let has_exit = |r: NodeId| relays.exit(remote) == Some(RelayTag::from(&r));
+        via && self.exit_relay.is_none_or(has_exit)
+            && self
+                .peer_network
+                .is_none_or(|(net, len)| ip.is_some_and(|ip| len == 0 || in_network(ip, net, len)))
             && self.interface.as_ref().is_none_or(|pattern| {
                 let link = relays.link(remote).unwrap_or(*remote);
                 nics.interface_of(&link).is_some_and(|name| matches_glob(pattern, &name))
@@ -358,6 +375,8 @@ pub struct Rules {
     pub sought: LineSet,
     /// Relays of these lines, which are needed even if there is another one.
     pub named: Vec<NodeId>,
+    /// One of these lines only names the relay of the peer, so any other may lead there.
+    pub seeks_exit: bool,
     limited: LineSet,
     pub keep: f64,
     pub delay: Duration,
@@ -441,7 +460,9 @@ impl Rules {
         let sought = used & !denied & !((1 << BUILT_IN.len()) - 1);
         let is_sought = |(i, _): &(usize, _)| sought >> i & 1 == 1;
         let relays_sought = named.iter().enumerate().filter(is_sought);
-        let mut relay_ids: Vec<_> = relays_sought.filter_map(|(_, (_, l))| l.relay).collect();
+        let sought_lines: Vec<_> = relays_sought.map(|(_, (_, l))| l).collect();
+        let seeks_exit = sought_lines.iter().any(|l| l.exit_relay.is_some() && l.relay.is_none());
+        let mut relay_ids: Vec<_> = sought_lines.iter().filter_map(|l| l.relay).collect();
         relay_ids.sort_unstable();
         relay_ids.dedup();
         let lines: Vec<_> = named
@@ -459,6 +480,7 @@ impl Rules {
             denied,
             sought,
             named: relay_ids,
+            seeks_exit,
             keep: policy.keep,
             delay: policy.delay,
             relays,
@@ -660,6 +682,8 @@ mod tests {
             .line("tcp", Line::direct_tcp())
             .line("hk", Line::through(node(2)))
             .line("vpn", Line::direct().peer_network([100, 64, 0, 0].into(), 10))
+            .line("to-hk", Line::any().exit_relay(node(2)))
+            .line("both", Line::through(node(1)).exit_relay(node(2)))
             .line("wifi", Line::any().interface("wl*"));
         let rules = Rules::new(&policy, relays).unwrap();
         let ip = |i: u8| IpAddr::from([10, 0, i, 1]);
@@ -670,7 +694,7 @@ mod tests {
         };
         let of = |r: Remote| {
             let set = rules.lines_of(&r, &nics);
-            let names = (0..8).filter(|i| set >> i & 1 == 1).map(|i| rules.name(i));
+            let names = (0..10).filter(|i| set >> i & 1 == 1).map(|i| rules.name(i));
             names.collect::<Vec<_>>().join(" ")
         };
         assert_eq!(of(remote("100.64.1.2:1")), "direct all udp vpn");
@@ -679,7 +703,10 @@ mod tests {
         assert_eq!(of(remote("9.9.9.9:1")), "direct all udp wifi");
         assert_eq!(of(tcp), "direct all tcp wifi");
         assert_eq!(of(through(5)), "relay all");
-        assert_eq!(of(through(6)), "relay all hk");
+        assert_eq!(of(through(6)), "relay all hk to-hk");
+        let address = |i| plymesh_proto::RelayAddress::new((&node(i)).into(), [0; 5]);
+        let forwarded = Remote::Relayed { relay: 5, local: address(1), peer: address(2) };
+        assert_eq!(of(forwarded), "relay all to-hk both");
         assert_eq!(of(through(7)), "relay all");
     }
 

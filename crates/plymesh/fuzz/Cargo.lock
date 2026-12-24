@@ -170,7 +170,6 @@ dependencies = [
  "if-addrs",
  "libc",
  "plymesh-proto",
- "rustls",
  "socket2",
  "tokio",
  "tokio-rustls",

@@ -34,6 +34,17 @@ listen = ["0.0.0.0:443", "[::]:443"]
 # rate_mbit = 0
 # node_rate_mbit = 100
 
+# 与另一个中继互通：接在两个中继上的节点可以互相访问，只限双方都列出的网络。
+# 两边都要写上对方。可以有多个，数据最多经过两个中继。
+# 能主动连接的一方填写 address，另一方可以改填 id，即对方的中继 ID，用 `plymesh-relay id` 查看。
+# access 表示 [access] 中的节点也互通。rate_mbit 是每个方向的速率，单位 Mbit/s，0 表示不限。
+# [[peer]]
+# name = "hk"
+# address = "pm1…@hk.example.com:443"
+# networks = ["pn1…"]
+# access = false
+# rate_mbit = 0
+
 [limits]
 # 整个中继同时在线的节点数。
 # max_nodes = 4096

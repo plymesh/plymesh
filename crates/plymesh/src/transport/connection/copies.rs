@@ -13,7 +13,7 @@ use plymesh_proto::{MAX_PACKET, Time};
 use super::super::frame::{Frame, put_stream_header};
 use super::super::path::{Content, PacketId};
 use super::{Connection, End};
-use crate::policy::Mode;
+use crate::policy::{Mode, Relays};
 
 /// After this time the peer has noticed that something is missing, or it has it.
 const MAX_AGE: Duration = Duration::from_millis(100);
@@ -34,7 +34,7 @@ pub enum Protection {
     None,
     /// The paths use the same network interface, but one of them may fail alone.
     Path,
-    /// One of the paths leads through a relay, or each through another one.
+    /// One of the paths leads through a relay, or both do and have no relay in common.
     Relay,
     /// The paths use different network interfaces.
     Interface,
@@ -42,14 +42,16 @@ pub enum Protection {
 
 impl Protection {
     /// Each with the socket that is used, if it belongs to one interface.
-    fn of((a, on_a): (&Remote, Option<u32>), (b, on_b): (&Remote, Option<u32>)) -> Self {
-        let relay = |r: &Remote| match r {
-            Remote::Relayed { relay, .. } => Some(*relay),
-            _ => None,
-        };
+    fn of(
+        (a, on_a): (&Remote, Option<u32>),
+        (b, on_b): (&Remote, Option<u32>),
+        relays: &Relays,
+    ) -> Self {
+        let is_relayed = |r: &Remote| matches!(r, Remote::Relayed { .. });
         match (on_a, on_b) {
             (Some(a), Some(b)) if a != b => Self::Interface,
-            _ if relay(a) != relay(b) => Self::Relay,
+            _ if is_relayed(a) != is_relayed(b) => Self::Relay,
+            _ if is_relayed(a) && !relays.have_common(a, b) => Self::Relay,
             _ => Self::Path,
         }
     }
@@ -114,7 +116,8 @@ impl Allowance {
 impl Connection {
     pub(super) fn protection(&self, a: usize, b: usize) -> Protection {
         let [a, b] = [a, b].map(|i| &self.paths[i].remote);
-        Protection::of((a, self.socket_of(a)), (b, self.socket_of(b)))
+        let relays = &self.selection.rules.relays;
+        Protection::of((a, self.socket_of(a)), (b, self.socket_of(b)), relays)
     }
 
     /// Whether a class wants everything on two paths, and there are several.
@@ -280,8 +283,9 @@ mod tests {
         let relay = |relay| Remote::Relayed { relay, local, peer };
         let of = |a: Remote, b: Remote| {
             let (a, b) = ((&a, a.socket()), (&b, b.socket()));
-            assert_eq!(Protection::of(a, b), Protection::of(b, a));
-            Protection::of(a, b)
+            let relays = Relays::default();
+            assert_eq!(Protection::of(a, b, &relays), Protection::of(b, a, &relays));
+            Protection::of(a, b, &relays)
         };
         assert_eq!(of(on(1, 1), on(2, 1)), Protection::Interface);
         assert_eq!(of(on(1, 1), on(1, 2)), Protection::Path);
@@ -290,7 +294,8 @@ mod tests {
         assert_eq!(of(on(1, 1), relay(1)), Protection::Relay);
         assert_eq!(of(relay(2), relay(1)), Protection::Relay);
         assert_eq!(of(relay(1), relay(1)), Protection::Path);
-        let over = |a, b| Protection::of((&relay(1), Some(a)), (&relay(1), Some(b)));
+        let over =
+            |a, b| Protection::of((&relay(1), Some(a)), (&relay(1), Some(b)), &Relays::default());
         assert_eq!((over(1, 2), over(1, 1)), (Protection::Interface, Protection::Path));
     }
 }

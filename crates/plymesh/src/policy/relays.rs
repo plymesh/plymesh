@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::Limit;
 use plymesh_proto::identity::NodeId;
-use plymesh_proto::{RelayAddress, Time};
+use plymesh_proto::{RelayAddress, RelayTag, Time};
 
 use super::budget::Budget;
 use crate::relay::Address;
@@ -43,6 +43,36 @@ impl Relays {
 
     pub fn get(&self, relay: u64) -> Option<NodeId> {
         self.lock().get(&relay).map(|r| r.node)
+    }
+
+    /// The relay that the peer is connected to. It may exchange packets with the one that this
+    /// node uses. Then the address of the peer begins with another tag than that of this node.
+    pub fn exit(&self, remote: &Remote) -> Option<RelayTag> {
+        let Remote::Relayed { relay, local, peer } = remote else { return None };
+        let entry = RelayTag::from(&self.get(*relay)?);
+        // Old versions have no tags in addresses, and no connections with other relays.
+        Some(if local.relay() == entry { peer.relay() } else { entry })
+    }
+
+    /// Whether packets pass through a second relay.
+    pub fn is_forwarded(&self, remote: &Remote) -> bool {
+        let Remote::Relayed { relay, .. } = remote else { return false };
+        let entry = self.get(*relay).map(|node| RelayTag::from(&node));
+        entry.is_some() && self.exit(remote) != entry
+    }
+
+    /// Whether two remotes depend on the same relay.
+    pub fn have_common(&self, a: &Remote, b: &Remote) -> bool {
+        let used = |r: &Remote| {
+            let Remote::Relayed { relay, .. } = r else { return [None; 2] };
+            [self.get(*relay).map(|node| RelayTag::from(&node)), self.exit(r)]
+        };
+        let is_same = match (a, b) {
+            (Remote::Relayed { relay: a, .. }, Remote::Relayed { relay: b, .. }) => a == b,
+            _ => false,
+        };
+        let others = used(b);
+        is_same || used(a).iter().any(|tag| tag.is_some() && others.contains(tag))
     }
 
     /// Sets the addresses of this node there. Returns further ones that are gone, if anything
@@ -133,6 +163,38 @@ impl Relays {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_may_depend_on_two_relays() {
+        let relays = Relays::default();
+        let ids = [1, 2, 3].map(|i| NodeId::from_bytes([i; 32]));
+        (0..3).for_each(|i| relays.add(i as u64, ids[i]));
+        let address = |i: usize| RelayAddress::new((&ids[i]).into(), [9; 5]);
+        let path = |relay: usize, exit: usize| {
+            let (local, peer) = (address(relay), address(exit));
+            Remote::Relayed { relay: relay as u64, local, peer }
+        };
+        let tag = |i: usize| Some(RelayTag::from(&ids[i]));
+        assert_eq!((relays.exit(&path(0, 0)), relays.exit(&path(0, 1))), (tag(0), tag(1)));
+        assert!(!relays.is_forwarded(&path(0, 0)) && relays.is_forwarded(&path(0, 1)));
+        for (a, b, expected) in [
+            (path(0, 0), path(0, 1), true),
+            (path(0, 1), path(1, 1), true),
+            (path(0, 2), path(1, 2), true),
+            (path(0, 1), path(1, 0), true),
+            (path(0, 0), path(1, 1), false),
+            (path(0, 1), path(2, 2), false),
+        ] {
+            assert_eq!(relays.have_common(&a, &b), expected, "{a:?} {b:?}");
+            assert_eq!(relays.have_common(&b, &a), expected);
+            let direct = Remote::Udp(([10, 0, 0, 1], 1).into());
+            assert!(!relays.have_common(&a, &direct) && !relays.is_forwarded(&direct));
+        }
+        // An old relay, whose addresses mean nothing.
+        let (local, peer) = (RelayAddress(1), RelayAddress(2));
+        let old = Remote::Relayed { relay: 0, local, peer };
+        assert!(relays.exit(&old) == tag(0) && !relays.is_forwarded(&old));
+    }
 
     #[test]
     fn addresses_share_a_limit_or_have_their_own() {

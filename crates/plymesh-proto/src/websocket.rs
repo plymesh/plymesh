@@ -4,13 +4,17 @@
 //! have no meaning, because proxies may divide them differently. The stream contains
 //! packets as described in [`carrier`](crate::carrier).
 //!
-//! The TLS connection around it is made by the caller. It does not have to be secure,
-//! since packets are encrypted and authenticated themselves.
+//! The TLS connection around it is made by the caller, see [`client_config`]. It does not
+//! have to be secure, since packets are encrypted and authenticated themselves.
 
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use aws_lc_rs::rand::fill;
 
 use crate::Error;
+
+mod client;
+
+pub use client::{client_config, server_name};
 
 /// Where relays accept WebSocket connections.
 pub const PATH: &str = "/plymesh";

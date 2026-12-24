@@ -17,6 +17,7 @@
 //! | [`carrier`] | Packet framing for stream carriers |
 //! | [`websocket`] | A stream carrier that looks like HTTPS |
 //! | [`control`] | Messages to and from relays, and candidate addresses |
+//! | [`peering`] | Messages between relays |
 //!
 //! The protocol has not been independently audited.
 
@@ -35,6 +36,7 @@ pub mod identity;
 pub mod listener;
 pub mod membership;
 mod packet;
+pub mod peering;
 pub mod proxy;
 mod replay;
 pub mod session;
@@ -44,7 +46,7 @@ pub mod websocket;
 mod wire;
 
 pub use error::Error;
-pub use packet::{MAX_DATAGRAM, MAX_PACKET, RelayAddress, Relayed};
+pub use packet::{Forwarded, GroupTag, MAX_DATAGRAM, MAX_PACKET, RelayAddress, RelayTag, Relayed};
 
 /// Monotonic time since an arbitrary origin chosen by the caller.
 pub type Time = std::time::Duration;

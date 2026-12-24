@@ -1,6 +1,6 @@
 //! TCP connections, which carry packets either as they are or inside a WebSocket
 //! connection over TLS. The first byte tells which: packets start with their length, which
-//! is at most 1217, and TLS starts with 22.
+//! is at most 1232, and TLS starts with 22.
 
 use std::io;
 use std::net::SocketAddr;
@@ -9,16 +9,17 @@ use std::time::Instant;
 
 use plymesh_proto::carrier::{Framing, Remote};
 use plymesh_proto::listener::{Limits, Rates};
-use plymesh_proto::websocket::{Side, head_len, respond};
+use plymesh_proto::websocket::{Request, Side, client_config, head_len, respond, server_name};
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::config::Tls;
+use crate::core::Target;
 
 const TLS_HANDSHAKE: u8 = 22;
 
@@ -94,6 +95,37 @@ impl Opener {
         let framing = Framing::WebSocket(Side::Server);
         Ok(Opened { reader: Box::new(reader), writer: Box::new(writer), framing, received })
     }
+}
+
+/// Connects to another relay.
+pub async fn connect(target: Target, websocket: bool) -> io::Result<Opened> {
+    let stream = TcpStream::connect(target.addr).await?;
+    stream.set_nodelay(true)?;
+    let mut received = Vec::new();
+    if !websocket {
+        let (reader, writer) = stream.into_split();
+        let (reader, writer) = (Box::new(reader), Box::new(writer));
+        return Ok(Opened { reader, writer, framing: Framing::Tcp, received });
+    }
+    let config = client_config().map_err(io::Error::other)?;
+    let name = server_name(&target.host, target.addr);
+    let mut tls = TlsConnector::from(Arc::new(config)).connect(name, stream).await?;
+    let (request, bytes) = Request::new(&target.host).map_err(io::Error::other)?;
+    tls.write_all(&bytes).await?;
+    tls.flush().await?;
+    let len = loop {
+        if let Some(len) = head_len(&received).map_err(io::Error::other)? {
+            break len;
+        }
+        if tls.read_buf(&mut received).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    };
+    request.check(&received[..len]).map_err(io::Error::other)?;
+    received.drain(..len);
+    let (reader, writer) = split(tls);
+    let framing = Framing::WebSocket(Side::Client);
+    Ok(Opened { reader: Box::new(reader), writer: Box::new(writer), framing, received })
 }
 
 /// Nodes do not look at the certificate, because the packets inside are protected by

@@ -3,14 +3,14 @@
 //! A node opens an encrypted session to the relay, which proves its identity, and
 //! registers in one or more [`Group`]s. For each it gets an address. Packets between
 //! registered nodes of the same group are passed on as they are. Their contents are
-//! encrypted between the nodes, so the relay can neither read nor forge them.
+//! encrypted between the nodes, so the relay can neither read nor forge them. Some may be
+//! connected to another relay, see [`peers`].
 //!
 //! Relayed packets are not authenticated towards the relay; they only have to come
 //! from the network address of the session that registered their source. That address
 //! changes only after the node has proven to receive packets at the new one.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::fmt;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,12 +26,14 @@ use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
 use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::listener::{Accepted, Limits, Listener, reset};
 use plymesh_proto::membership::{Invalid, Member, NetworkId, RevocationList, claimed_network};
+use plymesh_proto::peering;
+pub use plymesh_proto::peering::Group;
 use plymesh_proto::session::{Event, PathId, Session, destination};
-use plymesh_proto::{Error, RelayAddress, Relayed, Time};
+use plymesh_proto::{Error, Forwarded, RelayAddress, RelayTag, Relayed, Time};
 use tracing::{debug, info};
 
 use crate::bucket::Bucket;
-use crate::limits::Quotas;
+use crate::limits::{Packet, Quotas};
 
 /// A session ends if nothing arrives for this long. Nodes ping more often.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -49,8 +51,13 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Answers kept for repeated requests.
 const MAX_ANSWERS: usize = 8;
 
+mod peers;
+mod searches;
 mod ways;
 
+use peers::Peer;
+pub use peers::{PeerInfo, PeerSettings, PeerUsage, Target, Task};
+use searches::Searches;
 use ways::{Extra, Way};
 
 /// Seconds since the Unix epoch, for certificates.
@@ -83,36 +90,29 @@ pub struct Settings {
     pub total_rate: u64,
     /// Registered nodes in total.
     pub sessions: usize,
+    /// Other relays whose nodes can be reached, too.
+    pub peers: Vec<PeerSettings>,
+}
+
+impl Settings {
+    /// Finds mistakes that depend on the ID of the relay.
+    pub fn check(&self, own: &NodeId) -> Result<(), String> {
+        let mut known = HashMap::from([(RelayTag::from(own), "this relay")]);
+        for p in &self.peers {
+            if p.node == *own {
+                return Err(format!("the peer {:?} has the ID of this relay itself", p.name));
+            }
+            if let Some(other) = known.insert((&p.node).into(), &p.name) {
+                let text = "by chance, their IDs begin in the same way. One needs a new key";
+                return Err(format!("cannot tell {:?} from {other:?}: {text}", p.name));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn hash_token(token: &[u8]) -> [u8; 32] {
     digest(&SHA256, token).as_ref().try_into().expect("SHA-256 is 32 bytes")
-}
-
-/// Nodes that can reach each other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Group {
-    /// Admitted by token or by being listed.
-    Access,
-    Network(NetworkId),
-}
-
-impl Group {
-    fn scope(&self) -> &[u8] {
-        match self {
-            Group::Access => &[],
-            Group::Network(id) => id.as_bytes(),
-        }
-    }
-}
-
-impl fmt::Display for Group {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Group::Access => f.write_str("access"),
-            Group::Network(id) => id.fmt(f),
-        }
-    }
 }
 
 /// Packets that carry data between nodes.
@@ -133,8 +133,9 @@ impl Count {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
     pub forwarded: Count,
-    /// Because the limit of the sending node, the group, or the relay was reached.
-    pub over_limit: [Count; 3],
+    /// Because the limit of the sending node, the group, the relay, or the connection to
+    /// another relay was reached.
+    pub over_limit: [Count; 4],
 }
 
 struct GroupState {
@@ -144,6 +145,8 @@ struct GroupState {
     members: HashSet<RelayAddress>,
     /// Newest list seen for this network.
     revoked: Option<RevocationList>,
+    /// The same with the signature, for other relays.
+    signed: Vec<u8>,
 }
 
 /// One node in one group.
@@ -177,6 +180,8 @@ struct Client {
     unregistered: Option<Time>,
     registered: HashSet<RelayAddress>,
     messages: Bucket,
+    /// Questions to other relays.
+    searches: Bucket,
     /// It understands limits.
     knows_limits: bool,
     upload: Option<(u32, Document, Assembler)>,
@@ -207,6 +212,12 @@ pub struct Core {
     misdirected: u64,
     groups: HashMap<Group, GroupState>,
     quotas: Quotas,
+    tag: RelayTag,
+    peers: Vec<Peer>,
+    /// When one of them has something to do, at the earliest.
+    peers_due: Time,
+    searches: Searches,
+    tasks: VecDeque<Task>,
     resets: Bucket,
     next_sweep: Time,
     outgoing: VecDeque<(Remote, Vec<u8>)>,
@@ -224,7 +235,22 @@ impl Core {
             .with_params(&[feature::WAYS])?;
         let mut secret = [0; 32];
         fill(&mut secret)?;
-        let accept = Arc::new(|_, _: &NodeId, _: &[u8]| Decision::Accept(Standing::Idle));
+        let own = key.node_id();
+        let peers = Self::new_peers(
+            &settings.peers,
+            &own,
+            &Config::new(key.clone(), Purpose::Relay, peering::PROTOCOL)?,
+            now,
+        );
+        let config = config.accepting(vec![RELAY_PROTOCOL.to_vec(), peering::PROTOCOL.to_vec()])?;
+        let known: HashSet<_> = settings.peers.iter().map(|p| p.node).collect();
+        let accept = Arc::new(move |_, node: &NodeId, protocol: &[u8]| {
+            if protocol == peering::PROTOCOL && !known.contains(node) {
+                info!(%node, "refused another relay, which is not in the configuration");
+                return Decision::Reject;
+            }
+            Decision::Accept(Standing::Idle)
+        });
         let networks = settings.networks.iter().map(|(id, l)| (Group::Network(*id), *l));
         let groups = networks.chain([(Group::Access, settings.access)]).map(|(group, limits)| {
             let bucket = Bucket::bytes(limits.rate, now);
@@ -234,6 +260,7 @@ impl Core {
                 usage: Usage::default(),
                 members: HashSet::new(),
                 revoked: None,
+                signed: Vec::new(),
             };
             (group, state)
         });
@@ -250,6 +277,11 @@ impl Core {
             extras: HashMap::new(),
             secret,
             misdirected: 0,
+            tag: (&own).into(),
+            peers,
+            peers_due: now,
+            searches: Searches::default(),
+            tasks: VecDeque::new(),
             resets: Bucket::new(1000.0, 1000.0, now),
             next_sweep: now + SWEEP_INTERVAL,
             outgoing: VecDeque::new(),
@@ -264,7 +296,7 @@ impl Core {
         if let Some(g) = self.groups.get_mut(&Group::Network(network))
             && g.revoked.as_ref().is_none_or(|old| old.sequence < list.sequence)
         {
-            g.revoked = Some(list);
+            (g.revoked, g.signed) = (Some(list), signed.to_vec());
         }
         Ok(())
     }
@@ -276,7 +308,7 @@ impl Core {
 
     pub fn has_session(&self, remote: &Remote) -> bool {
         let client = self.remotes.get(remote).and_then(|id| self.clients.get(id));
-        client.is_some_and(|c| c.remote == *remote)
+        client.is_some_and(|c| c.remote == *remote) || self.peers.iter().any(|p| p.uses(remote))
     }
 
     pub fn sessions(&self) -> usize {
@@ -305,9 +337,10 @@ impl Core {
     /// Processes a datagram or frame. Whatever is not valid is ignored.
     pub fn receive(&mut self, remote: Remote, datagram: &[u8], now: Time, unix: UnixTime) {
         if let Ok(relayed) = Relayed::decode(datagram) {
-            if let Some(to) = self.route(&remote, &relayed, datagram.len(), now) {
-                self.outgoing.push_back((to, datagram.to_vec()));
-            }
+            self.route(&remote, &relayed, datagram, now);
+        } else if let Ok(forwarded) = Forwarded::decode(datagram) {
+            self.on_forwarded(&remote, &forwarded, now);
+        } else if self.receive_from_peer(remote, datagram, now) {
         } else if let Some(id) = destination(datagram) {
             if self.clients.contains_key(&id) {
                 self.on_session_packet(id, remote, datagram, now, unix);
@@ -315,35 +348,65 @@ impl Core {
                 self.outgoing.extend(reset(&self.key, datagram).map(|p| (remote, p)));
             }
         } else if let Some(accepted) = self.listener.receive(remote, datagram, now) {
-            self.on_accepted(accepted, now);
+            match accepted.established.alpn == peering::PROTOCOL {
+                true => self.on_peer_accepted(remote, accepted.established, now),
+                false => self.on_accepted(accepted, now),
+            }
         }
     }
 
-    /// Where a relayed packet goes, if it may be passed on.
-    fn route(&mut self, from: &Remote, r: &Relayed<'_>, len: usize, now: Time) -> Option<Remote> {
-        let Some((source, to)) = self.ends(from, r) else {
+    /// Passes on a packet of a node, if that is allowed.
+    fn route(&mut self, from: &Remote, r: &Relayed<'_>, datagram: &[u8], now: Time) {
+        let Some((source, end)) = self.ends(from, r) else {
             self.misdirected += 1;
-            return None;
+            return;
         };
-        let source = self.registrations.get(&source)?;
-        let group = self.groups.get_mut(&source.group)?;
-        let limit = (&source.group, &mut group.bucket);
-        let result = self.quotas.take(&source.node, limit, source.limit.is_shared, len, now);
-        match result {
-            Ok(()) => group.usage.forwarded.add(len),
-            Err(reached) => group.usage.over_limit[reached as usize].add(len),
+        let Some(source) = self.registrations.get(&source) else { return };
+        let Some(group) = self.groups.get_mut(&source.group) else { return };
+        let peer = match end {
+            End::Node(_) => None,
+            End::Peer(i, _) => Some(&mut self.peers[i]),
+        };
+        let (len, node) = (datagram.len(), Some((&source.node, source.limit.is_shared)));
+        let (outgoing, sent) = peer.map(|p| (&mut p.outgoing, &mut p.usage.sent)).unzip();
+        let limits = (&source.group, &mut group.bucket);
+        let packet = Packet { node, group: limits, peer: outgoing };
+        if let Err(reached) = self.quotas.take(packet, len, now) {
+            return group.usage.over_limit[reached as usize].add(len);
         }
-        result.ok().map(|()| to)
+        group.usage.forwarded.add(len);
+        if let Some(sent) = sent {
+            sent.add(len);
+        }
+        match end {
+            End::Node(to) => self.outgoing.push_back((to, datagram.to_vec())),
+            End::Peer(_, to) => {
+                let f = Forwarded { route: Vec::new(), group: source.group.tag(), inner: *r };
+                self.outgoing.extend(f.encode().ok().map(|packet| (to, packet)));
+            }
+        }
     }
 
     /// The registration of the sender, and where the receiver is.
-    fn ends(&self, from: &Remote, r: &Relayed<'_>) -> Option<(RelayAddress, Remote)> {
+    fn ends(&self, from: &Remote, r: &Relayed<'_>) -> Option<(RelayAddress, End)> {
         let sender = self.remotes.get(from)?;
         let (source, _) = self.find(&r.source)?;
-        let (target, to) = self.find(&r.destination)?;
         let from = self.registrations.get(&source).filter(|s| s.client == *sender)?;
+        let relay = r.destination.relay();
+        if relay != self.tag {
+            let i = self.peers.iter().position(|p| p.tag == relay && p.shares(&from.group))?;
+            return Some((source, End::Peer(i, self.peers[i].remote()?)));
+        }
+        let (target, to) = self.find(&r.destination)?;
         let target = self.registrations.get(&target)?;
-        (from.group == target.group && from.client != target.client).then_some((source, to))
+        let may_reach = from.group == target.group && from.client != target.client;
+        may_reach.then_some((source, End::Node(to)))
+    }
+
+    /// The address of a node that is connected to this relay.
+    fn registered(&self, group: &Group, node: &NodeId) -> Option<RelayAddress> {
+        let address = self.key.relay_address(group.scope(), node);
+        self.registrations.get(&address).filter(|r| r.node == *node).map(|_| address)
     }
 
     fn on_accepted(&mut self, a: Accepted, now: Time) {
@@ -371,6 +434,7 @@ impl Core {
             unregistered: Some(now),
             registered: HashSet::new(),
             messages: Bucket::new(100.0, 200.0, now),
+            searches: Bucket::new(20.0, 100.0, now),
             knows_limits,
             upload: None,
             answers: VecDeque::new(),
@@ -443,15 +507,16 @@ impl Core {
             }
             ToRelay::Lookup { request, from, node } => {
                 let source = self.registrations.get(&from).filter(|r| r.client == id);
-                let answer = match source {
-                    Some(r) => {
-                        let address = self.key.relay_address(r.group.scope(), &node);
-                        let known = self.registrations.get(&address).filter(|r| r.node == node);
-                        FromRelay::Found { request, address: known.map(|_| address) }
-                    }
-                    None => refused(request, Refusal::NotRegistered),
+                let answer = match source.map(|r| r.group) {
+                    Some(group) => match self.registered(&group, &node) {
+                        None => self.search(id, request, (group, node), now),
+                        address => Some(FromRelay::Found { request, address }),
+                    },
+                    None => Some(refused(request, Refusal::NotRegistered)),
                 };
-                self.send(id, &answer, now);
+                if let Some(answer) = answer {
+                    self.send(id, &answer, now);
+                }
             }
             ToRelay::Upload { request, document, index, count, data } => {
                 if self.repeat_answer(id, request, now) {
@@ -526,14 +591,20 @@ impl Core {
         let Some((network, list)) = list else {
             return refused(request, Refusal::NotAllowed);
         };
-        let Some(group) = self.groups.get_mut(&Group::Network(network)) else {
-            return refused(request, Refusal::NotAllowed);
-        };
-        if group.revoked.as_ref().is_some_and(|old| old.sequence >= list.sequence) {
-            return FromRelay::Accepted { request };
+        self.apply_list(network, list, signed, now);
+        FromRelay::Accepted { request }
+    }
+
+    /// Removes nodes that are on a list, unless there is a newer one already.
+    fn apply_list(&mut self, network: NetworkId, list: RevocationList, signed: Vec<u8>, now: Time) {
+        let group = Group::Network(network);
+        let sequence = list.sequence;
+        let Some(group_state) = self.groups.get_mut(&group) else { return };
+        if group_state.revoked.as_ref().is_some_and(|old| old.sequence >= sequence) {
+            return;
         }
         info!(%network, sequence = list.sequence, nodes = list.revoked.len(), "revocation list");
-        let affected: Vec<_> = group
+        let affected: Vec<_> = group_state
             .members
             .iter()
             .filter(|a| {
@@ -543,12 +614,12 @@ impl Core {
             })
             .copied()
             .collect();
-        group.revoked = Some(list);
+        (group_state.revoked, group_state.signed) = (Some(list), signed.clone());
         self.lists.push(NewRevocationList { network, signed });
         for address in affected {
             self.unregister(address, Some(Refusal::Revoked), now);
         }
-        FromRelay::Accepted { request }
+        self.tell_peers(&group, sequence, now);
     }
 
     fn register(
@@ -702,6 +773,7 @@ impl Core {
 
     /// A stream connection ended.
     pub fn on_disconnect(&mut self, remote: &Remote, now: Time) {
+        self.on_peer_disconnect(remote, now);
         let Some(id) = self.remotes.get(remote).copied() else { return };
         match self.clients.get_mut(&id).filter(|c| c.previous == Some(*remote)) {
             Some(c) => {
@@ -761,11 +833,14 @@ impl Core {
             self.next_sweep = now + SWEEP_INTERVAL;
             self.sweep(now, unix);
         }
+        self.on_peer_timers(now);
+        self.on_search_timers(now);
         self.outgoing.pop_front().or_else(|| self.listener.poll(now))
     }
 
     pub fn next_wakeup(&self) -> Time {
-        self.listener.next_wakeup().unwrap_or(Time::MAX).min(self.next_sweep)
+        let others = [self.listener.next_wakeup(), self.searches.due, Some(self.peers_due)];
+        others.into_iter().flatten().fold(self.next_sweep, Time::min)
     }
 
     fn sweep(&mut self, now: Time, unix: UnixTime) {
@@ -787,6 +862,7 @@ impl Core {
         for id in self.clients.keys().copied().collect::<Vec<_>>() {
             self.detach_silent(id, now);
         }
+        self.sweep_searches(now);
         let registered: HashSet<_> = self.registrations.values().map(|r| r.node).collect();
         self.quotas.sweep(|node| registered.contains(node), now);
     }
@@ -796,7 +872,16 @@ impl Core {
         for id in self.clients.keys().copied().collect::<Vec<_>>() {
             self.remove(id, Some(close::SHUTTING_DOWN), now);
         }
+        self.leave_peers(now);
     }
+}
+
+/// Where a packet goes next.
+#[derive(Clone, Copy)]
+enum End {
+    Node(Remote),
+    /// Another relay, by its position.
+    Peer(usize, Remote),
 }
 
 fn refused(request: u32, reason: Refusal) -> FromRelay {

@@ -387,7 +387,6 @@ dependencies = [
  "if-addrs",
  "libc",
  "plymesh-proto",
- "rustls",
  "serde",
  "socket2",
  "tokio",

@@ -1,6 +1,7 @@
 //! Which way nodes use to their relay.
 
 use super::*;
+use crate::{Line, Tier};
 
 fn link(w: &World, node: usize) -> Option<Remote> {
     w.nodes[node].relays.values().next().unwrap().relay.link()
@@ -667,5 +668,109 @@ fn relays_that_start_later_are_used() {
         assert!(ends.iter().all(|e| relays_in_use(&w, *e) == 1), "{seed}");
         w.udp_direct = false;
         w.transfer(ends[0], ends[1], 1 << 20, |_, _| {});
+    }
+}
+
+// Relays that exchange packets
+
+/// The first node uses the first relay, and the second node the other one.
+fn at_two_relays(seed: u64, direct: bool) -> (World, [usize; 2]) {
+    let mut w = World::new(1, seed);
+    (w.udp_direct, w.peered) = (direct, true);
+    let relay = (w.second_addr(), vec![Access::Listed]);
+    let b = w.add(options(new_key(), vec![relay]));
+    w.run(SECOND);
+    (w, [0, b])
+}
+
+fn forwarded(w: &World, (node, id): (usize, ConnectionId)) -> Vec<bool> {
+    let paths = w.nodes[node].paths(id);
+    let relayed = paths.iter().filter(|p| relay_of_path(p).is_some());
+    relayed.map(|p| p.through_two_relays).collect()
+}
+
+#[test]
+fn nodes_at_different_relays_are_connected() {
+    for seed in 0..10 {
+        for direct in [false, true] {
+            let (mut w, [a, b]) = at_two_relays(seed, direct);
+            // Without knowing where the other node is.
+            let ends = connected(&mut w, a, b);
+            w.run(5 * SECOND);
+            for end in ends {
+                assert_eq!(is_direct(&w, end), direct);
+                assert_eq!(forwarded(&w, end), [true]);
+            }
+            w.transfer(ends[0], ends[1], 1 << 20, |_, _| {});
+        }
+    }
+}
+
+/// Also through the relay of this node if the address names another one.
+#[test]
+fn both_ways_to_a_node_at_another_relay_are_used() {
+    for seed in 0..10 {
+        let (mut w, [a, b]) = at_two_relays(seed, false);
+        let to = w.by_relay(b).with_relay(w.second_addr());
+        let id = w.connect(a, to.clone()).unwrap();
+        w.run(5 * SECOND);
+        let end = (a, id);
+        assert_eq!(relays_in_use(&w, end), 2);
+        assert_eq!(forwarded(&w, end).iter().filter(|f| **f).count(), 1);
+        // Both depend on the relay of the peer.
+        let t = w.nodes[a].traffic(id, w.now).unwrap().remove(0);
+        assert_eq!(t.protection, Some(crate::transport::Protection::Path));
+        w.relay_up = false;
+        w.run(60 * SECOND);
+        assert_eq!(forwarded(&w, end), [false]);
+
+        // The other relay lets only its own nodes in.
+        let (mut w, [a, b]) = at_two_relays(seed, false);
+        w.second.refuse = true;
+        let ends = connected(&mut w, a, b);
+        assert_eq!(forwarded(&w, ends[0]), [true]);
+        let (mut w, [a, b]) = at_two_relays(seed, false);
+        let to = w.by_relay(b).with_relay(w.second_addr());
+        w.second.refuse = true;
+        let id = w.connect(a, to.clone()).unwrap();
+        assert_eq!(forwarded(&w, (a, id)), [true]);
+        // Nobody waits if neither of them helps.
+        let (mut w, [a, _]) = at_two_relays(seed, false);
+        w.second.refuse = true;
+        let to: NodeAddr = new_key().node_id().into();
+        let started = w.now;
+        let refused = Err(ConnectError::RelayRefused(Refusal::NotAllowed));
+        assert_eq!(w.connect(a, to.clone().with_relay(w.second_addr())), refused);
+        assert!(w.now < started + SECOND);
+        // Not even if the last answer comes from its own relay.
+        let (mut w, [a, _]) = at_two_relays(seed, false);
+        (w.relay_up, w.second.refuse) = (false, true);
+        w.run(60 * SECOND);
+        let to = to.with_relay(w.second_addr());
+        w.nodes[a].connect(to.clone(), PROTOCOL, w.now).unwrap();
+        w.run(2 * SECOND);
+        let result = w.nodes[a].poll_connect(to.node, PROTOCOL, Waker::noop());
+        assert_eq!(result, None);
+        w.relay_up = true;
+        assert_eq!(w.connect(a, to), refused);
+    }
+}
+
+#[test]
+fn policies_can_name_the_relay_of_the_peer() {
+    for seed in 0..10 {
+        let (mut w, [a, b]) = at_two_relays(seed, true);
+        let ends = connected(&mut w, a, b);
+        w.run(5 * SECOND);
+        assert!(is_direct(&w, ends[0]));
+        for (exit, works) in [(w.second_addr().node, true), (w.relay_addr().node, false)] {
+            let policy = Policy::new()
+                .line("far", Line::any().exit_relay(exit))
+                .tiers([Tier::fastest(["far"]).or_wait()]);
+            w.nodes[a].set_policy(&policy, w.now).unwrap();
+            w.run(3 * SECOND);
+            let t = w.nodes[a].traffic(ends[0].1, w.now).unwrap().remove(0);
+            assert_eq!(t.lines_fail, !works);
+        }
     }
 }

@@ -5,14 +5,15 @@ use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::hmac;
 
 use crate::Error;
+use crate::identity::NodeId;
 use crate::wire::{Reader, Writer};
 
 /// Largest packet this protocol sends, chosen to fit an IPv6 link with the
 /// minimum MTU.
 pub const MAX_PACKET: usize = 1200;
-/// Largest datagram or frame: a packet with the header for a relay. Still fits in
-/// an IPv6 link with the minimum MTU, which leaves 1232 bytes.
-pub const MAX_DATAGRAM: usize = MAX_PACKET + RELAYED_HEADER;
+/// Largest datagram or frame, which is only used between relays. Still fits in an IPv6 link
+/// with the minimum MTU.
+pub const MAX_DATAGRAM: usize = 1232;
 const VERSION: u8 = 0;
 
 pub(crate) const COOKIE_LEN: usize = 20;
@@ -23,8 +24,6 @@ const NO_FRAGMENT: u8 = 255;
 /// Kind, session, generation, step, path and number.
 pub(crate) const DATA_HEADER: usize = 1 + 8 + 1 + 1 + 4 + 8;
 pub(crate) const TAG: usize = 16;
-/// Kind, destination and source.
-const RELAYED_HEADER: usize = 1 + 8 + 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -34,6 +33,7 @@ pub(crate) enum Kind {
     Data = 4,
     Reset = 5,
     Relayed = 6,
+    Forwarded = 7,
 }
 
 impl Kind {
@@ -46,6 +46,7 @@ impl Kind {
             Some(4) => Ok(Kind::Data),
             Some(5) => Ok(Kind::Reset),
             Some(6) => Ok(Kind::Relayed),
+            Some(7) => Ok(Kind::Forwarded),
             _ => Err(Error::Decode("unknown packet kind")),
         }
     }
@@ -211,9 +212,37 @@ fn reset_tag(token: &[u8; 16], path: u32, number: u64) -> [u8; 16] {
 }
 
 /// Where a relay delivers packets for one node within one network. Assigned by the
-/// relay, and only meaningful to it.
+/// relay. Begins with the [`RelayTag`] of that relay, and the rest is only meaningful to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RelayAddress(pub u64);
+
+impl RelayAddress {
+    pub fn new(relay: RelayTag, rest: [u8; 5]) -> Self {
+        let ([a, b, c], [d, e, f, g, h]) = (relay.0, rest);
+        Self(u64::from_be_bytes([a, b, c, d, e, f, g, h]))
+    }
+
+    /// The relay that has assigned it, unless that is an old version.
+    pub fn relay(&self) -> RelayTag {
+        let [a, b, c, ..] = self.0.to_be_bytes();
+        RelayTag([a, b, c])
+    }
+}
+
+/// The start of a relay's ID, which is enough to tell apart relays that know each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RelayTag(pub [u8; 3]);
+
+impl From<&NodeId> for RelayTag {
+    fn from(relay: &NodeId) -> Self {
+        let [a, b, c, ..] = *relay.as_bytes();
+        Self([a, b, c])
+    }
+}
+
+/// Tells relays to which nodes a packet may go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GroupTag(pub u64);
 
 /// A packet on its way through a relay, which passes it on unchanged.
 ///
@@ -254,5 +283,88 @@ impl<'a> Relayed<'a> {
             }
             _ => Err(Error::Decode("bad relayed length")),
         }
+    }
+}
+
+/// A [`Relayed`] packet on its way from one relay to another.
+///
+/// Like that, it has no protection of its own. The receiver checks that it comes from the
+/// network address of a relay that may send packets of this group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forwarded<'a> {
+    /// Relays between the receiver and the one that has assigned the destination.
+    pub route: Vec<RelayTag>,
+    /// To which both nodes belong.
+    pub group: GroupTag,
+    pub inner: Relayed<'a>,
+}
+
+impl<'a> Forwarded<'a> {
+    /// As many as fit into the largest datagram.
+    pub const MAX_ROUTE: usize = 2;
+
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let packet = self.inner.packet;
+        if self.route.len() > Self::MAX_ROUTE || packet.is_empty() || packet.len() > MAX_PACKET {
+            return Err(Error::TooLarge);
+        }
+        let w = Writer::new().u8(Kind::Forwarded.byte()).u8(self.route.len() as u8);
+        let w = self.route.iter().fold(w, |w, r| w.fixed(&r.0)).u64(self.group.0);
+        let w = w.u64(self.inner.destination.0).u64(self.inner.source.0);
+        Ok(w.fixed(packet).finish())
+    }
+
+    pub fn decode(datagram: &'a [u8]) -> Result<Self, Error> {
+        if Kind::of(datagram)? != Kind::Forwarded {
+            return Err(Error::Decode("not a forwarded packet"));
+        }
+        let mut r = Reader::new(&datagram[1..]);
+        let count = usize::from(r.u8()?);
+        if count > Self::MAX_ROUTE {
+            return Err(Error::Decode("route too long"));
+        }
+        let route = (0..count).map(|_| r.array().map(RelayTag)).collect::<Result<_, _>>()?;
+        let group = GroupTag(r.u64()?);
+        let (destination, source) = (RelayAddress(r.u64()?), RelayAddress(r.u64()?));
+        let packet = r.rest();
+        if !(1..=MAX_PACKET).contains(&packet.len()) {
+            return Err(Error::Decode("bad forwarded length"));
+        }
+        Ok(Self { route, group, inner: Relayed { destination, source, packet } })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_packets_survive_and_fit() {
+        let (destination, source) = (RelayAddress(0x0102030405060708), RelayAddress(9));
+        let packet = [7; MAX_PACKET];
+        for len in [1, MAX_PACKET] {
+            let inner = Relayed { destination, source, packet: &packet[..len] };
+            for count in 0..=Forwarded::MAX_ROUTE {
+                let route = vec![RelayTag([1, 2, 3]); count];
+                let f = Forwarded { route, group: GroupTag(4), inner };
+                let bytes = f.encode().unwrap();
+                assert_eq!(bytes.len(), 26 + 3 * count + len);
+                assert!(bytes.len() <= MAX_DATAGRAM);
+                assert_eq!(Forwarded::decode(&bytes), Ok(f));
+                assert!(Forwarded::decode(&bytes[..26 + 3 * count]).is_err());
+                assert!(Relayed::decode(&bytes).is_err());
+            }
+        }
+        let inner = Relayed { destination, source, packet: &packet };
+        let route = vec![RelayTag([0; 3]); 3];
+        assert!(Forwarded { route, group: GroupTag(0), inner }.encode().is_err());
+        assert!(Forwarded::decode(&[7, 3, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn addresses_tell_who_has_assigned_them() {
+        let relay = NodeId::from_bytes([0xab; 32]);
+        let a = RelayAddress::new((&relay).into(), [1, 2, 3, 4, 5]);
+        assert_eq!((a, a.relay()), (RelayAddress(0xababab0102030405), RelayTag([0xab; 3])));
     }
 }

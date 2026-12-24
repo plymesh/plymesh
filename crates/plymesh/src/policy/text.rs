@@ -37,6 +37,7 @@ struct LineText {
     via: Option<ViaText>,
     interface: Option<String>,
     relay: Option<String>,
+    exit_relay: Option<String>,
     peer_network: Option<String>,
     max_mbit: Option<f64>,
 }
@@ -86,7 +87,8 @@ impl Policy {
     /// `relays` are names for relays that the text may use instead of their IDs.
     ///
     /// ```
-    /// # use plymesh::Policy;
+    /// # use plymesh::{Policy, SecretKey};
+    /// # let hk = SecretKey::generate().unwrap().node_id();
     /// let policy = Policy::from_toml(
     ///     r#"
     ///     deny = ["mobile"]
@@ -98,6 +100,10 @@ impl Policy {
     ///     [line.mobile]
     ///     interface = "en5"
     ///     max_mbit = 20
+    ///
+    ///     [line.far]
+    ///     via = "relay"
+    ///     exit_relay = "hk"        # where the other node is
     ///
     ///     [line.office]
     ///     peer_network = "10.1.0.0/16"
@@ -121,7 +127,7 @@ impl Policy {
     ///     below = 0.7
     ///     after_ms = 2500
     ///     "#,
-    ///     &[],
+    ///     &[("hk", hk)],
     /// )?;
     /// # Ok::<_, plymesh::InvalidPolicy>(())
     /// ```
@@ -163,14 +169,19 @@ impl LineText {
             Some(ViaText::Tcp) => Via::Tcp,
             Some(ViaText::Relay) => Via::Relay,
         });
-        if let Some(name) = self.relay {
-            if !matches!(self.via, None | Some(ViaText::Relay)) {
-                return Err("a direct path has no relay".into());
-            }
+        let is_direct = !matches!(self.via, None | Some(ViaText::Relay));
+        if is_direct && (self.relay.is_some() || self.exit_relay.is_some()) {
+            return Err("a direct path has no relay".into());
+        }
+        let find = |name: String| {
             let known = relays.iter().find(|(n, _)| *n == name).map(|(_, id)| *id);
             let id = known.or_else(|| name.parse().ok());
-            line = Line::through(id.ok_or_else(|| format!("there is no relay {name:?}"))?);
+            id.ok_or_else(|| format!("there is no relay {name:?}"))
+        };
+        if let Some(name) = self.relay {
+            line = Line::through(find(name)?);
         }
+        line.exit_relay = self.exit_relay.map(find).transpose()?;
         if let Some(network) = self.peer_network {
             let error = || format!("{network:?} is no network like \"10.1.0.0/16\"");
             let (ip, len) = network.split_once('/').ok_or_else(error)?;
@@ -220,6 +231,9 @@ mod tests {
             max_mbit = 20
             [line.hk]
             relay = "hk"
+            [line.far]
+            via = "relay"
+            exit_relay = "hk"
             [line.other]
             via = "relay"
             relay = "{}"
@@ -251,6 +265,7 @@ mod tests {
         let expected = Policy::new()
             .deny(["mobile"])
             .step_down(0.5, Duration::from_secs(1))
+            .line("far", Line::relay().exit_relay(id(1)))
             .line("hk", Line::through(id(1)))
             .line("mobile", Line::any().interface("en5").max_mbit(20.0))
             .line("other", Line::through(id(2)))
@@ -278,6 +293,8 @@ mod tests {
         contains("[line.a]\nvia = \"quic\"", &["line 2", "`direct`, `udp`, `tcp`, `relay`"]);
         contains("[line.a]\nrelay = \"x\"", &["line \"a\": there is no relay \"x\""]);
         contains("[line.a]\nvia = \"tcp\"\nrelay = \"x\"", &["a direct path has no relay"]);
+        contains("[line.a]\nvia = \"udp\"\nexit_relay = \"x\"", &["a direct path has no"]);
+        contains("[line.a]\nexit_relay = \"x\"", &["line \"a\": there is no relay \"x\""]);
         contains("[line.a]\npeer_network = \"10.0.0.0\"", &["line \"a\": \"10.0.0.0\" is no"]);
         contains("[[traffic.all]]\nuse = [\"all\"]", &["missing field `mode`"]);
         let tier = "[[traffic.all]]\nmode = \"fastest\"\n";

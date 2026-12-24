@@ -82,6 +82,46 @@ docker compose run --rm relay token       # 生成访问令牌
 
 前两种和公开方式接入的节点可以互相访问；每个网络只能在内部互通。
 
+## 连接几个中继
+
+两个中继可以互通。接在其中一个上的节点，就能访问接在另一个上的节点。适合节点分布在几个地区时：每个节点只连接最近的中继，跨地区的数据走两个中继之间的线路。节点不需要改动配置，照常先尝试直连。
+
+双方的配置都要写上对方。至少一方能主动连接另一方，填写 `address`；另一方可以只填 `id`：
+
+```toml
+# 广州的中继
+[[network]]
+id = "pn1…"
+
+[[peer]]
+name = "hk"                                   # 用于日志和指标
+address = "pm1…@hk.example.com:443"           # 香港中继的 ID 和地址，几个地址用逗号分隔
+networks = ["pn1…"]                           # 互通的网络
+```
+
+```toml
+# 香港的中继
+[[network]]
+id = "pn1…"
+
+[[peer]]
+name = "gz"
+id = "pm1…"                                   # 广州中继的 ID，等待它来连接
+networks = ["pn1…"]
+rate_mbit = 50                                # 与它之间每个方向的速率，默认不限
+```
+
+- 只有**双方都列出**的网络互通。`access = true` 表示凭令牌、白名单或公开方式接入的节点也互通，默认不互通。
+- 一方没有列出时，另一方的日志会写明是哪个组。
+- 数据最多经过两个中继。有三个中继时，需要两两互通。
+- 中继之间先尝试 UDP，不通时改用 TCP 或 WebSocket，断开后自动重连。
+- 吊销名单在互通的中继之间自动同步，向其中一个上传即可。
+- 只与你信任的运营者互通。对方能看到这些网络中跨中继通信的 `NodeId` 和流量大小，并决定它自己的哪些节点能加入；它看不到内容，不能冒充你的节点，也不能访问没有列出的网络。中继之间的线路上能看到经过的包属于哪个网络。
+- **这不是备份。**一个中继停止时，接在它上面的节点仍会断开。需要备份时，请让节点同时连接两个中继。
+- `NodeId` 前 5 个字母（`pm1` 之后）几乎相同的两个中继不能互通，启动时会提示，重新生成其中一个的私钥即可。这很少见。
+
+从不支持互通的旧版本升级后，节点在中继上的地址会改变一次。节点会自动重新连接中继，但当时只能经过它通信的连接会中断，需要重新建立。
+
 ## 限速
 
 速率单位为 Mbit/s，`0` 表示不限。限制的是节点发给中继的数据；中继转发时还要发出同样多，因此中继所在线路的上行和下行各需要这么多带宽。
@@ -91,6 +131,7 @@ docker compose run --rm relay token       # 生成访问令牌
 | 整个中继合计 | `[limits] total_rate_mbit` | 不限 |
 | 令牌、白名单和公开方式接入的节点合计 | `[access] rate_mbit` | 不限 |
 | 一个网络合计 | `[[network]] rate_mbit` | 不限 |
+| 与另一个中继之间，每个方向 | `[[peer]] rate_mbit` | 不限 |
 | 每个节点 | `[limits] node_rate_mbit` | 100 |
 | 某个网络中的每个节点 | `[[network]] node_rate_mbit` | 同上一项 |
 | 用某个令牌接入的每个节点 | `tokens = [{ token = "…", rate_mbit = 4 }]` | 同 `[limits] node_rate_mbit` |
@@ -112,6 +153,7 @@ node_rate_mbit = 50
 - 单个节点的上限只取最具体的一项：指定的节点、令牌、网络、默认。各项合计上限同时有效。
 - 节点会得知自己的上限并据此控制发送，不会因为超速而丢包。合计上限由多个节点共用，达到时中继丢弃超出的包，节点自行降速。
 - 上限按 `NodeId` 计算，同时建立多个连接不会得到更多。但任何持有令牌的人都可以生成新的 `NodeId`，因此发给不完全信任的人的令牌，应同时设置 `[access] rate_mbit` 和 `max_nodes`。
+- 经过两个中继的数据，在两边都计入网络和整个中继的合计；单个节点的上限只在它自己的中继上计算。
 - 中继看不到内容，不能按用途限速。节点一方可以用[线路策略](../sdk/getting-started.md#同时使用几条路径)决定哪些数据走中继。
 
 ### 设多少
@@ -145,8 +187,11 @@ curl http://127.0.0.1:9750/metrics
 | 指标（前缀 `plymesh_relay_`） | 含义 |
 |---|---|
 | `forwarded_bytes_total`、`forwarded_packets_total` | 转发的数据，按组 |
-| `over_limit_bytes_total`、`over_limit_packets_total` | 因限速丢弃的数据，按组和达到的上限：`node` 单个节点，`group` 组合计，`relay` 整个中继 |
+| `over_limit_bytes_total`、`over_limit_packets_total` | 因限速丢弃的数据，按组和达到的上限：`node` 单个节点，`group` 组合计，`relay` 整个中继，`peer` 与另一个中继之间 |
 | `group_limit_bytes_per_second`、`limit_bytes_per_second` | 组和整个中继的合计上限，0 表示不限 |
+| `peer_up`、`peer_round_trip_seconds` | 与另一个中继是否连通、往返时间，按 `[[peer]]` 的名字 |
+| `peer_bytes_total`、`peer_packets_total` | 与另一个中继之间的数据，按名字和方向（`sent`、`received`）|
+| `peer_limit_bytes_per_second` | 与另一个中继之间每个方向的上限，0 表示不限 |
 | `nodes`、`max_nodes`、`sessions`、`max_sessions` | 在线的节点数和上限 |
 | `congested_packets_total` | 来不及发出而丢弃的包：`udp` 表示系统的发送缓冲区已满，`stream` 表示某个 TCP 节点接收过慢 |
 | `misdirected_packets_total` | 来自未注册者，或发往不在线节点的包。少量是正常的 |

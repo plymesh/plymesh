@@ -5,7 +5,8 @@ use crate::carrier::Framing;
 use crate::control::{Candidates, FromRelay, ToRelay};
 use crate::identity::{NodeId, SecretKey};
 use crate::membership::{Member, NetworkId, RevocationList, claimed_network};
-use crate::packet::{DataHeader, HandshakePacket, Relayed, Reset};
+use crate::packet::{DataHeader, Forwarded, HandshakePacket, Relayed, Reset};
+use crate::peering::Message;
 use crate::websocket::{self, Request, Side};
 
 /// Feeds `data` to every parser. Whatever they accept must have exactly one encoding,
@@ -22,6 +23,13 @@ pub fn parsers(data: &[u8]) {
     }
     if let Ok(r) = Relayed::decode(data) {
         assert_eq!(r.encode().unwrap(), data);
+    }
+    if let Ok(f) = Forwarded::decode(data) {
+        assert!(data.len() <= crate::MAX_DATAGRAM);
+        assert_eq!(f.encode().unwrap(), data);
+    }
+    if let Ok(Some(m)) = Message::decode(data) {
+        assert_eq!(m.encode().unwrap(), data);
     }
     // A signature cannot be guessed, but everything before it must hold up.
     if let Ok(network) = claimed_network(data) {

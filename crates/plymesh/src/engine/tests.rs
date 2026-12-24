@@ -163,10 +163,9 @@ struct FakeRelay {
     passes_on: bool,
     handshakes: usize,
     lookups: usize,
-}
-
-fn relay_address(node: &NodeId) -> RelayAddress {
-    RelayAddress(u64::from_be_bytes(node.as_bytes()[..8].try_into().unwrap()))
+    /// Nodes at the other relay, if they exchange packets, and packets for that one.
+    elsewhere: Vec<(NodeId, RelayAddress)>,
+    across: Vec<Vec<u8>>,
 }
 
 impl FakeRelay {
@@ -191,7 +190,26 @@ impl FakeRelay {
             passes_on: true,
             handshakes: 0,
             lookups: 0,
+            elsewhere: Vec::new(),
+            across: Vec::new(),
         }
+    }
+
+    /// Sends a packet to a node here or to the other relay.
+    fn pass_on(&mut self, to: RelayAddress, packet: &[u8]) {
+        match self.registered(to) {
+            Some(to) => self.outgoing.push_back((to, packet.to_vec())),
+            None => self.across.push(packet.to_vec()),
+        }
+    }
+
+    fn nodes(&self) -> Vec<(NodeId, RelayAddress)> {
+        self.clients.values().filter(|c| c.3).map(|c| (c.2, self.address(&c.2))).collect()
+    }
+
+    fn address(&self, node: &NodeId) -> RelayAddress {
+        let rest = node.as_bytes()[..5].try_into().unwrap();
+        RelayAddress::new((&self.key.node_id()).into(), rest)
     }
 
     fn registered(&self, address: RelayAddress) -> Option<Remote> {
@@ -199,21 +217,18 @@ impl FakeRelay {
             return self.clients.values().any(|c| c.0.local_id() == *id).then_some(*remote);
         }
         let mut all = self.clients.iter();
-        all.find(|(_, c)| c.3 && relay_address(&c.2) == address).map(|(r, _)| *r)
+        all.find(|(_, c)| c.3 && self.address(&c.2) == address).map(|(r, _)| *r)
     }
 
     fn receive(&mut self, from: Remote, packet: &[u8], now: Time) {
         if let Ok(r) = Relayed::decode(packet) {
-            let mut sender = self.clients.get(&from).filter(|c| c.3).map(|c| relay_address(&c.2));
+            let mut sender = self.clients.get(&from).filter(|c| c.3).map(|c| self.address(&c.2));
             let mut ways = self.ways.iter();
             if let Some((extra, (_, base, _))) = ways.find(|(_, w)| w.2 == from) {
                 sender = Some(if r.source == *extra { *extra } else { *base });
             }
-            if self.passes_on
-                && sender.or(self.previous.get(&from).copied()) == Some(r.source)
-                && let Some(to) = self.registered(r.destination)
-            {
-                self.outgoing.push_back((to, packet.to_vec()));
+            if self.passes_on && sender.or(self.previous.get(&from).copied()) == Some(r.source) {
+                self.pass_on(r.destination, packet);
             }
             return;
         }
@@ -231,7 +246,7 @@ impl FakeRelay {
                         // The node has moved.
                         let client = self.clients.remove(&home).unwrap();
                         if !home.is_udp() {
-                            self.previous.insert(home, relay_address(&client.2));
+                            self.previous.insert(home, self.address(&client.2));
                         }
                         self.clients.insert(from, client);
                     }
@@ -272,16 +287,16 @@ impl FakeRelay {
                     c.0.close(control::close::REPLACED);
                     self.outgoing.push_back((r, c.0.poll(c.1, now).unwrap().unwrap()));
                 }
-                let c = self.clients.get_mut(&from).unwrap();
-                c.3 = true;
-                let address = relay_address(&c.2);
+                self.clients.get_mut(&from).unwrap().3 = true;
+                let address = self.address(&peer);
                 let limit = self.limit;
                 FromRelay::Registered { request, address, observed, revocations: 0, limit }
             }
             ToRelay::Lookup { request, node, .. } => {
                 self.lookups += 1;
-                let address = relay_address(&node);
-                let address = self.registered(address).map(|_| address);
+                let address = self.address(&node);
+                let there = || self.elsewhere.iter().find(|(n, _)| *n == node).map(|(_, a)| *a);
+                let address = self.registered(address).map(|_| address).or_else(there);
                 FromRelay::Found { request, address }
             }
             ToRelay::Ping { nonce, .. } => FromRelay::Pong { nonce, observed },
@@ -303,7 +318,7 @@ impl FakeRelay {
             }
             ToRelay::Detach { way } => {
                 let c = &self.clients[&from];
-                let extra = RelayAddress(relay_address(&c.2).0.wrapping_add(way.into()));
+                let extra = RelayAddress(self.address(&c.2).0.wrapping_add(way.into()));
                 self.ways.remove(&extra);
                 return;
             }
@@ -342,6 +357,8 @@ struct World {
     relay_up: bool,
     second: FakeRelay,
     second_up: bool,
+    /// The two relays exchange packets.
+    peered: bool,
     queue: BTreeMap<(Time, u64), (usize, Remote, Vec<u8>)>,
     sequence: u64,
     /// Percent of datagrams.
@@ -437,6 +454,7 @@ impl World {
             relay_up: true,
             second: FakeRelay::new(new_key()),
             second_up: true,
+            peered: false,
             queue: BTreeMap::new(),
             sequence: 0,
             loss: 0,
@@ -786,6 +804,7 @@ impl World {
                 self.end_tcp(connection, Some(n));
             }
         }
+        self.connect_relays();
         while let Some((to, p)) = self.relay.poll(self.now) {
             self.send(RELAY, to, p);
         }
@@ -822,6 +841,23 @@ impl World {
                 self.nodes[to].receive(from, &packet, self.now);
             } else if self.relay_up {
                 self.relay.receive(from, &packet, self.now);
+            }
+        }
+    }
+
+    fn connect_relays(&mut self) {
+        let works = self.peered && self.relay_up && self.second_up;
+        let relays = [&mut self.relay, &mut self.second];
+        let packets = relays.map(|r| std::mem::take(&mut r.across));
+        let nodes = [&self.relay, &self.second].map(|r| if works { r.nodes() } else { vec![] });
+        [self.second.elsewhere, self.relay.elsewhere] = nodes;
+        let [to_second, to_first] = packets.map(|p| if works { p } else { Vec::new() });
+        for (relay, packets) in [(&mut self.relay, to_first), (&mut self.second, to_second)] {
+            for p in packets {
+                let to = Relayed::decode(&p).unwrap().destination;
+                if to.relay() == (&relay.key.node_id()).into() {
+                    relay.pass_on(to, &p);
+                }
             }
         }
     }

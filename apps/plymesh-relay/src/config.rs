@@ -12,7 +12,7 @@ use plymesh_proto::membership::NetworkId;
 use serde::Deserialize;
 use toml::Value;
 
-use crate::core::{GroupLimits, Settings, hash_token};
+use crate::core::{Group, GroupLimits, PeerSettings, Settings, hash_token};
 
 /// Where metrics are served by default. Only programs on the same computer can get them.
 pub const METRICS: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9750));
@@ -43,6 +43,8 @@ struct File {
     access: Access,
     #[serde(default, rename = "network")]
     networks: Vec<Network>,
+    #[serde(default, rename = "peer")]
+    peers: Vec<Peer>,
     #[serde(default)]
     limits: Limits,
     metrics: Option<Metrics>,
@@ -83,6 +85,66 @@ struct Network {
     #[serde(default)]
     rate_mbit: u64,
     node_rate_mbit: Option<u64>,
+}
+
+/// Another relay.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Peer {
+    name: String,
+    /// In the same form as for nodes, `<node ID>@<host>:<port>`.
+    address: Option<String>,
+    /// Instead, if the other relay connects.
+    id: Option<String>,
+    #[serde(default)]
+    networks: Vec<String>,
+    #[serde(default)]
+    access: bool,
+    #[serde(default)]
+    rate_mbit: u64,
+}
+
+const MAX_PEER_NAME: usize = 32;
+
+impl Peer {
+    fn read(&self, networks: &HashMap<NetworkId, GroupLimits>) -> Result<PeerSettings, String> {
+        let is_simple = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        if !(1..=MAX_PEER_NAME).contains(&self.name.len()) || !self.name.chars().all(is_simple) {
+            return Err(format!("the name needs 1 to {MAX_PEER_NAME} letters, digits or -_."));
+        }
+        let (id, hosts) = match (&self.address, &self.id) {
+            (Some(address), None) => {
+                let (id, hosts) = address.split_once('@').ok_or("the address needs an `@`")?;
+                (id, hosts.split(',').map(str::to_owned).collect())
+            }
+            (None, Some(id)) => (id.as_str(), Vec::new()),
+            _ => return Err("either address or id is needed".into()),
+        };
+        let node = id.parse().map_err(|_| format!("{id:?} is not a node ID"))?;
+        for host in &hosts {
+            let port = host.rsplit_once(':').filter(|(name, _)| !name.is_empty());
+            let is_valid = host.bytes().all(|b| b.is_ascii_graphic() && !b"@&?".contains(&b));
+            if port.is_none_or(|(_, port)| port.parse::<u16>().is_err()) || !is_valid {
+                return Err(format!("{host:?} is not a host name with a port"));
+            }
+        }
+        let mut groups = Vec::new();
+        for text in &self.networks {
+            let id = text.parse().map_err(|_| format!("{text:?} is not a network ID"))?;
+            if !networks.contains_key(&id) {
+                return Err(format!("{id} needs a [[network]] of its own, too"));
+            }
+            if !groups.contains(&Group::Network(id)) {
+                groups.push(Group::Network(id));
+            }
+        }
+        groups.extend(self.access.then_some(Group::Access));
+        if groups.is_empty() {
+            return Err("neither networks nor access is set, so nothing would be shared".into());
+        }
+        let (name, rate) = (self.name.clone(), rate(self.rate_mbit));
+        Ok(PeerSettings { name, node, hosts, groups, rate })
+    }
 }
 
 fn default_max_nodes() -> usize {
@@ -264,6 +326,18 @@ impl Config {
                 return invalid(format!("network: {id} is listed twice"));
             }
         }
+        let mut peers: Vec<PeerSettings> = Vec::new();
+        for (i, p) in file.peers.iter().enumerate() {
+            let error = |e| invalid(format!("peer {} ({:?}): {e}", i + 1, p.name));
+            let peer = match p.read(&networks) {
+                Ok(peer) => peer,
+                Err(e) => return error(e),
+            };
+            if peers.iter().any(|other| other.name == peer.name || other.node == peer.node) {
+                return error("there is another one with this name or ID".into());
+            }
+            peers.push(peer);
+        }
         Ok(Self {
             listen: file.listen,
             state_dir: file.state_dir,
@@ -281,6 +355,7 @@ impl Config {
                 node_rate: rate(file.limits.node_rate_mbit),
                 total_rate: rate(file.limits.total_rate_mbit),
                 sessions: file.limits.max_nodes,
+                peers,
             },
             metrics: file.metrics.map(|m| m.listen),
             log: file.log,
@@ -331,6 +406,15 @@ mod tests {
             id = '{other}'
             rate_mbit = 16
             node_rate_mbit = 0
+            [[peer]]
+            name = 'hk'
+            address = '{node}@hk.example.com:443,[::1]:9'
+            networks = ['{network}', '{other}', '{network}']
+            rate_mbit = 8
+            [[peer]]
+            name = 'sg'
+            id = '{fast}'
+            access = true
             [limits]
             max_nodes = 7
             total_rate_mbit = 80
@@ -357,6 +441,20 @@ mod tests {
         ];
         assert_eq!(s.networks, HashMap::from(networks));
         assert_eq!((s.sessions, s.node_rate, s.total_rate), (7, 0, 10_000_000));
+        let hosts = vec!["hk.example.com:443".into(), "[::1]:9".into()];
+        let groups = vec![Group::Network(network), Group::Network(other)];
+        let (hk, sg) = ("hk".into(), "sg".into());
+        let peers = [
+            PeerSettings { name: hk, node, hosts, groups, rate: 1_000_000 },
+            PeerSettings {
+                name: sg,
+                node: fast,
+                hosts: vec![],
+                groups: vec![Group::Access],
+                rate: 0,
+            },
+        ];
+        assert_eq!(s.peers, peers);
         assert_eq!(c.log, Log { filter: "info".into(), json: true });
         assert_eq!(c.tls, Some(Tls { certificate: "c.pem".into(), key: "k.pem".into() }));
     }
@@ -392,7 +490,11 @@ mod tests {
             nodes = ['{a}', {{ id = '{b}', rate_mbit = 50 }}]
             [[network]]
             id = '{network}'
-            node_rate_mbit = 100"
+            node_rate_mbit = 100
+            [[peer]]
+            name = 'hk'
+            address = '{a}@hk.example.com:443'
+            networks = ['{network}']"
         );
         let (all, expected) = (Config::parse(&all).unwrap(), Config::parse(&expected).unwrap());
         assert_eq!(all.settings, expected.settings);
@@ -402,6 +504,32 @@ mod tests {
     #[test]
     fn mistakes_are_reported() {
         let id = NetworkKey::generate().unwrap().id();
+        let peer = |name: &str, more: &str| {
+            let (id, key) = (id.to_string(), SecretKey::generate().unwrap().node_id());
+            let more = more.replace("NETWORK", &id).replace("KEY", &key.to_string());
+            format!("state_dir = 'x'\n[[network]]\nid = '{id}'\n[[peer]]\nname = '{name}'\n{more}")
+        };
+        let twice = peer("hk", "id = 'KEY'\naccess = true\n[[peer]]\nname = 'gz'\nid = 'KEY'");
+        for (text, expected) in [
+            (peer("h k", "id = 'KEY'\naccess = true"), "peer 1 (\"h k\"): the name needs"),
+            (peer("hk", "access = true"), "either address or id"),
+            (peer("hk", "id = 'KEY'\naddress = 'KEY@a:1'"), "either address or id"),
+            (peer("hk", "id = 'pm1x'\naccess = true"), "\"pm1x\" is not a node ID"),
+            (peer("hk", "address = 'KEY'"), "needs an `@`"),
+            (peer("hk", "address = 'KEY@a'"), "\"a\" is not a host name with a port"),
+            (peer("hk", "address = 'KEY@a:1,:2'"), "\":2\" is not a host name"),
+            (peer("hk", "id = 'KEY'"), "nothing would be shared"),
+            (peer("hk", "id = 'KEY'\nnetworks = ['pn1x']"), "\"pn1x\" is not a network ID"),
+            (twice + "\naccess = true", "peer 2 (\"gz\"): there is another one"),
+        ] {
+            let e = Config::parse(&text).unwrap_err().to_string();
+            assert!(e.contains(expected), "{text}: {e}");
+        }
+        let other = NetworkKey::generate().unwrap().id();
+        let unknown = peer("hk", &format!("id = 'KEY'\nnetworks = ['{other}']"));
+        let e = Config::parse(&unknown).unwrap_err().to_string();
+        assert!(e.contains("needs a [[network]] of its own"), "{e}");
+
         for (text, expected) in [
             ("", "state_dir"),
             ("state_dir = 'x'\nlisten = []", "listen needs"),

@@ -77,7 +77,7 @@ endpoint.close().await;
 
 连接建立后，对方的 `NodeId` 已经过验证。`connect` 最多等待 15 秒；对方不在线、不支持该协议和拒绝连接都表现为 `TimedOut`。
 
-对方所在的中继如果需要令牌或成员证明，本节点也要用 `relay(...)` 配置同一个中继。
+对方所在的中继如果需要令牌或成员证明，本节点也要用 `relay(...)` 配置同一个中继，或者配置一个与它[互通](../app/relay.md#连接几个中继)的中继。
 
 每对节点在每个应用协议上只有一个连接。双方同时发起时会合并成一个；已经连接时，`connect` 返回现有的连接。
 
@@ -226,6 +226,7 @@ fn apply(endpoint: &Endpoint, hk: NodeId) -> Result<(), InvalidPolicy> {
 - 所选线路都不通时，改用其他可用的路径。不希望这样时加上 `.or_wait()`，数据会等到线路恢复。
 - `Policy::deny(["relay"])` 绝不让应用数据经过这些线路。与中继的连接仍然保留，用于找到对方和打洞。
 - `Line::through` 指定的中继必须是本节点配置的，或写在对方地址中的，并且对方也在那里。
+- `Line::exit_relay` 指定对方所在的中继，它可以是与本节点的中继[互通](../app/relay.md#连接几个中继)的另一个。例如 `Line::relay().exit_relay(hk)` 表示经过中继，且对方接在 `hk` 上；`Line::through(gz).exit_relay(hk)` 再限定从 `gz` 进入。
 - `interface` 是本机的接口，`*` 代表任意字符。接口暂时不存在不算错误。对经过中继的线路，它是连接中继所用的接口；经 TCP 连接中继时不符合任何 `interface`。
 - `max_mbit` 限制本节点在这条线路上的发送速率，所有使用同一个策略的连接合计。
 - `Builder::policy` 设置初始策略，`Connection::set_policy` 只改变一个连接。
@@ -278,6 +279,10 @@ interface = "en0"
 [line.hk]
 relay = "hk"                # 中继的 NodeId，或调用时给出的名字
 max_mbit = 10
+
+[line.far]
+via = "relay"
+exit_relay = "hk"           # 对方所在的中继
 
 [line.vpn]
 peer_network = "100.64.0.0/10"
@@ -346,7 +351,7 @@ impl Lookup for Known {
 | `Congestion::Bbr`（默认） | 按实际送达的速度发送。线路丢包时仍然快，排队也少 |
 | `Congestion::Cubic` | 与多数 TCP 一样，一丢包就减速。丢包 1% 的线路上往往只有几 Mbit/s |
 
-`Connection::stats()` 返回往返时间、丢包等数据，`route()` 返回当前经过的中继或地址，`paths()` 返回所有可用的路径，其中 `max_mbit` 是中继允许本节点发送的速率。节点会自动按它控制发送，因此经中继的速度不会超过它。
+`Connection::stats()` 返回往返时间、丢包等数据，`route()` 返回当前经过的中继或地址，`paths()` 返回所有可用的路径，其中 `max_mbit` 是中继允许本节点发送的速率，节点会自动按它控制发送，因此经中继的速度不会超过它；`through_two_relays` 表示数据经过两个互通的中继，此时 `route` 是本节点的中继。
 
 ## 示例
 

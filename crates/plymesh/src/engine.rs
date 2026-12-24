@@ -116,6 +116,9 @@ pub struct PathInfo {
     /// Packets are sent here now. Others are kept in case this one fails.
     pub in_use: bool,
     pub round_trip_time: Duration,
+    /// The other node is connected to another relay than this one, and the two relays exchange
+    /// packets.
+    pub through_two_relays: bool,
     /// How many megabits per second the relay lets this node send, with all connections
     /// together. `None` if there is no limit, or the relay does not tell.
     pub max_mbit: Option<f64>,
@@ -605,7 +608,7 @@ impl Engine {
                     self.relay_nodes.set_limit(relay, local, limit);
                 }
                 Change::Observed => self.update_candidates(now),
-                Change::Refused => self.end_refused(now),
+                Change::Refused | Change::Missing => self.end_refused(now),
                 Change::Found { node, local, peer } => {
                     let route = Remote::Relayed { relay, local, peer };
                     for (key, p) in &mut self.peers {
@@ -1017,9 +1020,10 @@ impl Engine {
     fn seek_named(&mut self, id: ConnectionId, now: Time) {
         let Some(e) = self.connections.get_mut(&id) else { return };
         let has = |relay: u64| e.conn.remotes().any(|r| relay_of(&r) == Some(relay));
-        let named = e.conn.named_relays();
+        let (named, any) = (e.conn.named_relays(), e.conn.seeks_exit());
         let is_missing = |(i, h): &(&u64, &Home)| {
-            named.contains(&h.addr.node) && !h.relay.is_closed() && !has(**i)
+            let is_named = named.contains(&h.addr.node) || any && h.own;
+            is_named && !h.relay.is_closed() && !has(**i)
         };
         let missing: Vec<_> = self.relays.iter().filter(is_missing).map(|(i, _)| *i).collect();
         e.named.clone_from(&missing);
@@ -1062,6 +1066,7 @@ impl Engine {
                 interface: nic.map(|n| n.name.clone()),
                 in_use: p.in_use,
                 round_trip_time: p.round_trip_time,
+                through_two_relays: self.relay_nodes.is_forwarded(&p.remote),
                 max_mbit: self.relay_nodes.limit(&p.remote).map(|rate| rate * 8e-6),
                 sent_packets: p.sent_packets,
                 lost_packets: p.lost_packets,

@@ -31,7 +31,8 @@ fn network_id() {
 fn relay_addresses() {
     let key = SecretKey::from_secret_str(SECRET).unwrap();
     let node = NodeId::from_bytes([7; 32]);
-    assert_eq!(key.relay_address(b"ab", &node), RelayAddress(0xc9558e8670902d37));
+    let address = RelayAddress::new((&key.node_id()).into(), [0xc9, 0x55, 0x8e, 0x86, 0x70]);
+    assert_eq!(key.relay_address(b"ab", &node), address);
     assert_ne!(key.relay_address(b"ac", &node), key.relay_address(b"ab", &node));
 }
 

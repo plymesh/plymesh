@@ -15,17 +15,17 @@ use plymesh_proto::listener::Limits;
 use plymesh_proto::{MAX_DATAGRAM, Time};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{interval, sleep, sleep_until, timeout};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, default_listen};
-use crate::core::{Core, UnixTime};
+use crate::core::{Core, Target, Task, UnixTime};
 use crate::metrics::{self, Transport};
 use crate::state::StateDir;
-use crate::stream::Opener;
+use crate::stream::{self, Opened, Opener};
 
 /// Packets waiting for one TCP connection, about 150 kB.
 const WRITE_QUEUE: usize = 128;
@@ -33,6 +33,10 @@ const WRITE_QUEUE: usize = 128;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time without a session after which a connection ends.
 const UNUSED_TIMEOUT: Duration = Duration::from_secs(10);
+/// To another relay, including TLS.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// For each name of another relay.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Connections beyond the permitted number of registered nodes.
 const SPARE_CONNECTIONS: usize = 512;
 /// Connections from one IPv4 address or IPv6 /64.
@@ -47,6 +51,8 @@ enum Input {
     Connected(TcpStream, SocketAddr),
     Packet(u64, Vec<u8>),
     Disconnected(u64),
+    /// The addresses of another relay.
+    Resolved(usize, Vec<Target>),
 }
 
 struct Connection {
@@ -130,8 +136,10 @@ impl Server {
     pub fn new(config: &Config) -> io::Result<Self> {
         let state = StateDir::open(&config.state_dir)?;
         let key = Arc::new(state.key()?);
-        info!(node = %key.node_id(), "identity");
+        let node = key.node_id();
+        info!(%node, "identity");
         let settings = config.settings.clone();
+        settings.check(&node).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if !settings.public
             && settings.nodes.is_empty()
             && settings.tokens.is_empty()
@@ -292,28 +300,75 @@ impl Server {
                     self.core.on_disconnect(&c.remote, now);
                 }
             }
+            Input::Resolved(peer, targets) => self.core.on_resolved(peer, targets, now),
         }
     }
 
     fn on_connected(&mut self, stream: TcpStream, addr: SocketAddr, now: Time) {
-        let id = self.next_connection;
-        self.next_connection += 1;
-        let remote = Remote::Stream { addr, connection: id };
+        let remote = Remote::Stream { addr, connection: self.next_connection };
         let count = self.per_source.get(&remote.group()).copied().unwrap_or_default();
         if self.connections.len() >= self.max_connections || count >= MAX_PER_SOURCE {
             debug!(%addr, "too many connections");
             return;
         }
-        self.per_source.insert(remote.group(), count + 1);
         let _ = stream.set_nodelay(true);
+        let opener = self.opener.clone();
+        self.add_connection(addr, now, |mut queue| async move {
+            let opened = tokio::select! {
+                opened = opener.open(stream, addr) => opened,
+                // There can be no packets before it is open.
+                _ = queue.recv() => return None,
+            };
+            Some((opened, queue))
+        });
+    }
+
+    /// Runs a connection once it is open, which `open` waits for.
+    fn add_connection<F>(
+        &mut self,
+        addr: SocketAddr,
+        now: Time,
+        open: impl FnOnce(mpsc::Receiver<Vec<u8>>) -> F,
+    ) -> Remote
+    where
+        F: Future<Output = Option<(io::Result<Opened>, mpsc::Receiver<Vec<u8>>)>> + Send + 'static,
+    {
+        let id = self.next_connection;
+        self.next_connection += 1;
+        let remote = Remote::Stream { addr, connection: id };
+        *self.per_source.entry(remote.group()).or_default() += 1;
         let (writer, queue) = mpsc::channel(WRITE_QUEUE);
-        let (opener, input) = (self.opener.clone(), self.input.clone());
+        let (opening, input) = (open(queue), self.input.clone());
         self.streams.spawn(async move {
-            serve(id, opener, stream, addr, queue, input.clone()).await;
+            match opening.await {
+                Some((Ok(opened), queue)) => serve(id, opened, queue, input.clone()).await,
+                Some((Err(error), _)) => debug!(%addr, %error, "opening a connection failed"),
+                None => {}
+            }
             let _ = input.send(Input::Disconnected(id)).await;
         });
-        let unused_since = Some(now);
-        self.connections.insert(id, Connection { remote, writer, unused_since });
+        self.connections.insert(id, Connection { remote, writer, unused_since: Some(now) });
+        remote
+    }
+
+    /// Does what the core needs for connecting to other relays.
+    fn start(&mut self, task: Task, now: Time) {
+        match task {
+            Task::Resolve { peer, hosts } => {
+                let input = self.input.clone();
+                self.streams.spawn(async move {
+                    let targets = resolve(hosts).await;
+                    let _ = input.send(Input::Resolved(peer, targets)).await;
+                });
+            }
+            Task::Connect { peer, target, websocket } => {
+                let remote = self.add_connection(target.addr, now, |queue| async move {
+                    let opened = timeout(CONNECT_TIMEOUT, stream::connect(target, websocket)).await;
+                    Some((opened.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())), queue))
+                });
+                self.core.on_connecting(peer, remote, now);
+            }
+        }
     }
 
     fn disconnect(&mut self, id: u64) -> Option<Connection> {
@@ -345,6 +400,18 @@ impl Server {
 
     fn send_all(&mut self) {
         let now = self.now();
+        self.send_packets(now);
+        let mut has_tasks = false;
+        while let Some(task) = self.core.next_task() {
+            self.start(task, now);
+            has_tasks = true;
+        }
+        if has_tasks {
+            self.send_packets(now);
+        }
+    }
+
+    fn send_packets(&mut self, now: Time) {
         while let Some((remote, packet)) = self.core.poll(now, unix_time()) {
             match remote {
                 Remote::Udp(to) => {
@@ -398,25 +465,27 @@ async fn accept(listener: TcpListener, input: mpsc::Sender<Input>) {
     }
 }
 
+async fn resolve(hosts: Vec<String>) -> Vec<Target> {
+    let mut targets = Vec::new();
+    for host in hosts {
+        match timeout(RESOLVE_TIMEOUT, lookup_host(&host)).await {
+            Ok(Ok(addrs)) => targets.extend(addrs.map(|addr| Target { host: host.clone(), addr })),
+            Ok(Err(error)) => debug!(%host, %error, "resolving the name of a relay failed"),
+            Err(_) => debug!(%host, "resolving the name of a relay took too long"),
+        }
+    }
+    targets
+}
+
 /// Runs a connection until it ends or its queue is closed.
 async fn serve(
     id: u64,
-    opener: Opener,
-    stream: TcpStream,
-    addr: SocketAddr,
+    opened: Opened,
     mut queue: mpsc::Receiver<Vec<u8>>,
     input: mpsc::Sender<Input>,
 ) {
-    let opened = tokio::select! {
-        opened = opener.open(stream, addr) => opened,
-        // There can be no packets before it is open.
-        _ = queue.recv() => return,
-    };
-    let (mut writer, framing, reading) = match opened {
-        Ok(o) => (o.writer, o.framing, read(id, o.reader, o.framing, o.received, input)),
-        Err(error) => return debug!(%addr, %error, "opening a connection failed"),
-    };
-    let mut reading = tokio::spawn(reading);
+    let Opened { reader, mut writer, framing, received } = opened;
+    let mut reading = tokio::spawn(read(id, reader, framing, received, input));
     let mut packets = Vec::with_capacity(BATCH);
     loop {
         tokio::select! {

@@ -9,6 +9,7 @@ use std::{env, fs, process, thread};
 use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_relay::config::Config;
 use plymesh_relay::server::Server;
+use plymesh_relay::state::StateDir;
 use tokio::sync::oneshot;
 
 use crate::common::TOKEN;
@@ -60,6 +61,11 @@ pub struct Relay {
 }
 
 impl Relay {
+    /// The ID that the relay in this directory will have.
+    pub fn id_in(dir: &TempDir) -> NodeId {
+        StateDir::open(&dir.0.join("state")).unwrap().key().unwrap().node_id()
+    }
+
     pub fn start(dir: &TempDir, more: &str) -> Self {
         Self::start_at(dir, ANY_PORT, more)
     }

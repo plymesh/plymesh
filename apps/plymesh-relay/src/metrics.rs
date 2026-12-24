@@ -27,6 +27,8 @@ pub struct Transport {
     pub congested: [u64; 2],
 }
 
+type Part = (&'static str, fn(&Count) -> u64);
+
 struct Page(String);
 
 impl Page {
@@ -91,7 +93,6 @@ pub fn render(core: &Core, transport: &Transport) -> String {
     for (group, limits, ..) in &groups {
         p.value("group_limit_bytes_per_second", &[("group", group)], limits.rate);
     }
-    type Part = (&'static str, fn(&Count) -> u64);
     let parts: [Part; 2] = [("packets", |c| c.packets), ("bytes", |c| c.bytes)];
     for (unit, of) in parts {
         let name = format!("forwarded_{unit}_total");
@@ -104,12 +105,50 @@ pub fn render(core: &Core, transport: &Transport) -> String {
         let name = format!("over_limit_{unit}_total");
         p.describe(&name, "counter", "Dropped because this limit was reached.");
         for (group, _, _, usage) in &groups {
-            for (limit, count) in ["node", "group", "relay"].iter().zip(&usage.over_limit) {
+            for (limit, count) in ["node", "group", "relay", "peer"].iter().zip(&usage.over_limit) {
                 p.value(&name, &[("group", group), ("limit", limit)], of(count));
             }
         }
     }
+    peers(core, p);
     page.0
+}
+
+/// Connections to other relays.
+fn peers(core: &Core, p: &mut Page) {
+    let peers: Vec<_> = core.peers().collect();
+    if peers.is_empty() {
+        return;
+    }
+    p.describe("peer_up", "gauge", "Whether this relay is connected to the other one.");
+    for peer in &peers {
+        p.value("peer_up", &[("peer", &peer.name)], u8::from(peer.remote.is_some()));
+    }
+    let help = "Time for an answer from the other relay.";
+    p.describe("peer_round_trip_seconds", "gauge", help);
+    for peer in &peers {
+        if let Some(time) = peer.round_trip_time {
+            p.value("peer_round_trip_seconds", &[("peer", &peer.name)], time.as_secs_f64());
+        }
+    }
+    let help = "What may be exchanged in each direction, or 0 for no limit.";
+    p.describe("peer_limit_bytes_per_second", "gauge", help);
+    for peer in &peers {
+        p.value("peer_limit_bytes_per_second", &[("peer", &peer.name)], peer.rate);
+    }
+    let parts: [Part; 2] = [("packets", |c| c.packets), ("bytes", |c| c.bytes)];
+    for (unit, of) in parts {
+        let name = format!("peer_{unit}_total");
+        p.describe(&name, "counter", "Exchanged with the other relay.");
+        for peer in &peers {
+            for (direction, count) in [("sent", peer.usage.sent), ("received", peer.usage.received)]
+            {
+                let labels: [(&str, &dyn Display); 2] =
+                    [("peer", &peer.name), ("direction", &direction)];
+                p.value(&name, &labels, of(&count));
+            }
+        }
+    }
 }
 
 /// Answers requests with what comes back for each question.

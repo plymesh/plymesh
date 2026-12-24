@@ -234,7 +234,7 @@ pub fn padding_for(packet: usize) -> usize {
     packet.min(MAX_PACKET).saturating_sub(EMPTY)
 }
 
-fn read_padding(r: &mut Reader<'_>) -> Result<usize, Error> {
+pub(crate) fn read_padding(r: &mut Reader<'_>) -> Result<usize, Error> {
     let padding = r.rest();
     match padding.iter().all(|b| *b == 0) {
         true => Ok(padding.len()),
@@ -259,7 +259,7 @@ impl ToRelay {
                 w.u8(LOOKUP).u32(*request).u64(from.0).fixed(node.as_bytes())
             }
             ToRelay::Upload { request, document, index, count, data } => {
-                check_part(*index, *count, data.len())?;
+                check_part(*index, *count, data.len(), PART_SIZE)?;
                 let w = w.u8(UPLOAD).u32(*request).u8(*document as u8);
                 w.u8(*index).u8(*count).fixed(data)
             }
@@ -295,7 +295,7 @@ impl ToRelay {
             UPLOAD => {
                 let (request, document) = (r.u32()?, r.u8()?);
                 let (index, count, data) = (r.u8()?, r.u8()?, r.rest());
-                check_part(index, count, data.len())?;
+                check_part(index, count, data.len(), PART_SIZE)?;
                 let document = match document {
                     1 => Document::Certificate,
                     2 => Document::RevocationList,
@@ -317,10 +317,10 @@ impl ToRelay {
 }
 
 /// Every part but the last must be full, so that a document has only one division.
-fn check_part(index: u8, count: u8, len: usize) -> Result<(), Error> {
+pub(crate) fn check_part(index: u8, count: u8, len: usize, full: usize) -> Result<(), Error> {
     let len_ok = match u16::from(index) + 1 == u16::from(count) {
-        true => (1..=PART_SIZE).contains(&len),
-        false => len == PART_SIZE,
+        true => (1..=full).contains(&len),
+        false => len == full,
     };
     if index < count && usize::from(count) <= MAX_PARTS && len_ok {
         Ok(())
@@ -450,7 +450,7 @@ impl FromRelay {
     }
 }
 
-fn read_flag(r: &mut Reader<'_>) -> Result<bool, Error> {
+pub(crate) fn read_flag(r: &mut Reader<'_>) -> Result<bool, Error> {
     match r.u8()? {
         0 => Ok(false),
         1 => Ok(true),

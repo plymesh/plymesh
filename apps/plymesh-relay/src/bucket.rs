@@ -22,6 +22,13 @@ impl Bucket {
         Self::new(rate, (rate / 4.0).max(MIN_BURST), now)
     }
 
+    /// The same for bytes that have already passed such a limit elsewhere. Those that arrive
+    /// a little closer together must not count twice.
+    pub fn bytes_received(per_second: u64, now: Time) -> Self {
+        let sent = Self::bytes(per_second, now);
+        Self::new(sent.rate, 2.0 * sent.burst, now)
+    }
+
     pub fn new(rate: f64, burst: f64, now: Time) -> Self {
         Self { rate, burst, tokens: burst, updated: now }
     }

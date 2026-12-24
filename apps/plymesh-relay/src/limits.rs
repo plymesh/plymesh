@@ -18,6 +18,17 @@ pub enum Reached {
     Node,
     Group,
     Relay,
+    /// Of the connection to another relay.
+    Peer,
+}
+
+/// Which limits apply to a packet, in addition to that of the relay.
+pub struct Packet<'a> {
+    /// The sender and whether its limit is shared, unless it is connected to another relay.
+    pub node: Option<(&'a NodeId, bool)>,
+    pub group: (&'a Group, &'a mut Bucket),
+    /// Of the connection to another relay.
+    pub peer: Option<&'a mut Bucket>,
 }
 
 struct Quota {
@@ -68,28 +79,35 @@ impl Quotas {
         bucket.set_rate(limit.rate, now);
     }
 
-    /// Takes from the limits of the node, its group and the relay, or from none of them if
-    /// one was reached.
+    /// Takes from all limits, or from none of them if one was reached.
     pub fn take(
         &mut self,
-        node: &NodeId,
-        group: (&Group, &mut Bucket),
-        is_shared: bool,
+        Packet { node, group, peer }: Packet<'_>,
         len: usize,
         now: Time,
     ) -> Result<(), Reached> {
-        let quota = self.nodes.get_mut(node).ok_or(Reached::Node)?;
-        let own = match is_shared {
-            true => &mut quota.shared,
-            false => quota.own.get_mut(group.0).ok_or(Reached::Node)?,
+        let own = match node {
+            Some((node, is_shared)) => {
+                let quota = self.nodes.get_mut(node).ok_or(Reached::Node)?;
+                Some(match is_shared {
+                    true => &mut quota.shared,
+                    false => quota.own.get_mut(group.0).ok_or(Reached::Node)?,
+                })
+            }
+            None => None,
         };
-        let mut all =
-            [(own, Reached::Node), (group.1, Reached::Group), (&mut self.relay, Reached::Relay)];
-        let reached = all.iter_mut().find_map(|(b, reached)| (!b.has(len, now)).then_some(reached));
-        if let Some(reached) = reached {
-            return Err(*reached);
+        let mut all = [
+            (own, Reached::Node),
+            (Some(group.1), Reached::Group),
+            (Some(&mut self.relay), Reached::Relay),
+            (peer, Reached::Peer),
+        ];
+        for (bucket, reached) in &mut all {
+            if bucket.as_mut().is_some_and(|b| !b.has(len, now)) {
+                return Err(*reached);
+            }
         }
-        for (bucket, _) in &mut all {
+        for bucket in all.into_iter().filter_map(|(b, _)| b) {
             bucket.take(len, now);
         }
         Ok(())

@@ -217,6 +217,12 @@ impl Connection {
         &self.selection.rules.named
     }
 
+    /// Whether the policy wants the peer to be found at another relay than the one of this
+    /// node, and does not say how to get there.
+    pub fn seeks_exit(&self) -> bool {
+        self.selection.rules.seeks_exit
+    }
+
     pub(super) fn lines_of(&self, remote: &Remote) -> LineSet {
         let mut known = self.selection.known.borrow_mut();
         if let Some(lines) = known.get(remote) {
