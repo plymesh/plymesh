@@ -12,7 +12,7 @@ use plymesh_proto::identity::NodeId;
 use crate::bucket::Bucket;
 use crate::core::{Group, Settings};
 
-/// Whose limit was reached.
+/// Whose limit was reached, in the order of [`Usage::over_limit`](crate::core::Usage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reached {
     Node,

@@ -21,7 +21,7 @@ use plymesh_proto::membership::{CLOCK_SKEW, NetworkKey, RevocationList};
 use plymesh_proto::session::Event;
 use plymesh_proto::{MAX_PACKET, RelayAddress, Relayed, Time};
 use plymesh_relay::core::{
-    Core, GroupLimits, IDLE_TIMEOUT, REGISTER_TIMEOUT, Settings, hash_token,
+    Core, Group, GroupLimits, IDLE_TIMEOUT, REGISTER_TIMEOUT, Settings, Usage, hash_token,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -1094,6 +1094,40 @@ fn a_network_at_its_limit_does_not_affect_others() {
     assert!((900_000..1_300_000).contains(&limited), "{limited}");
     assert!(!net.passes((b, at_b), (a, at_a)), "shared by the network");
     assert_eq!(throughput(&mut net, (c, at_c), (d, at_d)), 10_000_000);
+}
+
+/// Every packet is counted once, for the group and the limit that it belongs to.
+#[test]
+fn usage_is_counted() {
+    let red = network();
+    for (reached, [node, group, relay]) in
+        [[1_000_000, 0, 0], [0, 1_000_000, 0], [0, 0, 1_000_000]].into_iter().enumerate()
+    {
+        let mut s = with_networks(&[&red]);
+        s.networks.insert(red.id(), GroupLimits { rate: group, ..UNLIMITED });
+        let mut net = Net::new(Settings { node_rate: node, total_rate: relay, ..s });
+        let [a, b, c] = [1, 2, 3].map(|n| net.connect(udp(n)));
+        let (at_a, at_b, at_c) = (net.admitted(a, &red), net.admitted(b, &red), net.token(c));
+        let arrived = throughput(&mut net, (a, at_a), (b, at_b)) as u64;
+        assert_eq!(net.relay.misdirected(), 0);
+        assert!(!net.passes((c, at_c), (b, at_b)));
+        assert_eq!(net.relay.misdirected(), 1);
+        for (group, _, nodes, usage) in net.relay.usage() {
+            if group == Group::Access {
+                assert_eq!((nodes, usage), (1, Usage::default()));
+                continue;
+            }
+            assert_eq!((group, nodes), (Group::Network(red.id()), 2));
+            let overhead = Relayed::OVERHEAD as u64;
+            assert_eq!(usage.forwarded.bytes, arrived + usage.forwarded.packets * overhead);
+            for (i, dropped) in usage.over_limit.iter().enumerate() {
+                assert_eq!(dropped.packets > 0, i == reached, "{usage:?}");
+            }
+            let dropped = usage.over_limit[reached];
+            assert_eq!(usage.forwarded.packets + dropped.packets, 10_000);
+            assert_eq!(usage.forwarded.bytes + dropped.bytes, 10_000 * (1000 + overhead));
+        }
+    }
 }
 
 #[test]

@@ -114,6 +114,49 @@ node_rate_mbit = 50
 - 上限按 `NodeId` 计算，同时建立多个连接不会得到更多。但任何持有令牌的人都可以生成新的 `NodeId`，因此发给不完全信任的人的令牌，应同时设置 `[access] rate_mbit` 和 `max_nodes`。
 - 中继看不到内容，不能按用途限速。节点一方可以用[线路策略](../sdk/getting-started.md#同时使用几条路径)决定哪些数据走中继。
 
+### 设多少
+
+节点默认这样使用中继，由节点的[线路策略](../sdk/getting-started.md#同时使用几条路径)决定：
+
+| 情况 | 经过中继的流量 |
+|---|---|
+| 两个节点已直连，没有传输数据 | 每个连接每分钟几个小包 |
+| 已直连，数据较少，例如远程桌面、SSH | **直连之外再经中继发送一份**，每个连接每个方向最多约 2 Mbit/s。节点有两个网络接口都能直连时，通常不经过中继 |
+| 已直连，大量传输 | 大流量不经过中继 |
+| 不能直连 | 全部数据。节点同时连接两个中继时，小流量两边各一份 |
+
+- 允许使用中继的节点越多，越应设置 `total_rate_mbit`，使它低于线路带宽或按流量计费时能接受的数值。例如平均 10 Mbit/s 跑满一个月约为 3.2 TB，中继的流入和流出各这么多。
+- 限速低时影响不大：直连的大流量不受限制；双发的一份被丢弃时，直连的一份照常到达。但不能直连的节点，全部数据都受此限制。
+- 只想让中继用于打洞和备用时，在节点上关闭双发，见[同时使用几条路径](../sdk/getting-started.md#同时使用几条路径)。
+
+## 监控
+
+默认关闭。在配置中加上 `[metrics]` 后，中继在 `http://127.0.0.1:9750/metrics` 以 Prometheus 文本格式提供指标，只有本机的程序能访问：
+
+```toml
+[metrics]
+# listen = "127.0.0.1:9750"
+```
+
+```sh
+curl http://127.0.0.1:9750/metrics
+```
+
+| 指标（前缀 `plymesh_relay_`） | 含义 |
+|---|---|
+| `forwarded_bytes_total`、`forwarded_packets_total` | 转发的数据，按组 |
+| `over_limit_bytes_total`、`over_limit_packets_total` | 因限速丢弃的数据，按组和达到的上限：`node` 单个节点，`group` 组合计，`relay` 整个中继 |
+| `group_limit_bytes_per_second`、`limit_bytes_per_second` | 组和整个中继的合计上限，0 表示不限 |
+| `nodes`、`max_nodes`、`sessions`、`max_sessions` | 在线的节点数和上限 |
+| `congested_packets_total` | 来不及发出而丢弃的包：`udp` 表示系统的发送缓冲区已满，`stream` 表示某个 TCP 节点接收过慢 |
+| `misdirected_packets_total` | 来自未注册者，或发往不在线节点的包。少量是正常的 |
+| `stream_connections` | TCP 和 WebSocket 连接数 |
+
+- 组 `access` 是凭令牌、白名单或公开方式接入的节点，其他组用网络 ID 表示。指标中没有节点的 `NodeId` 和地址。
+- 当前用了多少配额：`sum(rate(plymesh_relay_forwarded_bytes_total[1m])) / plymesh_relay_limit_bytes_per_second`。
+- 没有密码，也不加密。把 `listen` 改为其他地址时，请用防火墙只允许监控服务器访问。
+- 使用 Docker 时，`compose.yaml` 采用主机网络，因此在主机上访问同一地址即可。
+
 ## 状态目录
 
 `state_dir` 中有：

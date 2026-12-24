@@ -16,13 +16,14 @@ use plymesh_proto::{MAX_DATAGRAM, Time};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{interval, sleep, sleep_until, timeout};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, default_listen};
 use crate::core::{Core, UnixTime};
+use crate::metrics::{self, Transport};
 use crate::state::StateDir;
 use crate::stream::Opener;
 
@@ -69,6 +70,9 @@ pub struct Server {
     streams: JoinSet<()>,
     input: mpsc::Sender<Input>,
     inputs: mpsc::Receiver<Input>,
+    metrics: Option<TcpListener>,
+    /// Packets for UDP and streams that were dropped.
+    congested: [u64; 2],
     start: Instant,
 }
 
@@ -105,6 +109,17 @@ fn bind_once(addr: SocketAddr) -> io::Result<(UdpSocket, TcpListener)> {
     let _ = udp.set_send_buffer_size(SOCKET_BUFFER);
     udp.bind(&addr.into())?;
     Ok((UdpSocket::from_std(udp.into())?, tcp))
+}
+
+fn listen_for_metrics(addr: SocketAddr) -> io::Result<TcpListener> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    info!(address = %addr, "serving metrics");
+    if !addr.ip().is_loopback() {
+        warn!("other computers may read the metrics");
+    }
+    TcpListener::from_std(listener)
 }
 
 fn unix_time() -> UnixTime {
@@ -158,6 +173,7 @@ impl Server {
         for (udp, _) in &sockets {
             info!(address = %udp.local_addr()?, "listening on UDP and TCP");
         }
+        let metrics = config.metrics.map(|a| listen_for_metrics(a).map_err(|e| named(&a, e)));
         let (udp, listeners) = sockets.into_iter().unzip();
         let (input, inputs) = mpsc::channel(1024);
         Ok(Self {
@@ -173,12 +189,19 @@ impl Server {
             streams: JoinSet::new(),
             input,
             inputs,
+            metrics: metrics.transpose()?,
+            congested: [0; 2],
             start: Instant::now(),
         })
     }
 
     pub fn local_addrs(&self) -> io::Result<Vec<SocketAddr>> {
         self.udp.iter().map(UdpSocket::local_addr).collect()
+    }
+
+    /// Where metrics are served, if at all.
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics.as_ref()?.local_addr().ok()
     }
 
     fn now(&self) -> Time {
@@ -190,6 +213,10 @@ impl Server {
         let mut accepting = JoinSet::new();
         for listener in std::mem::take(&mut self.listeners) {
             accepting.spawn(accept(listener, self.input.clone()));
+        }
+        let (questions, mut asked) = mpsc::channel::<oneshot::Sender<String>>(1);
+        if let Some(listener) = self.metrics.take() {
+            accepting.spawn(metrics::serve(listener, questions));
         }
         let mut cleanup = interval(Duration::from_secs(1));
         let mut shutdown = std::pin::pin!(shutdown);
@@ -208,6 +235,11 @@ impl Server {
                 () = readable(self.udp.first()) => self.receive(0).await,
                 () = readable(self.udp.get(1)) => self.receive(1).await,
                 Some(_) = self.streams.join_next() => {}
+                Some(question) = asked.recv() => {
+                    let connections = self.connections.len();
+                    let transport = Transport { connections, congested: self.congested };
+                    let _ = question.send(metrics::render(&self.core, &transport));
+                }
                 _ = cleanup.tick() => self.close_unused(),
                 () = sleep_until(wakeup) => {}
             }
@@ -320,12 +352,12 @@ impl Server {
                         |s: &&UdpSocket| s.local_addr().is_ok_and(|a| a.is_ipv4() == to.is_ipv4());
                     if let Some(s) = self.udp.iter().find(same_family) {
                         // Dropped if the buffer is full.
-                        let _ = s.try_send_to(&packet, to);
+                        self.congested[0] += u64::from(s.try_send_to(&packet, to).is_err());
                     }
                 }
                 Remote::Stream { connection, .. } => {
                     if let Some(c) = self.connections.get(&connection) {
-                        let _ = c.writer.try_send(packet);
+                        self.congested[1] += u64::from(c.writer.try_send(packet).is_err());
                     }
                 }
                 // Nodes behind other relays are not known here, and there is one socket for

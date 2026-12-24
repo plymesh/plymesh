@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::{fmt, fs, io};
 
@@ -14,6 +14,8 @@ use toml::Value;
 
 use crate::core::{GroupLimits, Settings, hash_token};
 
+/// Where metrics are served by default. Only programs on the same computer can get them.
+pub const METRICS: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9750));
 /// The one of HTTPS, because some networks let nothing else through.
 pub const DEFAULT_PORT: u16 = 443;
 /// Shorter tokens could be guessed.
@@ -43,6 +45,7 @@ struct File {
     networks: Vec<Network>,
     #[serde(default)]
     limits: Limits,
+    metrics: Option<Metrics>,
     #[serde(default)]
     log: Log,
 }
@@ -100,6 +103,18 @@ impl Default for Limits {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Metrics {
+    listen: SocketAddr,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self { listen: METRICS }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Log {
@@ -122,6 +137,8 @@ pub struct Config {
     /// `None` generates a certificate, which is good enough for nodes.
     pub tls: Option<Tls>,
     pub settings: Settings,
+    /// Where to serve metrics, if at all.
+    pub metrics: Option<SocketAddr>,
     pub log: Log,
 }
 
@@ -265,6 +282,7 @@ impl Config {
                 total_rate: rate(file.limits.total_rate_mbit),
                 sessions: file.limits.max_nodes,
             },
+            metrics: file.metrics.map(|m| m.listen),
             log: file.log,
         })
     }
@@ -284,7 +302,7 @@ mod tests {
         let c = Config::parse("state_dir = 'x'").unwrap();
         let s = &c.settings;
         assert!(!s.public && s.nodes.is_empty() && s.tokens.is_empty() && s.networks.is_empty());
-        assert_eq!((c.listen, c.tls), (None, None));
+        assert_eq!((c.listen, c.tls, c.metrics), (None, None, None));
     }
 
     #[test]
@@ -317,10 +335,15 @@ mod tests {
             max_nodes = 7
             total_rate_mbit = 80
             node_rate_mbit = 0
+            [metrics]
+            listen = '[::1]:3'
             [log]
             json = true"
         ))
         .unwrap();
+        assert_eq!(c.metrics, Some("[::1]:3".parse().unwrap()));
+        let usual = Config::parse("state_dir = 'x'\n[metrics]").unwrap();
+        assert_eq!(usual.metrics, Some(METRICS));
         let s = c.settings;
         assert_eq!(c.listen.unwrap().len(), 2);
         let nodes = [(node, None), (fast, Some(25_000_000)), (free, None)];

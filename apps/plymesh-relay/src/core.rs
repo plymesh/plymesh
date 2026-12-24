@@ -115,9 +115,32 @@ impl fmt::Display for Group {
     }
 }
 
+/// Packets that carry data between nodes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Count {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+impl Count {
+    fn add(&mut self, bytes: usize) {
+        self.packets += 1;
+        self.bytes += bytes as u64;
+    }
+}
+
+/// How much a group was used since the start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub forwarded: Count,
+    /// Because the limit of the sending node, the group, or the relay was reached.
+    pub over_limit: [Count; 3],
+}
+
 struct GroupState {
     limits: GroupLimits,
     bucket: Bucket,
+    usage: Usage,
     members: HashSet<RelayAddress>,
     /// Newest list seen for this network.
     revoked: Option<RevocationList>,
@@ -181,6 +204,7 @@ pub struct Core {
     extras: HashMap<RelayAddress, Extra>,
     /// For tokens, see [`ways`].
     secret: [u8; 32],
+    misdirected: u64,
     groups: HashMap<Group, GroupState>,
     quotas: Quotas,
     resets: Bucket,
@@ -204,7 +228,14 @@ impl Core {
         let networks = settings.networks.iter().map(|(id, l)| (Group::Network(*id), *l));
         let groups = networks.chain([(Group::Access, settings.access)]).map(|(group, limits)| {
             let bucket = Bucket::bytes(limits.rate, now);
-            (group, GroupState { limits, bucket, members: HashSet::new(), revoked: None })
+            let state = GroupState {
+                limits,
+                bucket,
+                usage: Usage::default(),
+                members: HashSet::new(),
+                revoked: None,
+            };
+            (group, state)
         });
         Ok(Self {
             key,
@@ -218,6 +249,7 @@ impl Core {
             registrations: HashMap::new(),
             extras: HashMap::new(),
             secret,
+            misdirected: 0,
             resets: Bucket::new(1000.0, 1000.0, now),
             next_sweep: now + SWEEP_INTERVAL,
             outgoing: VecDeque::new(),
@@ -255,6 +287,21 @@ impl Core {
         self.registrations.len()
     }
 
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// All groups, how many nodes they have, and how much these have sent.
+    pub fn usage(&self) -> Vec<(Group, GroupLimits, usize, Usage)> {
+        let all = self.groups.iter();
+        all.map(|(group, g)| (*group, g.limits, g.members.len(), g.usage)).collect()
+    }
+
+    /// Packets for other nodes that came from strangers, or were for someone who is not there.
+    pub fn misdirected(&self) -> u64 {
+        self.misdirected
+    }
+
     /// Processes a datagram or frame. Whatever is not valid is ignored.
     pub fn receive(&mut self, remote: Remote, datagram: &[u8], now: Time, unix: UnixTime) {
         if let Ok(relayed) = Relayed::decode(datagram) {
@@ -274,18 +321,29 @@ impl Core {
 
     /// Where a relayed packet goes, if it may be passed on.
     fn route(&mut self, from: &Remote, r: &Relayed<'_>, len: usize, now: Time) -> Option<Remote> {
+        let Some((source, to)) = self.ends(from, r) else {
+            self.misdirected += 1;
+            return None;
+        };
+        let source = self.registrations.get(&source)?;
+        let group = self.groups.get_mut(&source.group)?;
+        let limit = (&source.group, &mut group.bucket);
+        let result = self.quotas.take(&source.node, limit, source.limit.is_shared, len, now);
+        match result {
+            Ok(()) => group.usage.forwarded.add(len),
+            Err(reached) => group.usage.over_limit[reached as usize].add(len),
+        }
+        result.ok().map(|()| to)
+    }
+
+    /// The registration of the sender, and where the receiver is.
+    fn ends(&self, from: &Remote, r: &Relayed<'_>) -> Option<(RelayAddress, Remote)> {
         let sender = self.remotes.get(from)?;
         let (source, _) = self.find(&r.source)?;
         let (target, to) = self.find(&r.destination)?;
-        let source = self.registrations.get(&source).filter(|s| s.client == *sender)?;
+        let from = self.registrations.get(&source).filter(|s| s.client == *sender)?;
         let target = self.registrations.get(&target)?;
-        if source.group != target.group || source.client == target.client {
-            return None;
-        }
-        let group = self.groups.get_mut(&source.group)?;
-        let limit = (&source.group, &mut group.bucket);
-        self.quotas.take(&source.node, limit, source.limit.is_shared, len, now).ok()?;
-        Some(to)
+        (from.group == target.group && from.client != target.client).then_some((source, to))
     }
 
     fn on_accepted(&mut self, a: Accepted, now: Time) {

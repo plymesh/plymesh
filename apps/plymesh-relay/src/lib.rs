@@ -7,6 +7,7 @@ mod bucket;
 pub mod config;
 pub mod core;
 mod limits;
+mod metrics;
 pub mod server;
 pub mod state;
 mod stream;

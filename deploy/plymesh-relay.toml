@@ -42,6 +42,11 @@ listen = ["0.0.0.0:443", "[::]:443"]
 # 每个节点的发送速率，单位 Mbit/s，0 表示不限。令牌、节点或网络另有设置时以那里的为准。
 # node_rate_mbit = 100
 
+# 供 Prometheus 等监控程序读取转发量、丢包和配额使用情况，默认关闭。
+# 没有密码，因此默认只有本机能访问：http://127.0.0.1:9750/metrics
+# [metrics]
+# listen = "127.0.0.1:9750"
+
 [log]
 # error、warn、info、debug 或 trace。debug 会记录节点的网络地址。
 # filter = "info"

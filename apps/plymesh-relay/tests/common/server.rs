@@ -53,6 +53,7 @@ fn config_with_tokens(dir: &Path, listen: SocketAddr, tokens: &str, more: &str) 
 /// A relay in a thread of its own.
 pub struct Relay {
     pub addr: SocketAddr,
+    pub metrics: Option<SocketAddr>,
     pub id: NodeId,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -79,13 +80,14 @@ impl Relay {
         let thread = thread::spawn(move || {
             tokio::runtime::Runtime::new().unwrap().block_on(async move {
                 let server = Server::new(&config).unwrap();
-                started.send(server.local_addrs().unwrap()[0]).unwrap();
+                let addr = server.local_addrs().unwrap()[0];
+                started.send((addr, server.metrics_addr())).unwrap();
                 server.run(async { drop(stopped.await) }).await;
             });
         });
-        let addr = addr.recv().unwrap();
+        let (addr, metrics) = addr.recv().unwrap();
         let id = SecretKey::from_secret_str(&fs::read_to_string(key_file).unwrap()).unwrap();
-        Self { addr, id: id.node_id(), stop: Some(stop), thread: Some(thread) }
+        Self { addr, metrics, id: id.node_id(), stop: Some(stop), thread: Some(thread) }
     }
 
     pub fn stop(&mut self) {

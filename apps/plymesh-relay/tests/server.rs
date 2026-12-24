@@ -131,6 +131,103 @@ fn certificate(network: &NetworkKey, node: NodeId, serial: u64) -> Vec<u8> {
     network.admit(&m).unwrap()
 }
 
+/// Sends a request to the address for metrics, and returns the whole answer.
+fn ask_for_metrics(addr: SocketAddr, request: &[u8]) -> String {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(LIMIT)).unwrap();
+    s.write_all(request).unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+#[test]
+fn metrics_tell_how_much_is_used() {
+    let dir = TempDir::new();
+    let relay = Relay::start(&dir, "[metrics]\nlisten = '127.0.0.1:0'");
+    let addr = relay.metrics.unwrap();
+    let mut a = Node::udp(key(), relay.id, relay.addr);
+    let mut b = Node::tcp(key(), relay.id, relay.addr);
+    let (at_a, at_b) = (a.token(), b.token());
+    for _ in 0..10 {
+        a.relay(at_a, at_b, &[0; 1200]);
+        b.run("receiving", |c| !c.relayed.is_empty());
+        b.client.relayed.clear();
+    }
+    a.relay(at_b, at_a, b"x");
+    // Connections that never ask for anything do not prevent others from doing so.
+    let _idle = [(); 5].map(|()| TcpStream::connect(addr).unwrap());
+    let get = || ask_for_metrics(addr, b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n");
+    let started = Instant::now();
+    let mut answer = get();
+    while !answer.contains("misdirected_packets_total 1\n") && started.elapsed() < LIMIT {
+        thread::sleep(Duration::from_millis(5));
+        answer = get();
+    }
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())), "{head}");
+    let bytes = 10 * (1200 + plymesh_proto::Relayed::OVERHEAD);
+    for line in [
+        "misdirected_packets_total 1".into(),
+        "sessions 2".into(),
+        "stream_connections 1".into(),
+        "limit_bytes_per_second 0".into(),
+        "nodes{group=\"access\"} 2".into(),
+        "max_nodes{group=\"access\"} 256".into(),
+        "forwarded_packets_total{group=\"access\"} 10".into(),
+        format!("forwarded_bytes_total{{group=\"access\"}} {bytes}"),
+        "over_limit_packets_total{group=\"access\",limit=\"node\"} 0".into(),
+        "congested_packets_total{transport=\"udp\"} 0".into(),
+    ] {
+        let line = format!("plymesh_relay_{line}");
+        assert!(body.lines().any(|l| l == line), "{line} is not in\n{body}");
+    }
+    // Every value is described before, and only once.
+    let mut described = Vec::new();
+    for line in body.lines() {
+        match line.strip_prefix("# TYPE ") {
+            Some(t) => described.push(t.split(' ').next().unwrap().to_owned()),
+            None if line.starts_with('#') => {}
+            None => {
+                let name = line.split(['{', ' ']).next().unwrap();
+                assert_eq!(described.last().map(String::as_str), Some(name));
+            }
+        }
+    }
+    let count = described.len();
+    described.sort_unstable();
+    described.dedup();
+    assert_eq!(described.len(), count);
+
+    let other = ask_for_metrics(addr, b"GET / HTTP/1.1\r\n\r\n");
+    assert!(other.starts_with("HTTP/1.1 404 "), "{other}");
+    let other = ask_for_metrics(addr, b"POST /metrics HTTP/1.1\r\n\r\n");
+    assert!(other.starts_with("HTTP/1.1 405 "), "{other}");
+}
+
+#[test]
+fn metrics_are_off_and_nonsense_is_no_problem() {
+    let dir = TempDir::new();
+    assert_eq!(Relay::start(&dir, "").metrics, None);
+    let dir = TempDir::new();
+    let relay = Relay::start(&dir, "[metrics]\nlisten = '127.0.0.1:0'");
+    let addr = relay.metrics.unwrap();
+    for request in [&[b'a'; 20_000][..], &[0xff; 100], b"\r\n\r\n", b"GET\r\n\r\n"] {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(LIMIT)).unwrap();
+        let _ = s.write_all(request);
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut answer = Vec::new();
+        let _ = s.read_to_end(&mut answer);
+        assert!(!answer.starts_with(b"HTTP/1.1 200"));
+    }
+    // More than may be connected at once. They have to leave soon.
+    let _idle = [(); 20].map(|()| TcpStream::connect(addr).unwrap());
+    let answer = ask_for_metrics(addr, b"GET /metrics?x=1 HTTP/1.0\r\n\r\n");
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+}
+
 #[test]
 fn udp_and_tcp_nodes_exchange_packets() {
     let dir = TempDir::new();
