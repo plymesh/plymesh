@@ -169,6 +169,8 @@ pub struct Bbr {
     drain_start_round: u64,
     /// The share that got lost when this ended the start.
     ended_by_loss: Option<f64>,
+    /// Started again since it is known how much the path loses.
+    restarted: bool,
 
     // Limits learned from loss.
     bw_shortterm: f64,
@@ -253,6 +255,7 @@ impl Bbr {
             full_bw_reached: false,
             drain_start_round: 0,
             ended_by_loss: None,
+            restarted: false,
             bw_shortterm: f64::INFINITY,
             inflight_shortterm: f64::INFINITY,
             inflight_longterm: f64::INFINITY,
@@ -612,6 +615,8 @@ impl Bbr {
             || !self.loss_round_start
             || self.loss_events < STARTUP_FULL_LOSS_COUNT
             || !self.is_inflight_too_high(s.packet.in_flight, s.lost)
+            // Among few packets, many can be lost by chance.
+            || s.packet.in_flight < NOISE_MIN
         {
             return;
         }
@@ -628,10 +633,14 @@ impl Bbr {
         self.inflight_longterm = self.bdp(1.0).max(self.inflight_latest);
     }
 
-    /// Starts again if the start only ended because of loss that turned out to be normal.
-    /// Finding much more bandwidth takes very long otherwise.
+    /// Starts again if the start only ended because of loss that turned out to be normal, or
+    /// may have ended because of it. Finding much more bandwidth takes very long otherwise.
     fn check_start_was_enough(&mut self) {
-        if self.ended_by_loss.is_some_and(|share| share <= 3.0 * self.noise) {
+        let (arrived, lost) = self.gentle_counts;
+        let known =
+            !self.restarted && self.noise >= LOSS_THRESHOLD && arrived + lost >= NOISE_ENOUGH;
+        if known || self.ended_by_loss.is_some_and(|share| share <= 3.0 * self.noise) {
+            self.restarted |= known;
             self.ended_by_loss = None;
             self.gentle = None;
             self.reset_full_bw();
@@ -1077,6 +1086,20 @@ mod tests {
             assert_eq!(r.bbr.state, State::Startup);
             r.now += Duration::from_millis(20);
         }
+    }
+
+    #[test]
+    fn it_starts_again_once_the_loss_of_the_path_is_known() {
+        let mut r = Rounds::new();
+        (0..5).for_each(|_| r.run(10, |_| false, false));
+        assert_ne!(r.bbr.state, State::Startup);
+        let mut starts = 0;
+        for _ in 0..200 {
+            let before = r.bbr.state;
+            r.run(20, |n| n % 10 == 0, false);
+            starts += usize::from(before != State::Startup && r.bbr.state == State::Startup);
+        }
+        assert_eq!(starts, 1);
     }
 
     #[test]

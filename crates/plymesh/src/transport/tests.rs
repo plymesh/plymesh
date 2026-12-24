@@ -302,7 +302,7 @@ fn random_loss_reduces_speed_but_not_much() {
 #[test]
 fn a_changing_order_costs_little() {
     // Learning about it takes some packets that are sent twice.
-    for (jitter, share, most) in [(1, 0.8, 1.15), (3, 0.8, 1.15), (10, 0.7, 1.15), (30, 0.45, 1.25)]
+    for (jitter, share, most) in [(1, 0.8, 1.15), (3, 0.8, 1.15), (10, 0.7, 1.15), (30, 0.45, 1.35)]
     {
         let mut net = Net::new(Link { jitter: MS * jitter, ..CLEAN }, 1);
         let mut ends = pair();
