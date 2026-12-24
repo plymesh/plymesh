@@ -141,6 +141,12 @@ pub struct Path {
     pub blocked: bool,
     /// When pacing allows the next packet, if there is one to send.
     pub send_at: Option<Time>,
+    /// The next time at which the policy lets this path have data.
+    pub slot: Option<Time>,
+    /// Bytes sent in the current period, and per second in the last one.
+    sent_bytes: u64,
+    sent_rate: f64,
+    period: Time,
     /// When data was last sent here.
     pub carried_at: Option<Time>,
     /// When the path was last checked while others were in use.
@@ -179,6 +185,10 @@ impl Path {
             merit: Merit::default(),
             blocked: false,
             send_at: None,
+            slot: None,
+            sent_bytes: 0,
+            sent_rate: 0.0,
+            period: now,
             carried_at: None,
             measured_at: now,
         }
@@ -232,6 +242,18 @@ impl Path {
         self.congestion.probe_speed();
     }
 
+    /// Starts measuring how much is sent once more.
+    pub fn start_period(&mut self, now: Time) {
+        let time = now.saturating_sub(self.period);
+        self.sent_rate = self.sent_bytes as f64 / time.as_secs_f64().max(1e-3);
+        (self.sent_bytes, self.period) = (0, now);
+    }
+
+    /// Bytes per second sent in the last period.
+    pub fn sent_rate(&self) -> f64 {
+        self.sent_rate
+    }
+
     /// Whether the window has room for a packet.
     pub fn has_room(&self) -> bool {
         self.probes > 0 || self.in_flight < self.congestion.window()
@@ -261,6 +283,7 @@ impl Path {
     pub fn on_sent(&mut self, number: u64, size: usize, content: Vec<Content>, now: Time) {
         self.probes = self.probes.saturating_sub(1);
         self.in_flight += size;
+        self.sent_bytes += size as u64;
         if self.sent.is_empty() {
             self.waiting_since = now;
         }
@@ -538,6 +561,10 @@ impl Path {
             measured_at: self.measured_at,
             blocked: self.blocked,
             carried_at: self.carried_at,
+            slot: self.slot,
+            sent_bytes: self.sent_bytes,
+            sent_rate: self.sent_rate,
+            period: self.period,
             event: Some(Event { start: now, undo: None, missing: missing.len() }),
             missing,
             interrupted_at: Some(now),

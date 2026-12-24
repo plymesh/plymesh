@@ -15,10 +15,12 @@ use crate::addr::{Access, NodeAddr, RelayAddr};
 use crate::driver::{Driver, Shared, bind, bind_default, listen};
 use crate::engine::{ConnectError, ConnectionId, Engine, Filter, Options, PathInfo, Route};
 use crate::lookup::Lookup;
+use crate::policy::{InvalidPolicy, Policy};
 use crate::proxy::Proxy;
 use crate::stream::{RecvStream, SendStream};
 use crate::transport::{
-    Connection as State, ConnectionError, MAX_DATAGRAM, ReadError, Settings, Stats, WriteError,
+    Connection as State, ConnectionError, MAX_DATAGRAM, ReadError, Settings, Stats, Traffic,
+    WriteError,
 };
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,6 +42,7 @@ pub struct Builder {
     lookup: Option<Arc<dyn Lookup>>,
     filter: Filter,
     settings: Settings,
+    policy: Policy,
 }
 
 impl Builder {
@@ -134,6 +137,12 @@ impl Builder {
         self
     }
 
+    /// Which paths the data takes. By default see [`Policy::new`].
+    pub fn policy(mut self, policy: Policy) -> Self {
+        self.policy = policy;
+        self
+    }
+
     /// Creates the endpoint. This does not wait for relays, see
     /// [`online`](Endpoint::online).
     ///
@@ -166,7 +175,10 @@ impl Builder {
             settings: self.settings,
         };
         let start = Instant::now();
-        let engine = Engine::new(options, Duration::ZERO)
+        let mut engine = Engine::new(options, Duration::ZERO)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        engine
+            .set_policy(&self.policy, Duration::ZERO)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let node = engine.node_id();
         let single = self.single_interface;
@@ -211,6 +223,7 @@ impl Endpoint {
             lookup: None,
             filter: Arc::new(|_, _| true),
             settings: Settings::default(),
+            policy: Policy::default(),
         }
     }
 
@@ -227,6 +240,12 @@ impl Endpoint {
     /// to, and at its IP addresses, including those that the relays see.
     pub fn addr(&self) -> NodeAddr {
         self.0.shared.lock().addr()
+    }
+
+    /// Changes which paths the data takes, also for connections that exist, unless they have a
+    /// policy of their own. Nothing is interrupted.
+    pub fn set_policy(&self, policy: &Policy) -> Result<(), InvalidPolicy> {
+        self.0.shared.with(|e, now| e.set_policy(policy, now))
     }
 
     /// Waits until the node is connected to one of its relays. Fails if all of them refuse
@@ -436,6 +455,18 @@ impl Connection {
 
     pub fn stats(&self) -> Stats {
         self.0.with(|c| c.stats())
+    }
+
+    /// Which paths the data of this connection takes. `None` returns to the policy of the
+    /// endpoint. The limits of lines apply to this connection alone.
+    pub fn set_policy(&self, policy: Option<&Policy>) -> Result<(), InvalidPolicy> {
+        self.0.endpoint.shared.with(|e, now| e.set_policy_of(self.0.id, policy, now))
+    }
+
+    /// What currently happens to the data of the application, according to the policy.
+    pub fn traffic(&self) -> Traffic {
+        let traffic = self.0.endpoint.shared.with(|e, now| e.traffic(self.0.id, now));
+        traffic.expect("connections stay while they are in use")
     }
 
     /// How packets currently reach the peer.

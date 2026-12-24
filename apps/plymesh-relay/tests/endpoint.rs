@@ -15,8 +15,8 @@ use aws_lc_rs::digest::{Context, SHA256};
 use common::TOKEN;
 use plymesh::proto::membership::{Member, NetworkKey};
 use plymesh::{
-    Access, ConnectError, Connection, Endpoint, Proxy, Refusal, RelayAddr, Route, SecretKey,
-    StreamError,
+    Access, ConnectError, Connection, Endpoint, Line, Policy, Proxy, Refusal, RelayAddr, Route,
+    SecretKey, StreamError, Tier,
 };
 use server::{Relay, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
@@ -275,6 +275,49 @@ async fn nodes_reach_the_relay_through_a_proxy() {
     let wrong = node("user:wrong");
     assert!(timeout(Duration::from_secs(4), wrong.online()).await.is_err());
     assert_eq!(users.load(Ordering::Relaxed), 1);
+}
+
+/// One is enough otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn policies_can_choose_a_relay() {
+    let dirs = [(); 2].map(|()| TempDir::new());
+    let relays = [0, 1].map(|i| Relay::start(&dirs[i], NO_LIMIT));
+    let node = || {
+        let builder = Endpoint::builder().protocol(PROTOCOL).relay_only();
+        let builder = relays.iter().fold(builder, |b, r| b.relay(relay_addr(r), token()));
+        builder.start().unwrap()
+    };
+    let ends = [node(), node()];
+    let ab = timeout(LIMIT, ends[0].connect(ends[1].node_id(), PROTOCOL)).await.unwrap().unwrap();
+    let ba = ends[1].accept().await.unwrap();
+    // Packets through each relay while something is sent.
+    let sent = async || {
+        let count = || {
+            let paths = ab.paths();
+            relays.each_ref().map(|r| {
+                let through = paths.iter().filter(|p| p.route == Route::Relay(r.id));
+                through.map(|p| p.sent_packets).sum::<u64>()
+            })
+        };
+        let before = count();
+        transfer(&ab, &ba, 3_000_000).await;
+        let after = count();
+        [after[0] - before[0], after[1] - before[1]]
+    };
+    for i in [0, 1, 0] {
+        let line = Line::through(relays[i].id);
+        // Busy computers let it look as if a relay had failed, and then the other one helps.
+        let tier = Tier::fastest(["chosen"]).or_wait();
+        let policy = Policy::new().line("chosen", line).tiers([tier]);
+        ends[0].set_policy(&policy).unwrap();
+        let started = Instant::now();
+        while ab.traffic().lines_fail {
+            assert!(started.elapsed() < LIMIT);
+            sleep(Duration::from_millis(5)).await;
+        }
+        let sent = sent().await;
+        assert!(sent[i] > 2000 && sent[1 - i] < 200, "{sent:?} {i}");
+    }
 }
 
 /// Run with `cargo test --release -- --ignored --nocapture large`.

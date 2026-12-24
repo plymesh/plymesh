@@ -154,11 +154,12 @@ fn with_proxy() -> Result<plymesh::Builder, plymesh::InvalidAddr> {
 
 ## 多个网络接口
 
-电脑同时接着有线网和 Wi-Fi 时，节点在每个物理接口上各找一条路径。数据只走其中一条，其他的每隔几秒测量一次；正在使用的接口断开后，立即改用另一条，已打开的流不受影响。
+电脑同时接着有线网和 Wi-Fi 时，节点在每个物理接口上各找一条路径。数据少时只走延迟最低的一条，装不下时同时使用几条，见[同时使用几条路径](#同时使用几条路径)。某个接口断开后，立即改用其余的，已打开的流不受影响。
 
 ```rust
 fn show(connection: &plymesh::Connection) {
     for path in connection.paths() {
+        // 控制信息和少量数据走这一条。
         let mark = if path.in_use { "*" } else { " " };
         println!(
             "{mark} {:?} 接口 {:?} 往返 {:?} 丢包 {}/{}",
@@ -171,8 +172,55 @@ fn show(connection: &plymesh::Connection) {
 - 不需要管理员权限，也不需要配置。接口增减时自动调整。
 - 只有一个接口时由系统选择，`interface` 为 `None`。TCP 也总是由系统选择。
 - 默认路由经过 VPN 时，只使用系统选择的接口，不会绕过 VPN。目的地址只有经 VPN 才能到达时同样如此。
-- 备用路径也会产生少量流量。如果某个接口按流量计费，可以用 `single_interface()` 关闭这项功能，或者用 `bind(地址)` 指定接口。
+- 备用路径也会产生少量流量。如果某个接口按流量计费，可以用 `single_interface()` 关闭这项功能，或者用 `bind(地址)` 指定接口。只想限制它的用量时，见下一节。
 - Linux 5.7 以前的内核不允许普通程序绑定接口，数据可能仍从默认接口发出。
+
+## 同时使用几条路径
+
+默认情况下，一条直连路径装不下时会同时使用其他直连路径，速度可以相加；只有没有直连时才经过中继。几条路径共用同一条宽带时，相加没有好处，节点在传输 10 秒后开始检查，发现后只用其中一条。
+
+需要自己决定数据走哪里时，设置 `Policy`。它由线路和档位组成：线路是满足条件的一组路径，档位决定从多高的速率起使用哪些线路。
+
+```rust
+use plymesh::{Endpoint, InvalidPolicy, Line, NodeId, Policy, Tier};
+
+fn policy(hk: NodeId) -> Policy {
+    Policy::new()
+        .line("wired", Line::direct().interface("en0"))
+        .line("mobile", Line::direct().interface("en5").max_mbit(20.0))
+        .line("hk", Line::through(hk))
+        .tiers([
+            // 低于 50 Mbit/s 时只走有线；从 50 起加上手机；有线和手机都装满时，再加上中继。
+            Tier::fastest(["wired"]),
+            Tier::overflow(["wired", "mobile", "hk"]).from_mbit(50.0),
+        ])
+}
+
+fn apply(endpoint: &Endpoint, hk: NodeId) -> Result<(), InvalidPolicy> {
+    endpoint.set_policy(&policy(hk))    // 随时可以修改，连接不会中断
+}
+```
+
+| 方式 | 行为 |
+|---|---|
+| `Tier::fastest` | 只用其中延迟最低的一条路径 |
+| `Tier::overflow` | 先用写在前面的线路，装不下的部分才用后面的 |
+| `Tier::aggregate` | 数据多时同时使用，各自能传多少就传多少 |
+
+- 内置三条线路：`direct`、`relay`、`all`。
+- 所选线路都不通时，改用其他可用的路径。不希望这样时加上 `.or_wait()`，数据会等到线路恢复。
+- `Policy::deny(["relay"])` 绝不让应用数据经过这些线路。与中继的连接仍然保留，用于找到对方和打洞。
+- `Line::through` 指定的中继必须是本节点配置的，或写在对方地址中的，并且对方也在那里。
+- `interface` 只能用于直连，`*` 代表任意字符。接口暂时不存在不算错误。
+- `max_mbit` 限制本节点在这条线路上的发送速率，所有使用同一个策略的连接合计。
+- `Builder::policy` 设置初始策略，`Connection::set_policy` 只改变一个连接。
+
+容易误解的地方：
+
+- **策略只管自己发出的数据。**想控制下载走哪里，要在对方设置。
+- **档位的起点必须低于前一档能达到的速率。**有线只有 30 Mbit/s 时，永远到不了 50，后面的线路就不会加入。`Connection::traffic()` 中的 `is_full` 会提示这种情况，此时应改用 `overflow`。
+
+`Connection::traffic()` 返回当前的档位、每条线路的速率，以及最近一次切换的原因。
 
 ## 限制谁能连接
 

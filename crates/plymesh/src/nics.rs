@@ -38,11 +38,13 @@ pub type SourceOf = Arc<dyn Fn(IpAddr) -> Option<IpAddr> + Send + Sync>;
 pub struct Nics {
     pub list: Vec<Nic>,
     pub source_of: SourceOf,
+    /// Addresses of all interfaces, also of those without a socket.
+    pub names: Vec<(IpAddr, String)>,
 }
 
 impl Default for Nics {
     fn default() -> Self {
-        Self { list: Vec::new(), source_of: Arc::new(|_| None) }
+        Self { list: Vec::new(), source_of: Arc::new(|_| None), names: Vec::new() }
     }
 }
 
@@ -55,6 +57,15 @@ impl fmt::Debug for Nics {
 impl Nics {
     pub fn get(&self, socket: u32) -> Option<&Nic> {
         self.list.iter().find(|n| n.socket == socket)
+    }
+
+    /// The interface through which packets leave, as far as is known.
+    pub fn interface_of(&self, remote: &Remote) -> Option<String> {
+        if let Some(socket) = remote.socket() {
+            return self.get(socket).map(|n| n.name.clone());
+        }
+        let source = (self.source_of)(remote.addr()?.ip().to_canonical())?;
+        self.names.iter().find(|(ip, _)| *ip == source).map(|(_, name)| name.clone())
     }
 
     /// Whether the socket still exists. Those that follow the system always do.
@@ -94,7 +105,7 @@ impl Nics {
     }
 }
 
-fn in_network(ip: IpAddr, network: IpAddr, len: u8) -> bool {
+pub fn in_network(ip: IpAddr, network: IpAddr, len: u8) -> bool {
     fn same_start(a: &[u8], b: &[u8], len: u8) -> bool {
         let bit = |bytes: &[u8], i: usize| bytes[i / 8] >> (7 - i % 8) & 1;
         (0..usize::from(len).min(8 * a.len())).all(|i| bit(a, i) == bit(b, i))
@@ -136,7 +147,7 @@ mod tests {
             _ => Some(ip("10.1.0.2")),
         };
         let list = vec![nic(0, "10.0.0.2", 24), nic(1, "10.1.0.2", 24)];
-        Nics { list, source_of: Arc::new(source_of) }
+        Nics { list, source_of: Arc::new(source_of), names: Vec::new() }
     }
 
     fn sockets(ways: Vec<Remote>) -> Vec<Option<u32>> {

@@ -15,6 +15,7 @@ pub mod fuzzing;
 mod interfaces;
 mod lookup;
 mod nics;
+mod policy;
 mod proxy;
 mod relay;
 mod stream;
@@ -33,6 +34,9 @@ pub use lookup::{Lookup, LookupFuture};
 pub use plymesh_proto as proto;
 pub use plymesh_proto::control::Refusal;
 pub use plymesh_proto::identity::{NodeId, SecretKey};
+pub use policy::{InvalidPolicy, Line, Mode, Policy, Tier};
 pub use proxy::Proxy;
 pub use stream::{RecvStream, SendStream, StreamError};
-pub use transport::{Congestion, ConnectionError, MAX_DATAGRAM, Settings, Stats};
+pub use transport::{
+    Congestion, ConnectionError, MAX_DATAGRAM, Settings, Stats, TierChange, Traffic,
+};

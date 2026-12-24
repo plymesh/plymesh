@@ -12,6 +12,6 @@ mod tests;
 
 pub use congestion::Congestion;
 pub use connection::{
-    Connection, ConnectionError, MAX_DATAGRAM, PathStats, ReadError, Settings, Stats, Wakers,
-    WriteError,
+    Connection, ConnectionError, MAX_DATAGRAM, PathStats, ReadError, Settings, Stats, TierChange,
+    Traffic, Wakers, WriteError,
 };

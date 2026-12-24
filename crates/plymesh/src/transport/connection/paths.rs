@@ -19,6 +19,7 @@ use plymesh_proto::session::{MAX_PAYLOAD, PathId};
 use super::super::frame::{Frame, Violation, put_ack};
 use super::super::path::{Content, Control, Outcome, Path, Receiving};
 use super::super::probe::pause;
+use super::traffic::Carriers;
 use super::{Connection, ConnectionError, IN_USE};
 use crate::nics::Nics;
 
@@ -54,6 +55,10 @@ pub(super) fn rank(remote: &Remote) -> u8 {
 pub(super) enum Role {
     /// Everything.
     Lead,
+    /// Only what keeps the connection going.
+    Control,
+    /// All data of the application, because the policy does not let the lead have it.
+    Data,
     /// Data of streams that would arrive later otherwise. With `only_new`, faster paths take
     /// everything that has to be sent again.
     Help { only_new: bool },
@@ -61,6 +66,26 @@ pub(super) enum Role {
     Probe,
     /// Only acknowledgements, and finding out whether it works.
     None,
+}
+
+impl Role {
+    /// Whether the path takes data as long as there is any.
+    pub fn has_data(self) -> bool {
+        matches!(self, Self::Lead | Self::Data | Self::Help { .. })
+    }
+
+    pub fn has_controls(self) -> bool {
+        matches!(self, Self::Lead | Self::Control)
+    }
+}
+
+/// What one path does.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Turn {
+    pub path: usize,
+    pub role: Role,
+    /// Only for what others cannot take.
+    pub is_spare: bool,
 }
 
 /// An address of the peer that needs a TCP connection first.
@@ -116,6 +141,7 @@ impl Connection {
     /// Sets the network interfaces to use. Paths over those that are gone end at once.
     pub fn set_nics(&mut self, nics: Arc<Nics>, now: Time) {
         self.nics = nics;
+        self.selection.forget_lines();
         let known = self.prober.remotes().chain(self.remotes());
         let gone: Vec<_> = known.filter(|r| !self.nics.has_socket_of(r)).collect();
         for r in gone {
@@ -207,6 +233,7 @@ impl Connection {
                 rank(&p.remote) == 0 && p.remote.socket() == remote.socket()
             })
             || new == 0 && is_new && !self.paths().any(|p| p.remote.addr() == remote.addr())
+            || self.is_sought(remote)
             // It could help again.
             || new == current
                 && now < self.last_data + ACTIVE
@@ -256,12 +283,16 @@ impl Connection {
         remote.socket().is_some() || self.nics.list.is_empty()
     }
 
+    /// Whether the path probably works. A direct one that was silent for longer may have been
+    /// closed by a NAT.
+    pub(super) fn is_fresh(&self, p: &Path, now: Time) -> bool {
+        let fresh = 2 * self.measure_interval(now) + MEASURE_INTERVAL;
+        p.usable && (rank(&p.remote) == 2 || now < p.last_received + fresh)
+    }
+
     /// The best path to use if the current one does not work.
     pub(super) fn fallback(&self, now: Time) -> Option<usize> {
-        // A direct path that was silent for longer may have been closed by a NAT.
-        let fresh = 2 * self.measure_interval(now) + MEASURE_INTERVAL;
-        let usable = |p: &Path| p.usable && (rank(&p.remote) == 2 || now < p.last_received + fresh);
-        let spare = self.paths.iter().enumerate().skip(1).filter(|(_, p)| usable(p));
+        let spare = self.paths.iter().enumerate().skip(1).filter(|(_, p)| self.is_fresh(p, now));
         // The peer may have left the path before, and with it others to the same address.
         let is_silent = |p: &Path| p.last_received <= self.main().last_received;
         spare
@@ -290,7 +321,6 @@ impl Connection {
 
     fn use_path(&mut self, i: usize, now: Time) {
         self.paths.swap(0, i);
-        self.forget_trials();
         self.paths[0].resume(now);
         self.chosen_at = now;
     }
@@ -304,38 +334,51 @@ impl Connection {
         }
     }
 
-    /// All paths that may have something to do. Those that help follow the lead in the order
-    /// in which their packets arrive.
-    pub(super) fn roles(&self, lead: usize, now: Time) -> Vec<(usize, Role)> {
-        let kind = rank(&self.paths[lead].remote);
+    /// All paths that may have something to do. Those for data come in the order in which
+    /// they are used.
+    pub(super) fn turns(&self, lead: usize, carriers: &Carriers, now: Time) -> Vec<Turn> {
+        let turn = |path: usize, role: Role| Turn { path, role, is_spare: false };
         // Then there is only something to repeat, which any path may do.
         let is_idle = self.is_idle();
-        let mut help = Vec::new();
-        let mut probe = Vec::new();
-        let mut rest = Vec::new();
-        for (i, p) in self.paths.iter().enumerate().filter(|(i, _)| *i != lead) {
-            let helps = p.usable && !p.is_probing() && kind < 2 && rank(&p.remote) == kind;
-            if helps && (is_idle || !self.is_paused(p)) {
-                help.push((i, Role::Help { only_new: true }));
-            } else if p.is_probe_due() && (i == 0 || rank(&p.remote) == kind) {
-                probe.push((i, Role::Probe));
-            } else if i == 0 || p.is_probe_due() || self.is_ack_due(i, now) {
-                rest.push((i, Role::None));
+        let mut out = Vec::new();
+        let first = carriers.paths.first().map(|(i, _)| *i);
+        let carries = |i: usize| carriers.paths.iter().any(|(c, _)| *c == i);
+        for (i, p) in self.paths.iter().enumerate() {
+            if i != lead && p.is_probe_due() && !carries(i) && self.may_carry(p) {
+                out.push(turn(i, Role::Probe));
             }
         }
-        help.sort_by_key(|(i, _)| self.paths[*i].delay());
-        probe.into_iter().chain([(lead, Role::Lead)]).chain(help).chain(rest).collect()
+        out.push(turn(lead, if first == Some(lead) { Role::Lead } else { Role::Control }));
+        for (i, is_spare) in &carriers.paths {
+            let helps = first != Some(*i);
+            if helps && !is_idle && self.is_paused(&self.paths[*i]) || !helps && *i == lead {
+                continue;
+            }
+            let role = if helps { Role::Help { only_new: true } } else { Role::Data };
+            out.push(Turn { path: *i, role, is_spare: *is_spare });
+        }
+        for (i, p) in self.paths.iter().enumerate() {
+            let has_turn = out.iter().any(|t| t.path == i);
+            if !has_turn && (i == 0 || p.is_probe_due() || self.is_ack_due(i, now)) {
+                out.push(turn(i, Role::None));
+            }
+        }
+        out
     }
 
     /// What to send on a path now, so that it arrives earlier than if only faster paths took
-    /// all that is waiting. They have this bandwidth together.
-    pub(super) fn help(&self, i: usize, lead: usize, faster: f64) -> Role {
+    /// all that is waiting. They have this bandwidth together. A spare one waits until they
+    /// cannot take everything.
+    pub(super) fn help(&self, i: usize, first: usize, faster: f64, is_spare: bool) -> Role {
         if self.is_idle() {
-            // It can still repeat something.
-            return Role::Help { only_new: false };
+            // It can still repeat something, but that is no reason to use a spare one.
+            return if is_spare { Role::None } else { Role::Help { only_new: false } };
         }
-        let earlier = self.paths[i].delay().saturating_sub(self.paths[lead].delay());
-        let meanwhile = (earlier.as_secs_f64() * faster) as u64 + 1;
+        let earlier = self.paths[i].delay().saturating_sub(self.paths[first].delay());
+        let mut meanwhile = (earlier.as_secs_f64() * faster) as u64 + 1;
+        if is_spare {
+            meanwhile += self.overflow(faster);
+        }
         let (lost, all) = self.waiting(meanwhile);
         match all >= meanwhile {
             true => Role::Help { only_new: lost <= meanwhile },
@@ -373,13 +416,11 @@ impl Connection {
         if self.paths.len() < 2 || !self.is_idle() {
             return None;
         }
-        let kind = rank(&self.paths[self.lead(now)].remote);
-        let is_free = |p: &Path| {
-            p.usable && !p.is_probing() && !p.blocked && p.has_room() && rank(&p.remote) == kind
-        };
+        let carriers = self.carriers(self.lead(now), now).paths;
+        let is_free = |i: usize| !self.paths[i].blocked && self.paths[i].has_room();
         let due = |(i, p): (usize, &Path)| {
-            let mut others = self.paths.iter().enumerate().filter(|(o, _)| *o != i);
-            p.overdue_at().filter(|_| others.any(|(_, p)| is_free(p)))
+            let mut others = carriers.iter().filter(|(o, is_spare)| *o != i && !is_spare);
+            p.overdue_at().filter(|_| others.any(|(o, _)| is_free(*o)))
         };
         self.paths.iter().enumerate().filter_map(due).filter(|at| *at > now).min()
     }
@@ -532,7 +573,7 @@ impl Connection {
     ) -> Option<(Remote, Vec<u8>)> {
         let path = self.probe_path()?;
         match self.session.seal(path, payload, now) {
-            Ok(packet) => Some((to, self.count(packet))),
+            Ok(packet) => Some((to, self.count(&to, packet, now))),
             Err(_) => {
                 self.end(ConnectionError::Expired, None);
                 None

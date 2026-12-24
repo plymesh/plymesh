@@ -1,6 +1,7 @@
 //! Nodes with several network interfaces.
 
 use super::*;
+use crate::policy::{Line, Tier};
 
 type End = (usize, ConnectionId);
 
@@ -68,7 +69,9 @@ impl World {
         let local =
             |c: &(usize, &Card)| Candidate { transport: Transport::Udp, addr: (ip(*c), 1).into() };
         let local = up.iter().map(local).collect();
-        self.nodes[node].set_nics(Nics { list, source_of: Arc::new(move |_| default) }, self.now);
+        let names = up.iter().map(|c| (ip(*c), format!("eth{}", c.0))).collect();
+        self.nodes[node]
+            .set_nics(Nics { list, source_of: Arc::new(move |_| default), names }, self.now);
         self.nodes[node].set_local(local, self.now);
     }
 
@@ -560,4 +563,122 @@ fn a_relay_that_returns_is_a_fallback_at_once() {
     w.wait(20 * SECOND, |w| w.nodes.iter().all(|n| !n.online_relays().is_empty()).then_some(()));
     w.run(SECOND);
     assert!(ends.iter().all(|e| w.nodes[e.0].paths(e.1).len() == 2));
+}
+
+/// How many packets left over each interface while something was sent, and through the relay.
+fn sent_over(w: &mut World, ends: [End; 2]) -> [u64; 3] {
+    let count = |w: &World| {
+        let mut all = [0; 3];
+        for p in w.nodes[ends[0].0].paths(ends[0].1) {
+            let i = match (&p.route, p.interface.as_deref()) {
+                (Route::Relay(_), _) => 2,
+                (_, Some("eth1")) => 1,
+                _ => 0,
+            };
+            all[i] += p.sent_packets;
+        }
+        all
+    };
+    let before = count(w);
+    w.transfer(ends[0], ends[1], 2 << 20, |_, _| {});
+    let after = count(w);
+    std::array::from_fn(|i| after[i] - before[i])
+}
+
+#[test]
+fn policies_can_choose_interfaces() {
+    let only = |line| Policy::new().line("x", line).tiers([Tier::fastest(["x"])]);
+    let (first, second) = (Line::any().interface("eth0"), Line::any().interface("*1"));
+    for nats in [[None; 2], [PORT; 2]] {
+        let (mut w, ends) = World::with_cards(12, nats);
+        w.run(4 * SECOND);
+        let (node, id) = ends[0];
+        w.nodes[node].set_policy(&only(second.clone()), w.now).unwrap();
+        let sent = sent_over(&mut w, ends);
+        assert!(sent[1] > 1500 && sent[0] < 100 && sent[2] < 100, "{sent:?}");
+        // A connection can have its own policy, which stays when the common one changes.
+        w.nodes[node].set_policy_of(id, Some(&only(first.clone())), w.now).unwrap();
+        w.nodes[node].set_policy(&only(second.clone()), w.now).unwrap();
+        let sent = sent_over(&mut w, ends);
+        assert!(sent[0] > 1500 && sent[1] < 100 && sent[2] < 100, "{sent:?}");
+        w.nodes[node].set_policy_of(id, None, w.now).unwrap();
+        let sent = sent_over(&mut w, ends);
+        assert!(sent[1] > 1500 && sent[0] < 100 && sent[2] < 100, "{sent:?}");
+        let traffic = w.nodes[node].traffic(id, w.now).unwrap();
+        assert!(!traffic.lines_fail, "{traffic:?}");
+        // Anything else is used if the interface disappears.
+        w.plug(node, 1, false);
+        let sent = sent_over(&mut w, ends);
+        assert!(sent[0] > 1500, "{sent:?}");
+        assert!(w.nodes[node].traffic(id, w.now).unwrap().lines_fail);
+        w.plug(node, 1, true);
+        w.run(5 * SECOND);
+        let sent = sent_over(&mut w, ends);
+        assert!(sent[1] > 1500 && sent[0] < 100, "{sent:?}");
+    }
+}
+
+/// Nobody told the nodes that they have a relay in common.
+#[test]
+fn a_relay_that_the_policy_names_is_used() {
+    for when in ["before", "common", "own", "never"] {
+        let mut w = World::new(2, 15);
+        w.udp_direct = true;
+        w.run(SECOND);
+        let line = Line::through(w.relay.key.node_id());
+        let policy = Policy::new().line("x", line).tiers([Tier::fastest(["x"])]);
+        if when == "before" {
+            w.nodes[0].set_policy(&policy, w.now).unwrap();
+        }
+        let id = w.connect(0, w.direct(1)).unwrap();
+        let ends = [(0, id), (1, w.accept(1))];
+        w.run(20 * SECOND);
+        let has_relay = |w: &World| w.nodes[0].paths(id).len() == 2;
+        assert_eq!(has_relay(&w), when == "before");
+        match when {
+            "common" => w.nodes[0].set_policy(&policy, w.now).unwrap(),
+            "own" => w.nodes[0].set_policy_of(id, Some(&policy), w.now).unwrap(),
+            _ => {}
+        }
+        w.run(SECOND);
+        assert_eq!(has_relay(&w), when != "never", "{when}");
+        let sent = sent_over(&mut w, ends);
+        assert_eq!([sent[0] > 1500, sent[2] > 1500], [when == "never", when != "never"], "{when}");
+    }
+}
+
+#[test]
+fn invalid_policies_change_nothing() {
+    let (mut w, ends) = World::with_cards(13, [None; 2]);
+    let (node, id) = ends[0];
+    let wrong = Policy::new().deny(["x"]);
+    assert!(w.nodes[node].set_policy(&wrong, w.now).is_err());
+    assert!(w.nodes[node].set_policy_of(id, Some(&wrong), w.now).is_err());
+    w.transfer(ends[0], ends[1], 1 << 20, |_, _| {});
+}
+
+/// The peer may never be there.
+#[test]
+fn relays_are_asked_less_often_after_a_while() {
+    let mut w = World::new(1, 14);
+    w.udp_direct = true;
+    let b = w.add(options(new_key(), vec![]));
+    let relay = w.relay_addr();
+    let to = w.direct(b).with_relay(relay);
+    let first = w.connect(0, to).unwrap();
+    let ends = [(0, first), (b, w.accept(b))];
+    let asked = |w: &mut World, time| {
+        let before = w.relay.lookups;
+        w.run(time);
+        w.relay.lookups - before
+    };
+    let first = asked(&mut w, 20 * SECOND);
+    assert!((15..=25).contains(&first), "{first}");
+    asked(&mut w, 1200 * SECOND);
+    let later = asked(&mut w, 600 * SECOND);
+    assert!((5..=15).contains(&later), "{later}");
+    // Nobody needs the answer any more.
+    ends.into_iter().for_each(|e| w.release(e));
+    w.run(60 * SECOND);
+    assert_eq!(asked(&mut w, 600 * SECOND), 0);
 }

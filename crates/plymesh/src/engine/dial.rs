@@ -13,7 +13,7 @@ use plymesh_proto::carrier::Remote;
 use plymesh_proto::identity::NodeId;
 use plymesh_proto::simultaneous::GRACE;
 
-use super::{CONNECT_TIMEOUT, ConnectError, Engine, Key, Owner, UNUSED, config, relay_of};
+use super::{CONNECT_TIMEOUT, ConnectError, Engine, Entry, Key, Owner, UNUSED, config, relay_of};
 use crate::addr::{Access, NodeAddr};
 use crate::nics::Nics;
 use crate::transport::Wakers;
@@ -219,11 +219,14 @@ impl Engine {
 
     /// Others may still be searching for the same node.
     pub(super) fn stop_search(&mut self, relays: &[u64], key: &Key) {
-        let dialing = self.peers.iter().any(|(k, p)| k.0 == key.0 && p.dial.is_some());
-        if dialing || self.connections.values().any(|e| e.key.0 == key.0 && e.seeks_relay()) {
+        if self.peers.iter().any(|(k, p)| k.0 == key.0 && p.dial.is_some()) {
             return;
         }
         for i in relays {
+            let seeks = |e: &Entry| e.key.0 == key.0 && e.sought().any(|r| r == *i);
+            if self.connections.values().any(seeks) {
+                continue;
+            }
             if let Some(h) = self.relays.get_mut(i) {
                 h.relay.forget(&key.0);
             }

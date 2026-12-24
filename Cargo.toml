@@ -31,3 +31,7 @@ zeroize = "1"
 unsafe_op_in_unsafe_fn = "deny"
 # Set by `cargo fuzz`.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+# Tests simulate hours of traffic. Assertions stay.
+[profile.dev]
+opt-level = 1

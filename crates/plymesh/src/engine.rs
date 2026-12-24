@@ -19,9 +19,10 @@ use plymesh_proto::{Error, Relayed, Time};
 
 use crate::addr::{Access, NodeAddr, RelayAddr};
 use crate::nics::Nics;
+use crate::policy::{InvalidPolicy, Policy, Relays, Rules};
 use crate::proxy::Proxy;
 use crate::relay::{self, Change, Relay};
-use crate::transport::{Connection, PathStats, Settings, Wakers};
+use crate::transport::{Connection, PathStats, Settings, Traffic, Wakers};
 use dial::Dial;
 
 mod dial;
@@ -154,11 +155,17 @@ struct Entry {
     timer: Option<Time>,
     /// Relays where the peer may be found, for the case that the direct path fails.
     seeking: Vec<u64>,
+    /// Relays that the policy names, if there is no way through them yet.
+    named: Vec<u64>,
+    /// One of its own.
+    has_policy: bool,
 }
 
 impl Entry {
-    fn seeks_relay(&self) -> bool {
-        !self.seeking.is_empty() && self.conn.error().is_none()
+    /// Relays where the peer is still being looked for.
+    fn sought(&self) -> impl Iterator<Item = u64> {
+        let all = self.seeking.iter().chain(&self.named).copied();
+        all.filter(|_| self.conn.error().is_none())
     }
 }
 
@@ -225,6 +232,9 @@ pub struct Engine {
     resolvers: Resolvers,
     relays: BTreeMap<u64, Home>,
     next_relay: u64,
+    rules: Arc<Rules>,
+    /// For rules that depend on which node a relay is.
+    relay_nodes: Arc<Relays>,
     next_sweep: Time,
     peers: HashMap<Key, Peer>,
     /// Peers with something to do at some time.
@@ -289,6 +299,8 @@ impl Engine {
             resolvers,
             relays: BTreeMap::new(),
             next_relay: 0,
+            rules: Arc::default(),
+            relay_nodes: Arc::default(),
             next_sweep: now + SWEEP_INTERVAL,
             peers: HashMap::new(),
             peer_timers: HashSet::new(),
@@ -343,6 +355,7 @@ impl Engine {
         relay.scouts = !self.relay_only;
         let id = self.next_relay;
         self.next_relay += 1;
+        self.relay_nodes.add(id, addr.node);
         self.relays.insert(id, Home { addr, relay, own, used: true });
         Ok(id)
     }
@@ -580,7 +593,7 @@ impl Engine {
                             self.peers_due = Some(Time::ZERO);
                         }
                     }
-                    let seeking = |e: &Entry| e.key.0 == node && e.seeking.contains(&relay);
+                    let seeking = |e: &Entry| e.key.0 == node && e.sought().any(|r| r == relay);
                     let ids: Vec<_> = self
                         .connections
                         .iter()
@@ -589,7 +602,11 @@ impl Engine {
                         .collect();
                     for id in ids {
                         if let Some(e) = self.connections.get_mut(&id) {
-                            e.seeking.clear();
+                            // One of them is enough.
+                            if e.seeking.contains(&relay) {
+                                e.seeking.clear();
+                            }
+                            e.named.retain(|r| *r != relay);
                         }
                         self.with(id, |c| c.add_remote(route, now));
                     }
@@ -605,18 +622,25 @@ impl Engine {
     fn sweep(&mut self, now: Time) {
         self.next_sweep = now + SWEEP_INTERVAL;
         self.drop_unused_links(now);
+        let mut sought = HashSet::new();
         for e in self.connections.values() {
-            let seeking = e.seeking.iter().filter(|_| e.seeks_relay()).copied();
-            for i in e.conn.remotes().filter_map(|r| relay_of(&r)).chain(seeking) {
+            sought.extend(e.sought().map(|r| (r, e.key.0)));
+            for i in e.conn.remotes().filter_map(|r| relay_of(&r)).chain(e.sought()) {
                 if let Some(h) = self.relays.get_mut(&i) {
                     h.used = true;
                 }
             }
         }
-        for i in self.peers.values().filter_map(|p| p.dial.as_ref()).flat_map(|d| &d.relays) {
-            if let Some(h) = self.relays.get_mut(i) {
-                h.used = true;
+        for (key, p) in &self.peers {
+            for i in p.dial.iter().flat_map(|d| &d.relays) {
+                sought.insert((*i, key.0));
+                if let Some(h) = self.relays.get_mut(i) {
+                    h.used = true;
+                }
             }
+        }
+        for (i, h) in &mut self.relays {
+            h.relay.forget_unless(|node| sought.contains(&(*i, *node)));
         }
         let mut last = Vec::new();
         for h in self.relays.values_mut().filter(|h| !h.own && !h.used) {
@@ -626,7 +650,13 @@ impl Engine {
             }
         }
         // Their TCP connections must be closed first, see `take_unused`.
-        self.relays.retain(|_, h| h.own || h.used || !h.relay.is_finished());
+        self.relays.retain(|id, h| {
+            let stays = h.own || h.used || !h.relay.is_finished();
+            if !stays {
+                self.relay_nodes.remove(*id);
+            }
+            stays
+        });
         self.relays.values_mut().for_each(|h| h.used = false);
         self.outgoing.extend(last);
         lock(&self.resolvers).retain(|key, _| self.peers.contains_key(key));
@@ -718,8 +748,10 @@ impl Engine {
         now: Time,
     ) -> Option<ConnectionId> {
         let larger = self.node_id() > key.0;
+        let rules = self.rules.clone();
         let mut conn =
-            Connection::new(e.session, larger, remote, &e.params, self.settings, now).ok()?;
+            Connection::new(e.session, larger, remote, &e.params, self.settings, rules, now)
+                .ok()?;
         if self.relay_only {
             conn.forbid_direct();
         }
@@ -737,10 +769,13 @@ impl Engine {
             queued: false,
             timer: None,
             seeking: Vec::new(),
+            named: Vec::new(),
+            has_policy: false,
         };
         self.connections.insert(id, entry);
         self.peers.entry(key).or_default().connections.insert(attempt, id);
         self.touch(id);
+        self.seek_named(id, now);
         Some(id)
     }
 
@@ -912,6 +947,51 @@ impl Engine {
         Some(out)
     }
 
+    /// Changes which paths data takes, for all connections without a policy of their own.
+    pub fn set_policy(&mut self, policy: &Policy, now: Time) -> Result<(), InvalidPolicy> {
+        self.rules = Arc::new(Rules::new(policy, self.relay_nodes.clone())?);
+        let common = self.connections.iter().filter(|(_, e)| !e.has_policy);
+        for id in common.map(|(id, _)| *id).collect::<Vec<_>>() {
+            let rules = self.rules.clone();
+            self.with(id, |c| c.set_policy(rules, now));
+            self.seek_named(id, now);
+        }
+        Ok(())
+    }
+
+    /// The same for one connection. `None` returns to the common policy.
+    pub fn set_policy_of(
+        &mut self,
+        id: ConnectionId,
+        policy: Option<&Policy>,
+        now: Time,
+    ) -> Result<(), InvalidPolicy> {
+        let rules = match policy {
+            Some(p) => Arc::new(Rules::new(p, self.relay_nodes.clone())?),
+            None => self.rules.clone(),
+        };
+        if let Some(e) = self.connections.get_mut(&id) {
+            e.has_policy = policy.is_some();
+            self.with(id, |c| c.set_policy(rules, now));
+            self.seek_named(id, now);
+        }
+        Ok(())
+    }
+
+    /// Looks for the peer at relays that the policy names, as far as this node knows them.
+    fn seek_named(&mut self, id: ConnectionId, now: Time) {
+        let Some(e) = self.connections.get_mut(&id) else { return };
+        let has = |relay: u64| e.conn.remotes().any(|r| relay_of(&r) == Some(relay));
+        let named = e.conn.named_relays();
+        let is_missing = |(i, h): &(&u64, &Home)| {
+            named.contains(&h.addr.node) && !h.relay.is_closed() && !has(**i)
+        };
+        let missing: Vec<_> = self.relays.iter().filter(is_missing).map(|(i, _)| *i).collect();
+        e.named.clone_from(&missing);
+        let node = e.key.0;
+        missing.into_iter().for_each(|relay| self.find(relay, node, now));
+    }
+
     /// How packets of a connection that is in use currently reach the peer.
     pub fn route(&self, id: ConnectionId) -> Option<Route> {
         self.route_of(self.connections.get(&id)?.conn.remote())
@@ -924,6 +1004,11 @@ impl Engine {
             Remote::Udp(addr) | Remote::UdpFrom { addr, .. } => Route::Direct(addr),
             Remote::Stream { addr, .. } => Route::DirectTcp(addr),
         })
+    }
+
+    /// What happens to the data of the application.
+    pub fn traffic(&self, id: ConnectionId, now: Time) -> Option<Traffic> {
+        Some(self.connections.get(&id)?.conn.traffic(now))
     }
 
     /// All ways to the peer that work, starting with the one in use.

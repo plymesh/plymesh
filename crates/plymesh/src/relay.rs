@@ -45,6 +45,8 @@ const MAX_ADDRESSES: usize = 4;
 const RESEND: Duration = Duration::from_millis(500);
 /// Lookups of nodes that are not connected are repeated less often.
 const LOOKUP_AGAIN: Duration = Duration::from_secs(1);
+/// After a long time.
+const MAX_LOOKUP_PAUSE: Duration = Duration::from_secs(60);
 /// After the relay refused one registration, for example because it was full.
 const REGISTER_AGAIN: Duration = Duration::from_secs(30);
 /// The relay forgets nodes it does not hear from for a minute.
@@ -229,7 +231,8 @@ pub struct Relay {
     state: State,
     attempts: Vec<(Remote, Attempt)>,
     /// Nodes to find.
-    wanted: Vec<NodeId>,
+    /// Nodes to look for, and since when.
+    wanted: Vec<(NodeId, Time)>,
     failures: u32,
     /// TCP and WebSocket connections that are being made.
     opening: usize,
@@ -600,22 +603,33 @@ impl Relay {
 
     /// Searches until the node was found or [`forget`](Self::forget) is called.
     pub fn find(&mut self, node: NodeId, now: Time) {
-        if !self.wanted.contains(&node) {
-            self.wanted.push(node);
+        match self.wanted.iter_mut().find(|(n, _)| *n == node) {
+            Some((_, since)) => *since = now,
+            None => self.wanted.push((node, now)),
+        }
+        if let State::Online(o) = &mut self.state {
+            for (_, _, due) in o.lookups.values_mut().filter(|(n, ..)| *n == node) {
+                *due = (*due).min(now + LOOKUP_AGAIN);
+            }
         }
         self.start_lookups(now);
     }
 
     pub fn forget(&mut self, node: &NodeId) {
-        self.wanted.retain(|n| n != node);
+        self.forget_unless(|n| n != node);
+    }
+
+    /// Ends the search for all other nodes.
+    pub fn forget_unless(&mut self, is_wanted: impl Fn(&NodeId) -> bool) {
+        self.wanted.retain(|(n, _)| is_wanted(n));
         if let State::Online(o) = &mut self.state {
-            o.lookups.retain(|_, (n, ..)| n != node);
+            o.lookups.retain(|_, (n, ..)| is_wanted(n));
         }
     }
 
     fn start_lookups(&mut self, now: Time) {
         let State::Online(o) = &mut self.state else { return };
-        for node in &self.wanted {
+        for (node, _) in &self.wanted {
             for address in self.registrations.iter().filter_map(|r| r.address) {
                 if !o.lookups.values().any(|(n, from, _)| n == node && *from == address) {
                     self.next_request += 1;
@@ -717,7 +731,10 @@ impl Relay {
                     self.forget(&node);
                     self.changes.push_back(Change::Found { node, local, peer });
                 } else if let Some((_, _, due)) = o.lookups.get_mut(&request) {
-                    *due = now + LOOKUP_AGAIN;
+                    // The longer it takes, the less often.
+                    let since = self.wanted.iter().find(|(n, _)| *n == node).map(|(_, at)| *at);
+                    let time = now.saturating_sub(since.unwrap_or(now));
+                    *due = now + (time / 20).clamp(LOOKUP_AGAIN, MAX_LOOKUP_PAUSE);
                 }
             }
             FromRelay::Refused { request, reason } => {

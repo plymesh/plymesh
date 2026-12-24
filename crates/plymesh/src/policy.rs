@@ -1,0 +1,595 @@
+//! Which paths the application's data takes.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use plymesh_proto::Time;
+use plymesh_proto::carrier::Remote;
+use plymesh_proto::identity::NodeId;
+
+use crate::nics::{Nics, in_network};
+
+/// Lines that need no definition.
+const BUILT_IN: [&str; 3] = ["direct", "relay", "all"];
+/// Lines are numbered, and sets of them are bits of a number.
+const MAX_LINES: usize = 64;
+
+/// Which paths the data of the application takes, depending on how much there is.
+///
+/// This only concerns what this node sends. Whoever wants to control which way data arrives
+/// has to set the policy of the other node.
+///
+/// ```
+/// use plymesh::{Line, Policy, Tier};
+///
+/// let policy = Policy::new()
+///     .line("wired", Line::direct().interface("en0"))
+///     .line("mobile", Line::direct().interface("en5").max_mbit(20.0))
+///     .tiers([
+///         Tier::fastest(["wired"]),
+///         // From 50 Mbit/s on, both at the same time.
+///         Tier::aggregate(["wired", "mobile"]).from_mbit(50.0),
+///     ]);
+/// ```
+///
+/// Without a policy, all direct paths are used at the same time if there is more to send than
+/// one can take, and a relay if there is no direct path.
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub struct Policy {
+    lines: Vec<(String, Line)>,
+    tiers: Vec<Tier>,
+    denied: Vec<String>,
+    keep: f64,
+    delay: Duration,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Policy {
+    /// The policy of nodes that have none.
+    pub fn new() -> Self {
+        Self {
+            lines: Vec::new(),
+            tiers: vec![Tier::aggregate(["direct"])],
+            denied: Vec::new(),
+            keep: 0.7,
+            delay: Duration::from_millis(2500),
+        }
+    }
+
+    /// Gives some paths a name. `direct`, `relay` and `all` are always there.
+    pub fn line(mut self, name: impl Into<String>, line: Line) -> Self {
+        self.lines.push((name.into(), line));
+        self
+    }
+
+    /// What to do from which data rate on. The first one has to begin at zero, and the others
+    /// follow in ascending order.
+    ///
+    /// The rate is what the application sends over one connection. It cannot be higher than
+    /// what the lines of the current tier can take, so use [`Tier::overflow`] to add a line
+    /// when others are full.
+    pub fn tiers(mut self, tiers: impl IntoIterator<Item = Tier>) -> Self {
+        self.tiers = tiers.into_iter().collect();
+        self
+    }
+
+    /// Never sends data of the application over these lines. If nothing else is left, it has
+    /// to wait. Relays are still used for finding other nodes.
+    pub fn deny<S: Into<String>>(mut self, lines: impl IntoIterator<Item = S>) -> Self {
+        self.denied = lines.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// When to return to a lower tier: after the rate was below this share of what the tier
+    /// begins at, for this long. By default 0.7 and 2.5 seconds.
+    pub fn step_down(mut self, share: f64, delay: Duration) -> Self {
+        (self.keep, self.delay) = (share, delay);
+        self
+    }
+}
+
+/// Some of the ways to a node. All conditions have to be met.
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub struct Line {
+    via: Via,
+    interface: Option<String>,
+    relay: Option<NodeId>,
+    peer_network: Option<(IpAddr, u8)>,
+    max_mbit: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    Any,
+    Direct,
+    Udp,
+    Tcp,
+    Relay,
+}
+
+impl Line {
+    fn new(via: Via) -> Self {
+        Self { via, interface: None, relay: None, peer_network: None, max_mbit: None }
+    }
+
+    /// Every path.
+    pub fn any() -> Self {
+        Self::new(Via::Any)
+    }
+
+    /// Without a relay, over UDP or TCP.
+    pub fn direct() -> Self {
+        Self::new(Via::Direct)
+    }
+
+    pub fn direct_udp() -> Self {
+        Self::new(Via::Udp)
+    }
+
+    pub fn direct_tcp() -> Self {
+        Self::new(Via::Tcp)
+    }
+
+    /// Through any relay.
+    pub fn relay() -> Self {
+        Self::new(Via::Relay)
+    }
+
+    /// Through the relay with this ID.
+    pub fn through(relay: NodeId) -> Self {
+        Self { relay: Some(relay), ..Self::relay() }
+    }
+
+    /// Over this local network interface, where `*` stands for any characters. Only direct
+    /// paths have one. If the interface does not exist now, there are no such paths.
+    pub fn interface(mut self, name: impl Into<String>) -> Self {
+        self.interface = Some(name.into());
+        self
+    }
+
+    /// To an address of the other node in this network, for example `100.64.0.0` with a
+    /// prefix length of 10.
+    pub fn peer_network(mut self, network: IpAddr, prefix_len: u8) -> Self {
+        self.peer_network = Some((network, prefix_len));
+        self
+    }
+
+    /// This node sends at most this many megabits per second here, with all connections that
+    /// have the same policy together. What other nodes send is not limited.
+    pub fn max_mbit(mut self, max: f64) -> Self {
+        self.max_mbit = Some(max);
+        self
+    }
+
+    fn matches(&self, remote: &Remote, nics: &Nics, relays: &Relays) -> bool {
+        let via = match (self.via, remote) {
+            (Via::Any, _) => true,
+            (Via::Relay, Remote::Relayed { relay, .. }) => {
+                self.relay.is_none_or(|r| relays.get(*relay) == Some(r))
+            }
+            (_, Remote::Relayed { .. }) | (Via::Relay, _) => false,
+            (Via::Udp, r) => r.is_udp(),
+            (Via::Tcp, r) => !r.is_udp(),
+            (Via::Direct, _) => true,
+        };
+        let ip = remote.addr().map(|a: SocketAddr| a.ip().to_canonical());
+        via && self
+            .peer_network
+            .is_none_or(|(net, len)| ip.is_some_and(|ip| len == 0 || in_network(ip, net, len)))
+            && self.interface.as_ref().is_none_or(|pattern| {
+                nics.interface_of(remote).is_some_and(|name| matches_glob(pattern, &name))
+            })
+    }
+}
+
+fn matches_glob(pattern: &str, name: &str) -> bool {
+    let Some((start, rest)) = pattern.split_once('*') else { return pattern == name };
+    let Some(name) = name.strip_prefix(start) else { return false };
+    (0..=name.len()).filter(|i| name.is_char_boundary(*i)).any(|i| matches_glob(rest, &name[i..]))
+}
+
+/// How to use lines if there are several, or several paths in one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Mode {
+    /// Only the path with the lowest delay.
+    Fastest,
+    /// The first line as long as it can take everything, then also the next one.
+    Overflow,
+    /// All at the same time, each as much as it can take.
+    Aggregate,
+}
+
+/// What to do from a certain data rate on.
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub struct Tier {
+    from_mbit: f64,
+    lines: Vec<String>,
+    mode: Mode,
+    waits: bool,
+}
+
+impl Tier {
+    fn new<S: Into<String>>(mode: Mode, lines: impl IntoIterator<Item = S>) -> Self {
+        let lines = lines.into_iter().map(Into::into).collect();
+        Self { from_mbit: 0.0, lines, mode, waits: false }
+    }
+
+    /// Uses only the path with the lowest delay among these lines.
+    pub fn fastest<S: Into<String>>(lines: impl IntoIterator<Item = S>) -> Self {
+        Self::new(Mode::Fastest, lines)
+    }
+
+    /// Uses the first of these lines, and others only for what does not fit there.
+    pub fn overflow<S: Into<String>>(lines: impl IntoIterator<Item = S>) -> Self {
+        Self::new(Mode::Overflow, lines)
+    }
+
+    /// Uses these lines at the same time if there is more to send than one can take.
+    pub fn aggregate<S: Into<String>>(lines: impl IntoIterator<Item = S>) -> Self {
+        Self::new(Mode::Aggregate, lines)
+    }
+
+    /// Begins at this many megabits per second instead of zero.
+    pub fn from_mbit(mut self, rate: f64) -> Self {
+        self.from_mbit = rate;
+        self
+    }
+
+    /// Waits if none of the lines works. Otherwise any other one is used then, except for
+    /// those that are denied.
+    pub fn or_wait(mut self) -> Self {
+        self.waits = true;
+        self
+    }
+}
+
+/// A [`Policy`] that makes no sense.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidPolicy(String);
+
+impl fmt::Display for InvalidPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid policy: {}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidPolicy {}
+
+/// The nodes that relays are, by their numbers.
+#[derive(Debug, Default)]
+pub struct Relays(Mutex<BTreeMap<u64, NodeId>>);
+
+impl Relays {
+    pub fn add(&self, relay: u64, node: NodeId) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(relay, node);
+    }
+
+    pub fn remove(&self, relay: u64) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&relay);
+    }
+
+    fn get(&self, relay: u64) -> Option<NodeId> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).get(&relay).copied()
+    }
+}
+
+/// A set of lines.
+pub type LineSet = u64;
+
+#[derive(Debug)]
+pub struct Rule {
+    /// Bytes per second.
+    pub from: f64,
+    /// In the order of the policy.
+    pub lines: Vec<usize>,
+    pub mode: Mode,
+    pub waits: bool,
+}
+
+/// A policy that was checked, for all connections that have it.
+#[derive(Debug)]
+pub struct Rules {
+    lines: Vec<(String, Line, Option<Mutex<Budget>>)>,
+    pub tiers: Vec<Rule>,
+    pub denied: LineSet,
+    /// Lines of tiers that are not denied, except for those that are always looked for.
+    pub sought: LineSet,
+    /// Relays of these lines, which are needed even if there is another one.
+    pub named: Vec<NodeId>,
+    limited: LineSet,
+    pub keep: f64,
+    pub delay: Duration,
+    relays: Arc<Relays>,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self::new(&Policy::new(), Arc::default()).expect("it is valid")
+    }
+}
+
+impl Rules {
+    pub fn new(policy: &Policy, relays: Arc<Relays>) -> Result<Self, InvalidPolicy> {
+        let error = |text: String| Err(InvalidPolicy(text));
+        let built_in = BUILT_IN.map(str::to_owned).into_iter();
+        let built_in = built_in.zip([Line::direct(), Line::relay(), Line::any()]);
+        let named: Vec<_> = built_in.chain(policy.lines.iter().cloned()).collect();
+        if named.len() > MAX_LINES {
+            return error(format!("more than {} lines", MAX_LINES - BUILT_IN.len()));
+        }
+        for (i, (name, line)) in named.iter().enumerate() {
+            if named[..i].iter().any(|(other, _)| other == name) {
+                return error(format!("the line {name:?} exists already"));
+            }
+            if line.max_mbit.is_some_and(|max| !max.is_finite() || max <= 0.0) {
+                return error(format!("the line {name:?} has no valid limit"));
+            }
+            if line
+                .peer_network
+                .is_some_and(|(net, len)| len > if net.is_ipv4() { 32 } else { 128 })
+            {
+                return error(format!("the line {name:?} has no valid network"));
+            }
+        }
+        let find = |name: &String, place: &str| {
+            let i = named.iter().position(|(n, _)| n == name);
+            i.ok_or_else(|| InvalidPolicy(format!("{place}: there is no line {name:?}")))
+        };
+        let mut tiers = Vec::new();
+        for (i, t) in policy.tiers.iter().enumerate() {
+            let place = format!("tier {}", i + 1);
+            let lines: Vec<_> =
+                t.lines.iter().map(|l| find(l, &place)).collect::<Result<_, _>>()?;
+            if lines.is_empty() {
+                return error(format!("{place} has no lines"));
+            }
+            if (0..lines.len()).any(|i| lines[..i].contains(&lines[i])) {
+                return error(format!("{place} has the same line twice"));
+            }
+            let from = t.from_mbit * 1e6 / 8.0;
+            let before = tiers.last().map(|t: &Rule| t.from);
+            match before {
+                None if from != 0.0 => return error("the first tier must begin at 0".into()),
+                Some(before) if !from.is_finite() || from <= before => {
+                    return error(format!("{place} must begin at a higher rate than the last"));
+                }
+                _ => {}
+            }
+            tiers.push(Rule { from, lines, mode: t.mode, waits: t.waits });
+        }
+        if tiers.is_empty() {
+            return error("there are no tiers".into());
+        }
+        if !(0.0..=1.0).contains(&policy.keep) {
+            return error("the share for returning to a lower tier must be from 0 to 1".into());
+        }
+        let denied = policy.denied.iter().map(|l| find(l, "deny"));
+        let denied = denied.collect::<Result<Vec<_>, _>>()?.iter().fold(0, |all, i| all | 1 << i);
+        let used = tiers.iter().flat_map(|t| &t.lines).fold(0, |all, i| all | 1 << i);
+        let sought = used & !denied & !((1 << BUILT_IN.len()) - 1);
+        let is_sought = |(i, _): &(usize, _)| sought >> i & 1 == 1;
+        let relays_sought = named.iter().enumerate().filter(is_sought);
+        let mut relay_ids: Vec<_> = relays_sought.filter_map(|(_, (_, l))| l.relay).collect();
+        relay_ids.sort_unstable();
+        relay_ids.dedup();
+        let lines: Vec<_> = named
+            .into_iter()
+            .map(|(name, line)| {
+                let budget = line.max_mbit.map(|max| Mutex::new(Budget::new(max * 1e6 / 8.0)));
+                (name, line, budget)
+            })
+            .collect();
+        let limited = lines.iter().enumerate().filter(|(_, l)| l.2.is_some());
+        Ok(Self {
+            limited: limited.fold(0, |all, (i, _)| all | 1 << i),
+            lines,
+            tiers,
+            denied,
+            sought,
+            named: relay_ids,
+            keep: policy.keep,
+            delay: policy.delay,
+            relays,
+        })
+    }
+
+    pub fn name(&self, line: usize) -> &str {
+        &self.lines[line].0
+    }
+
+    pub fn lines_of(&self, remote: &Remote, nics: &Nics) -> LineSet {
+        let matching =
+            |(_, l): &(usize, &(String, Line, _))| l.1.matches(remote, nics, &self.relays);
+        self.lines.iter().enumerate().filter(matching).fold(0, |all, (i, _)| all | 1 << i)
+    }
+
+    fn budgets(&self, lines: LineSet) -> impl Iterator<Item = &Mutex<Budget>> {
+        let limited = lines & self.limited;
+        let all = self.lines.iter().enumerate();
+        all.filter(move |(i, _)| limited >> i & 1 == 1).filter_map(|(_, l)| l.2.as_ref())
+    }
+
+    /// When a packet may be sent on a path that belongs to these lines, if there is a limit.
+    /// Nobody else gets this time.
+    pub fn reserve(&self, lines: LineSet, size: usize, now: Time) -> Option<Time> {
+        self.budgets(lines).map(|b| lock(b).reserve(size, now)).max()
+    }
+
+    /// More, or less, was sent than reserved.
+    pub fn correct(&self, lines: LineSet, bytes: i64, now: Time) {
+        self.budgets(lines).for_each(|b| lock(b).correct(bytes, now));
+    }
+
+    /// Bytes per second that may be sent on a path that belongs to these lines.
+    pub fn limit(&self, lines: LineSet) -> f64 {
+        self.budgets(lines).map(|b| lock(b).rate).fold(f64::INFINITY, f64::min)
+    }
+}
+
+fn lock(budget: &Mutex<Budget>) -> std::sync::MutexGuard<'_, Budget> {
+    budget.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Shares a rate between connections. Each gets the next free time, one after the other.
+#[derive(Debug)]
+struct Budget {
+    rate: f64,
+    next: Time,
+}
+
+/// What was not used can be made up for later, for example because a timer was late.
+const CREDIT: Duration = Duration::from_millis(20);
+
+impl Budget {
+    fn new(rate: f64) -> Self {
+        Self { rate, next: Time::ZERO }
+    }
+
+    fn reserve(&mut self, size: usize, now: Time) -> Time {
+        let at = self.next.max(now.saturating_sub(CREDIT));
+        self.next = at + Duration::from_secs_f64(size as f64 / self.rate);
+        at
+    }
+
+    fn correct(&mut self, bytes: i64, now: Time) {
+        let time = Duration::from_secs_f64(bytes.unsigned_abs() as f64 / self.rate);
+        self.next = match bytes < 0 {
+            true => self.next.saturating_sub(time),
+            false => self.next.max(now.saturating_sub(CREDIT)) + time,
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn problem(policy: Policy) -> String {
+        Rules::new(&policy, Arc::default()).unwrap_err().0
+    }
+
+    fn remote(addr: &str) -> Remote {
+        Remote::Udp(addr.parse().unwrap())
+    }
+
+    #[test]
+    fn mistakes_are_found() {
+        let line = |l: Line| problem(Policy::new().line("x", l));
+        let tiers = |t: &[Tier]| problem(Policy::new().tiers(t.iter().cloned()));
+        let any = || Tier::fastest(["all"]);
+        assert_eq!(tiers(&[]), "there are no tiers");
+        assert_eq!(tiers(&[any().from_mbit(1.0)]), "the first tier must begin at 0");
+        assert_eq!(tiers(&[Tier::fastest(["x"])]), "tier 1: there is no line \"x\"");
+        assert_eq!(tiers(&[Tier::fastest([""; 0])]), "tier 1 has no lines");
+        assert_eq!(tiers(&[Tier::fastest(["all", "all"])]), "tier 1 has the same line twice");
+        let late = "tier 3 must begin at a higher rate than the last";
+        for from in [2.0, 1.0, f64::NAN, f64::INFINITY] {
+            let all = [any(), any().from_mbit(2.0), any().from_mbit(from)];
+            assert_eq!(tiers(&all), late);
+        }
+        for max in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(line(Line::any().max_mbit(max)), "the line \"x\" has no valid limit");
+        }
+        let network = Line::any().peer_network([1, 2, 3, 4].into(), 33);
+        assert_eq!(line(network), "the line \"x\" has no valid network");
+        let twice = Policy::new().line("relay", Line::any());
+        assert_eq!(problem(twice), "the line \"relay\" exists already");
+        assert_eq!(problem(Policy::new().deny(["x"])), "deny: there is no line \"x\"");
+        let share = "the share for returning to a lower tier must be from 0 to 1";
+        assert_eq!(problem(Policy::new().step_down(1.1, MS)), share);
+        assert_eq!(problem(Policy::new().step_down(f64::NAN, MS)), share);
+        let many = |n: usize| (0..n).fold(Policy::new(), |p, i| p.line(i.to_string(), Line::any()));
+        assert_eq!(problem(many(62)), "more than 61 lines");
+        assert!(Rules::new(&many(61), Arc::default()).is_ok());
+    }
+
+    #[test]
+    fn names_of_interfaces_can_have_wildcards() {
+        for (pattern, name, expected) in [
+            ("en0", "en0", true),
+            ("en0", "en01", false),
+            ("en*", "en0", true),
+            ("en*", "en", true),
+            ("en*", "wlan0", false),
+            ("*", "", true),
+            ("*0", "en0", true),
+            ("*0", "en1", false),
+            ("以太网*", "以太网 2", true),
+            ("*网*2", "以太网 2", true),
+            ("w*n*1", "wlan0", false),
+        ] {
+            assert_eq!(matches_glob(pattern, name), expected, "{pattern} {name}");
+        }
+    }
+
+    #[test]
+    fn lines_contain_the_paths_they_describe() {
+        let relays = Arc::new(Relays::default());
+        let node = |i: u8| NodeId::from_bytes([i; 32]);
+        relays.add(5, node(1));
+        relays.add(6, node(2));
+        let through = |relay| {
+            let (local, peer) = (plymesh_proto::RelayAddress(1), plymesh_proto::RelayAddress(2));
+            Remote::Relayed { relay, local, peer }
+        };
+        let tcp = Remote::Stream { addr: "9.9.9.9:1".parse().unwrap(), connection: 1 };
+        let policy = Policy::new()
+            .line("udp", Line::direct_udp())
+            .line("tcp", Line::direct_tcp())
+            .line("hk", Line::through(node(2)))
+            .line("vpn", Line::direct().peer_network([100, 64, 0, 0].into(), 10))
+            .line("wifi", Line::any().interface("wl*"));
+        let rules = Rules::new(&policy, relays).unwrap();
+        let ip = |i: u8| IpAddr::from([10, 0, i, 1]);
+        let nics = Nics {
+            list: Vec::new(),
+            source_of: Arc::new(move |to| Some(ip(u8::from(to == IpAddr::from([9, 9, 9, 9]))))),
+            names: vec![(ip(0), "eth0".into()), (ip(1), "wlan0".into())],
+        };
+        let of = |r: Remote| {
+            let set = rules.lines_of(&r, &nics);
+            let names = (0..8).filter(|i| set >> i & 1 == 1).map(|i| rules.name(i));
+            names.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(of(remote("100.64.1.2:1")), "direct all udp vpn");
+        assert_eq!(of(remote("[::ffff:100.64.1.2]:1")), "direct all udp vpn");
+        assert_eq!(of(remote("100.128.1.2:1")), "direct all udp");
+        assert_eq!(of(remote("9.9.9.9:1")), "direct all udp wifi");
+        assert_eq!(of(tcp), "direct all tcp wifi");
+        assert_eq!(of(through(5)), "relay all");
+        assert_eq!(of(through(6)), "relay all hk");
+        assert_eq!(of(through(7)), "relay all");
+    }
+
+    #[test]
+    fn a_budget_is_shared_and_kept() {
+        let rules = Policy::new().line("x", Line::any().max_mbit(8.0)).line("y", Line::any());
+        let rules = Rules::new(&rules, Arc::default()).unwrap();
+        let (x, y) = (1 << 3, 1 << 4);
+        assert_eq!(rules.reserve(y, 1000, MS), None);
+        assert_eq!((rules.limit(x | y), rules.limit(y)), (1e6, f64::INFINITY));
+        // One packet each millisecond, after what is made up for.
+        let start = 1000 * MS;
+        let times: Vec<_> = (0..40).map(|_| rules.reserve(x | y, 1000, start).unwrap()).collect();
+        assert_eq!((times[0], times[20], times[39]), (980 * MS, start, 1019 * MS));
+        // Nothing else fits before.
+        rules.correct(x, 5000, start);
+        assert_eq!(rules.reserve(x, 1000, start), Some(1025 * MS));
+        rules.correct(x, -1000, start);
+        assert_eq!(rules.reserve(x, 1000, start), Some(1025 * MS));
+    }
+}

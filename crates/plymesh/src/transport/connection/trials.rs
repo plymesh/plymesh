@@ -12,7 +12,7 @@ use plymesh_proto::session::PathId;
 
 use super::super::path::Path;
 use super::Connection;
-use super::paths::rank;
+use super::traffic::Carriers;
 
 /// How long to measure, in round trips. A path that gets more room needs some to use it.
 const LENGTH: u32 = 6;
@@ -114,7 +114,7 @@ impl Connection {
     }
 
     /// Continues the trial, or starts one if it is time.
-    pub(super) fn on_trials(&mut self, lead: usize, now: Time) {
+    pub(super) fn on_trials(&mut self, carriers: &Carriers, now: Time) {
         if self.paths.len() < 2 {
             return;
         }
@@ -123,7 +123,7 @@ impl Connection {
                 p.merit.useless = false;
             }
         }
-        let Some(t) = &self.trial else { return self.start_trial(lead, now) };
+        let Some(t) = &self.trial else { return self.start_trial(carriers, now) };
         let (path, from, until, counted, is_paused) =
             (t.path, t.from, t.until, t.counted, t.is_paused);
         if now < from {
@@ -145,31 +145,31 @@ impl Connection {
         let (others, own) = (rate(before.0, after.0), rate(before.1, after.1));
         if !is_paused {
             p.merit.before = Some((others, own));
-            return self.start_trial(lead, now);
+            return self.start_trial(carriers, now);
         }
         let Some((with, own)) = p.merit.before.take() else { return };
         p.merit.add(others - with, own, now.saturating_sub(from), now);
     }
 
-    fn start_trial(&mut self, lead: usize, now: Time) {
+    fn start_trial(&mut self, carriers: &Carriers, now: Time) {
         let waits = |p: &Path| {
             let m = &p.merit;
             m.useless || m.before.is_none() && m.next.is_some_and(|at| now < at)
         };
-        if self.paths.iter().enumerate().all(|(i, p)| i == lead || waits(p)) || self.is_idle() {
+        let mut helping = carriers.paths.iter().skip(1).map(|(i, _)| &self.paths[*i]);
+        if helping.all(waits) || self.is_idle() {
             return;
         }
-        let kind = rank(&self.paths[lead].remote);
-        let takes_part = |p: &Path| p.usable && !p.merit.useless && rank(&p.remote) == kind;
-        let active: Vec<_> =
-            (0..self.paths.len()).filter(|i| takes_part(&self.paths[*i])).collect();
+        let takes_part = |i: &usize| !self.paths[*i].merit.useless;
+        let active: Vec<_> = carriers.paths.iter().map(|(i, _)| *i).filter(takes_part).collect();
         let is_ready = |p: &Path| !p.is_probing() && p.knows_speed();
         if active.len() < 2 || !active.iter().all(|i| is_ready(&self.paths[*i])) {
             return;
         }
+        let first = carriers.paths.first().map(|(i, _)| *i);
         let all: f64 = active.iter().map(|i| self.paths[*i].bandwidth()).sum();
         let mut due = None;
-        for i in active.iter().copied().filter(|i| *i != lead) {
+        for i in active.iter().copied().filter(|i| Some(*i) != first) {
             let p = &mut self.paths[i];
             let next = *p.merit.next.get_or_insert(now + START);
             let is_second = p.merit.before.is_some();

@@ -21,6 +21,7 @@ use super::frame::{Ack, Frame};
 use plymesh_proto::control::{Candidate, Candidates, Transport};
 
 mod multipath;
+mod policy;
 mod shared;
 
 const MS: Duration = Duration::from_millis(1);
@@ -68,8 +69,10 @@ fn sessions() -> [Session; 2] {
 fn pair_at(remote: Remote, settings: [Settings; 2]) -> [Connection; 2] {
     let [a, b] = sessions();
     let params = settings.map(|s| s.encode());
-    let a = Connection::new(a, false, remote, &params[1], settings[0], START).unwrap();
-    let b = Connection::new(b, true, remote, &params[0], settings[1], START).unwrap();
+    let a =
+        Connection::new(a, false, remote, &params[1], settings[0], Arc::default(), START).unwrap();
+    let b =
+        Connection::new(b, true, remote, &params[0], settings[1], Arc::default(), START).unwrap();
     [a, b]
 }
 
@@ -817,7 +820,9 @@ impl Hostile {
         let [mut session, victim] = sessions();
         let path = session.open_path().unwrap();
         let params = Settings::default().encode();
-        let victim = Connection::new(victim, true, remote(), &params, settings, START).unwrap();
+        let victim =
+            Connection::new(victim, true, remote(), &params, settings, Arc::default(), START)
+                .unwrap();
         (Self { session, path }, victim)
     }
 

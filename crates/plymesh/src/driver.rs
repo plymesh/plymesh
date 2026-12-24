@@ -199,6 +199,8 @@ pub struct Driver {
     /// Those of single network interfaces.
     nics: Vec<(Nic, Udp)>,
     next_nic: u32,
+    /// All addresses with the names of their interfaces.
+    interface_names: Vec<(IpAddr, String)>,
     single_interface: bool,
     /// Looked at first when waiting for sockets.
     turn: usize,
@@ -271,6 +273,7 @@ impl Driver {
             udp,
             nics: Vec::new(),
             next_nic: 0,
+            interface_names: Vec::new(),
             single_interface,
             turn: 0,
             tcp_local,
@@ -381,9 +384,13 @@ impl Driver {
             }
         }
         let list: Vec<_> = self.nics.iter().map(|(n, _)| n.clone()).collect();
-        if list != before {
+        let names = all.iter().flat_map(|i| i.networks.iter().map(|(ip, _)| (*ip, i.name.clone())));
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        if list != before || names != self.interface_names {
+            self.interface_names = names.clone();
             let now = self.shared.now();
-            self.shared.lock().set_nics(Nics { list, source_of: Arc::new(source_of) }, now);
+            self.shared.lock().set_nics(Nics { list, source_of: Arc::new(source_of), names }, now);
         }
     }
 

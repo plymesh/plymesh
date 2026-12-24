@@ -68,7 +68,8 @@ pub fn connection(data: &[u8]) {
         ..Settings::default()
     };
     let (params, w) = (settings.encode(), Waker::noop());
-    let mut victim = Connection::new(victim, true, remote, &params, settings, now).unwrap();
+    let mut victim =
+        Connection::new(victim, true, remote, &params, settings, Arc::default(), now).unwrap();
     let mut rest = data;
     while let Some(([kind, n], tail)) = rest.split_first_chunk::<2>() {
         rest = tail;
@@ -99,7 +100,7 @@ pub fn connection(data: &[u8]) {
                 };
                 let list = (2..4).filter(|i| n >> i & 1 == 1).map(nic).collect();
                 let source_of = Arc::new(|_| Some(IpAddr::from([10, 0, 0, 2])));
-                victim.set_nics(Arc::new(Nics { list, source_of }), now);
+                victim.set_nics(Arc::new(Nics { list, source_of, names: Vec::new() }), now);
             }
             _ => {
                 let content;

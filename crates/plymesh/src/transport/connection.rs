@@ -21,12 +21,16 @@ use super::frame::{
 use super::path::{Answer, Content, Control, Outcome, Path, Receiving};
 use super::probe::Prober;
 use crate::nics::Nics;
-use paths::{Role, TcpTarget};
+use crate::policy::Rules;
+use paths::{Role, TcpTarget, Turn};
+use traffic::Selection;
 use trials::Trial;
 
 mod paths;
+mod traffic;
 mod trials;
 
+pub use traffic::{TierChange, Traffic};
 pub use trials::Merit;
 
 /// Largest datagram.
@@ -345,6 +349,7 @@ pub struct Connection {
     /// When the path in use was chosen.
     chosen_at: Time,
     trial: Option<Trial>,
+    selection: Selection,
     /// The path in use is broken, and there is no other.
     is_lost: bool,
     relay_only: bool,
@@ -398,6 +403,7 @@ impl Connection {
         remote: Remote,
         params: &[u8],
         settings: Settings,
+        rules: Arc<Rules>,
         now: Time,
     ) -> Result<Self, Error> {
         let params = Params::decode(params).map_err(|v| Error::Decode(v.0))?;
@@ -420,6 +426,7 @@ impl Connection {
             peer_revision: None,
             chosen_at: now,
             trial: None,
+            selection: Selection::new(rules, now),
             is_lost: false,
             relay_only: false,
             side: side.into(),
@@ -1108,11 +1115,11 @@ impl Connection {
                 return self.seal_probe(to, &payload, now);
             }
             if let Some((to, packet)) = self.next_measurement(now) {
-                return Some((to, self.count(packet)));
+                return Some((to, self.count(&to, packet, now)));
             }
         }
         let (to, packet) = self.next_packet(now)?;
-        Some((to, self.count(packet)))
+        Some((to, self.count(&to, packet, now)))
     }
 
     fn look_at_links(&mut self, is_free: &dyn Fn(&Remote) -> bool) {
@@ -1141,30 +1148,32 @@ impl Connection {
             return self.session.seal(path, &payload, now).ok().map(|p| (to, p));
         }
         let lead = self.lead(now);
-        self.on_trials(lead, now);
+        let carriers = self.select(lead, now);
+        self.on_trials(&carriers, now);
         let mut faster = 0.0;
-        for (i, role) in self.roles(lead, now) {
+        for Turn { path: i, role, is_spare } in self.turns(lead, &carriers, now) {
             if self.paths[i].blocked {
                 continue;
             }
             let role = match role {
-                Role::Help { .. } => self.help(i, lead, faster),
+                Role::Help { .. } => self.help(i, carriers.paths[0].0, faster, is_spare),
                 role => role,
             };
             if let Some(packet) = self.next_packet_on(i, role, now) {
                 return Some((self.paths[i].remote, packet));
             }
-            faster += self.paths[i].bandwidth();
+            if role.has_data() {
+                faster += self.capacity(i);
+            }
         }
         None
     }
 
     fn next_packet_on(&mut self, i: usize, role: Role, now: Time) -> Option<Vec<u8>> {
-        if i != 0 && role != Role::None {
+        if i != 0 && role != Role::None && role != Role::Control {
             self.paths[i].resume(now);
         }
-        let has_role = matches!(role, Role::Lead | Role::Help { .. });
-        let repeats = has_role && self.is_idle() && self.overtake(i, now);
+        let repeats = role.has_data() && self.is_idle() && self.overtake(i, now);
         let mut next = self.next_payload(i, role, !repeats, now);
         if repeats && next.is_none() {
             // The peer has it already.
@@ -1182,7 +1191,13 @@ impl Connection {
         };
         if let Some(content) = content {
             let is_data = |c: &Content| matches!(c, Content::Stream { .. } | Content::Datagram);
-            if role != Role::None && content.iter().any(is_data) {
+            debug_assert!(
+                self.may_carry(&self.paths[i])
+                    || !content.iter().any(|c| matches!(c, Content::Stream { .. })),
+                "the policy denies this path"
+            );
+            if content.iter().any(is_data) && role != Role::None {
+                self.use_slot(i, now);
                 self.last_data = now;
                 self.paths[i].carried_at = Some(now);
             }
@@ -1199,7 +1214,8 @@ impl Connection {
         Some(packet)
     }
 
-    fn count(&mut self, packet: Vec<u8>) -> Vec<u8> {
+    fn count(&mut self, to: &Remote, packet: Vec<u8>, now: Time) -> Vec<u8> {
+        self.spend(to, packet.len(), now);
         self.stats.sent_packets += 1;
         self.stats.sent_bytes += packet.len() as u64;
         packet
@@ -1234,15 +1250,18 @@ impl Connection {
         let mut out = Vec::with_capacity(MAX_PAYLOAD);
         let mut content = Vec::new();
         let ack_due = self.is_ack_due(i, now);
-        let wants = match role {
-            Role::Lead => {
-                !self.controls.is_empty()
-                    || !self.datagrams_out.is_empty()
-                    || !self.ready.is_empty()
-            }
+        let mut has_data = match role {
+            Role::Lead | Role::Data => !self.datagrams_out.is_empty() || !self.ready.is_empty(),
             Role::Help { .. } => !self.ready.is_empty(),
-            Role::Probe | Role::None => false,
+            _ => false,
         };
+        let is_empty = !has_data;
+        let mut limit = None;
+        if has_data && self.paths[i].has_room() {
+            limit = self.allowed_at(i, now).filter(|at| now < *at);
+            has_data = limit.is_none();
+        }
+        let wants = has_data || role.has_controls() && !self.controls.is_empty();
         let path = &mut self.paths[i];
         let mut ping = path.is_probe_due();
         let mut may_send = false;
@@ -1252,9 +1271,10 @@ impl Connection {
         }
         if !wants {
             path.on_nothing_to_send();
-            if role == Role::Lead {
-                self.cancel_trial(now);
-            }
+        }
+        path.send_at = path.send_at.or(limit);
+        if is_empty && matches!(role, Role::Lead | Role::Data) {
+            self.cancel_trial(now);
         }
         if with_acks && (ack_due || may_send) {
             let mut crowded = false;
@@ -1277,13 +1297,13 @@ impl Connection {
         }
         let acks = content.len();
         if may_send {
-            if matches!(role, Role::Lead | Role::Probe) {
+            if role.has_controls() || role == Role::Probe {
                 self.put_controls(&mut out, &mut content, now);
             }
-            if role == Role::Lead {
+            if has_data && matches!(role, Role::Lead | Role::Data) {
                 self.put_datagrams(&mut out, &mut content);
             }
-            if role != Role::None {
+            if has_data || role == Role::Probe {
                 let only_new = role == Role::Help { only_new: true };
                 self.put_streams(only_new, &mut out, &mut content);
             }
@@ -1383,6 +1403,7 @@ impl Connection {
         while let Some(d) = self.datagrams_out.front()
             && out.len() + 1 + number_len(d.len() as u64) + d.len() <= MAX_PAYLOAD
         {
+            self.selection.count(d.len() as u64);
             Frame::Datagram(d).encode(out);
             self.datagrams_out.pop_front();
             content.push(Content::Datagram);
@@ -1433,6 +1454,7 @@ impl Connection {
                 }
             };
             self.data_sent += buffer.sent() - before;
+            self.selection.count(buffer.sent() - before);
             let fin = s.send.end != End::Open && range.end == buffer.end();
             if fin && s.send.end == End::Due {
                 s.send.end = End::Sent;
@@ -1471,10 +1493,15 @@ impl Connection {
         if self.main().blocked {
             return always.chain(timeout.filter(|_| self.fallback(now).is_some())).min();
         }
-        let wants =
-            !self.controls.is_empty() || !self.datagrams_out.is_empty() || !self.ready.is_empty();
-        let lead = &self.paths[self.lead(now)];
-        let send_now = wants && lead.has_room() && lead.send_at.is_none() && !lead.blocked;
+        let can_send = |i: usize| {
+            let p = &self.paths[i];
+            p.has_room() && p.send_at.is_none() && !p.blocked
+        };
+        let lead = self.lead(now);
+        let has_data = !self.datagrams_out.is_empty() || !self.ready.is_empty();
+        let first = || self.carriers(lead, now).paths.first().map(|(i, _)| *i);
+        let send_now = !self.controls.is_empty() && can_send(lead)
+            || has_data && first().is_some_and(can_send);
         self.receiving
             .values()
             .filter_map(Receiving::ack_at)
