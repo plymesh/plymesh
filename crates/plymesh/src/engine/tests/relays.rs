@@ -534,3 +534,138 @@ fn any_way_is_found_after_any_change() {
         assert_eq!(uses_proxy(&w, 1), left == 3, "seed {seed}");
     }
 }
+
+fn relay_of_path(p: &PathInfo) -> Option<NodeId> {
+    match p.route {
+        Route::Relay(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// Two nodes that use both relays.
+fn with_two_relays(seed: u64, direct: bool) -> (World, [(usize, ConnectionId); 2]) {
+    with_relays(seed, direct, true)
+}
+
+/// The second one may start later.
+fn with_relays(seed: u64, direct: bool, second_up: bool) -> (World, [(usize, ConnectionId); 2]) {
+    let mut w = World::new(0, seed);
+    (w.udp_direct, w.second_up) = (direct, second_up);
+    let both = [w.relay_addr(), w.second_addr()].map(|r| (r, vec![Access::Listed]));
+    let nodes = [(); 2].map(|()| w.add(options(new_key(), both.to_vec())));
+    w.run(SECOND);
+    let ends = connected(&mut w, nodes[0], nodes[1]);
+    w.run(2 * SECOND);
+    (w, ends)
+}
+
+fn relays_in_use(w: &World, (node, id): (usize, ConnectionId)) -> usize {
+    let paths = w.nodes[node].paths(id);
+    paths.iter().filter_map(relay_of_path).collect::<HashSet<_>>().len()
+}
+
+#[test]
+fn a_second_relay_is_ready_if_there_is_no_direct_path() {
+    for seed in 0..10 {
+        let (w, ends) = with_two_relays(seed, false);
+        assert!(ends.iter().all(|e| relays_in_use(&w, *e) == 2));
+        let (w, ends) = with_two_relays(seed, true);
+        assert!(ends.iter().all(|e| is_direct(&w, *e) && relays_in_use(&w, *e) >= 1));
+    }
+}
+
+/// Small amounts take both ways, so nothing is lost and nothing has to be repeated.
+#[test]
+fn nothing_is_lost_when_one_of_two_relays_stops() {
+    for seed in 0..10 {
+        for first in [true, false] {
+            let (mut w, ends) = with_two_relays(seed, false);
+            let [(a, id), (b, other)] = ends;
+            let mut received = BTreeSet::new();
+            for i in 0..600u32 {
+                if i == 200 {
+                    let t = w.nodes[a].traffic(id, w.now).unwrap().remove(0);
+                    assert_eq!(t.protection, Some(crate::transport::Protection::Relay));
+                    if first {
+                        w.relay_up = false;
+                    } else {
+                        w.second_up = false;
+                    }
+                }
+                let data = [&i.to_be_bytes()[..], &[0; 200]].concat();
+                assert!(w.nodes[a].with(id, |c| c.send_datagram(&data)).unwrap().unwrap());
+                w.run(10 * MS);
+                let next = |w: &mut World| {
+                    w.nodes[b].with(other, |c| c.recv_datagram(Waker::noop())).unwrap().ok()
+                };
+                while let Some(d) = next(&mut w) {
+                    received.insert(u32::from_be_bytes(d[..4].try_into().unwrap()));
+                }
+            }
+            let missing: Vec<_> = (0..590).filter(|i| !received.contains(i)).collect();
+            assert!(missing.is_empty(), "{missing:?} {seed} {first}");
+            // Both are used again when it is back.
+            w.run(20 * SECOND);
+            assert!(ends.iter().all(|e| relays_in_use(&w, *e) == 1));
+            (w.relay_up, w.second_up) = (true, true);
+            w.run(100 * SECOND);
+            assert!(ends.iter().all(|e| relays_in_use(&w, *e) == 2), "{seed} {first}");
+        }
+    }
+}
+
+/// Large amounts go on after a short pause.
+#[test]
+fn connections_change_to_the_other_relay() {
+    for seed in 0..10 {
+        let (mut w, ends) = with_two_relays(seed, false);
+        let (mut last, mut longest) = ((w.now, 0), Duration::ZERO);
+        w.transfer(ends[0], ends[1], 6 << 20, |w, received| {
+            w.relay_up = received < 1 << 20;
+            if received > last.1 {
+                longest = longest.max(w.now - last.0);
+                last = (w.now, received);
+            }
+        });
+        assert!(longest < 700 * MS, "{longest:?} {seed}");
+    }
+}
+
+/// The direct path fails, and the only known relay as well.
+#[test]
+fn another_relay_is_found_later() {
+    for seed in 0..10 {
+        let (mut w, ends) = with_two_relays(seed, true);
+        w.relay_up = false;
+        w.run(100 * SECOND);
+        w.udp_direct = false;
+        w.transfer(ends[0], ends[1], 1 << 20, |_, _| {});
+        assert!(ends.iter().all(|e| relays_in_use(&w, *e) == 1));
+        w.relay_up = true;
+        w.run(100 * SECOND);
+        assert!(ends.iter().all(|e| relays_in_use(&w, *e) == 2), "{seed}");
+    }
+}
+
+#[test]
+fn relays_that_start_later_are_used() {
+    for seed in 0..10 {
+        let (mut w, ends) = with_relays(seed, false, false);
+        w.run(200 * SECOND);
+        assert!(ends.iter().all(|e| relays_in_use(&w, *e) == 1));
+        w.second_up = true;
+        w.run(130 * SECOND);
+        assert!(ends.iter().all(|e| relays_in_use(&w, *e) == 2), "{seed}");
+        // There was enough with a direct path and one relay, until that one stopped.
+        let (mut w, ends) = with_relays(seed, true, false);
+        w.run(100 * SECOND);
+        w.second_up = true;
+        w.run(130 * SECOND);
+        assert!(ends.iter().all(|e| relays_in_use(&w, *e) == 1));
+        w.relay_up = false;
+        w.run(130 * SECOND);
+        assert!(ends.iter().all(|e| relays_in_use(&w, *e) == 1), "{seed}");
+        w.udp_direct = false;
+        w.transfer(ends[0], ends[1], 1 << 20, |_, _| {});
+    }
+}

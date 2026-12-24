@@ -645,6 +645,10 @@ impl Relay {
         self.start_lookups(now);
     }
 
+    pub fn is_looking_for(&self, node: &NodeId) -> bool {
+        self.wanted.iter().any(|(n, _)| n == node)
+    }
+
     pub fn forget(&mut self, node: &NodeId) {
         self.forget_unless(|n| n != node);
     }

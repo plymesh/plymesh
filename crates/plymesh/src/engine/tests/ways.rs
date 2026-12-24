@@ -126,7 +126,7 @@ fn losing_an_interface_does_not_interrupt_relayed_connections() {
                     true => w.silence(n, card, false),
                     false => w.plug(n, card, true),
                 }
-                w.run(65 * SECOND);
+                w.run(20 * SECOND);
                 assert_eq!(w.ways(ends[lost]), ["eth0", "eth1"], "{silent}");
                 assert_eq!(w.relay.handshakes, 2);
             }
@@ -220,5 +220,26 @@ fn nodes_keep_to_the_limit_of_the_relay_on_all_ways_together() {
         w.transfer(ends[0], ends[1], 8 << 20, |_, _| {});
         let time = (w.now - start).as_secs_f64();
         assert!((8.0..9.5).contains(&time), "{time} {features:?}");
+    }
+}
+
+/// The second interfaces appear later, so there is no reason to try all combinations.
+#[test]
+fn one_interface_can_fail_on_each_side() {
+    for seed in 0..10 {
+        for (card, other) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let mut w = World::new(0, seed);
+            let nodes = [w.add_with_cards(&[None; 2]), w.add_with_cards(&[None; 2])];
+            nodes.iter().for_each(|n| w.plug(*n, 1, false));
+            let ends = connected(&mut w, nodes[0], nodes[1]);
+            w.run(60 * SECOND);
+            nodes.iter().for_each(|n| w.plug(*n, 1, true));
+            w.run(5 * SECOND);
+            let pause = longest_pause(&mut w, ends, |w| {
+                w.silence(nodes[0], card, true);
+                w.silence(nodes[1], other, true);
+            });
+            assert!(pause < 450 * MS, "{pause:?} {seed} {card} {other}");
+        }
     }
 }

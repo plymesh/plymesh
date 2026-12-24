@@ -131,7 +131,7 @@ impl World {
             }
         }
         let n = index(to).filter(|n| !self.cards.contains_key(n))?;
-        (n == RELAY || n < self.nodes.len()).then_some((n, Remote::Udp(source)))
+        (is_relay(n) || n < self.nodes.len()).then_some((n, Remote::Udp(source)))
     }
 
     fn arrive(
@@ -453,56 +453,72 @@ fn nothing_is_sent_directly_if_only_relays_may_be_used() {
     assert!(w.nodes[a].addr().direct.is_empty());
 }
 
+/// Transfers data in both directions while interfaces, NATs and relays do anything.
+fn survive(seed: u64, two_relays: bool) {
+    let mut w = World::new(0, seed);
+    w.udp_direct = !two_relays;
+    let kinds = [None, PORT, Some(NatKind::Symmetric), Some(NatKind::Address)];
+    let nodes: [usize; 2] = std::array::from_fn(|_| {
+        let nats: [_; 2] = std::array::from_fn(|_| kinds[w.rng.below(4) as usize]);
+        let mut relays = vec![(w.relay_addr(), vec![Access::Listed])];
+        relays.extend(two_relays.then(|| (w.second_addr(), vec![Access::Listed])));
+        let n = w.add(options(new_key(), relays));
+        w.add_cards(n, &nats);
+        n
+    });
+    let ends = connected(&mut w, nodes[0], nodes[1]);
+    let (mut events, mut next) = (Vec::new(), w.now);
+    for sender in [0, 1, 0, 1] {
+        w.transfer(ends[sender], ends[1 - sender], 3 << 20, |w, _| {
+            if w.now < next {
+                return;
+            }
+            next = w.now + MS * (20 + w.rng.below(3000) as u32);
+            let (n, card) = (nodes[w.rng.below(2) as usize], w.rng.below(2) as usize);
+            let event = w.rng.below(8);
+            events.push((w.now, event, n, card));
+            match event {
+                0..3 => {
+                    let up = w.cards[&n][card].up;
+                    w.plug(n, card, !up);
+                }
+                3 | 4 => {
+                    let silent = w.cards[&n][card].silent;
+                    w.silence(n, card, !silent);
+                }
+                5 if two_relays => {
+                    (w.relay_up, w.second_up) =
+                        [(true, true), (true, false), (false, true)][w.rng.below(3) as usize];
+                }
+                5 => w.udp_direct = !w.udp_direct,
+                6 => w.loss = w.rng.below(4) * 3,
+                _ => w.restart_relay(),
+            }
+            // One way stays open.
+            if !w.cards[&n].iter().any(|c| c.up && !c.silent) {
+                w.silence(n, card, false);
+                w.plug(n, card, true);
+            }
+        });
+    }
+    for end in ends {
+        assert_eq!(w.error(end), None, "seed {seed}: {events:?}");
+        w.release(end);
+    }
+    w.loss = 0;
+    w.run(40 * SECOND);
+    w.assert_clean();
+}
+
 #[test]
 fn connections_survive_any_change_of_the_interfaces() {
     // The last one is rare, like that of `connections_survive_any_change_of_the_network`.
-    for seed in (0..60).chain([1032]) {
-        let mut w = World::new(0, seed);
-        w.udp_direct = true;
-        let kinds = [None, PORT, Some(NatKind::Symmetric), Some(NatKind::Address)];
-        let nodes: [usize; 2] = std::array::from_fn(|_| {
-            let nats: [_; 2] = std::array::from_fn(|_| kinds[w.rng.below(4) as usize]);
-            w.add_with_cards(&nats)
-        });
-        let ends = connected(&mut w, nodes[0], nodes[1]);
-        let (mut events, mut next) = (Vec::new(), w.now);
-        for sender in [0, 1, 0, 1] {
-            w.transfer(ends[sender], ends[1 - sender], 3 << 20, |w, _| {
-                if w.now < next {
-                    return;
-                }
-                next = w.now + MS * (20 + w.rng.below(3000) as u32);
-                let (n, card) = (nodes[w.rng.below(2) as usize], w.rng.below(2) as usize);
-                let event = w.rng.below(8);
-                events.push((w.now, event, n, card));
-                match event {
-                    0..3 => {
-                        let up = w.cards[&n][card].up;
-                        w.plug(n, card, !up);
-                    }
-                    3 | 4 => {
-                        let silent = w.cards[&n][card].silent;
-                        w.silence(n, card, !silent);
-                    }
-                    5 => w.udp_direct = !w.udp_direct,
-                    6 => w.loss = w.rng.below(4) * 3,
-                    _ => w.restart_relay(),
-                }
-                // One way stays open.
-                if !w.cards[&n].iter().any(|c| c.up && !c.silent) {
-                    w.silence(n, card, false);
-                    w.plug(n, card, true);
-                }
-            });
-        }
-        for end in ends {
-            assert_eq!(w.error(end), None, "seed {seed}: {events:?}");
-            w.release(end);
-        }
-        w.loss = 0;
-        w.run(40 * SECOND);
-        w.assert_clean();
-    }
+    (0..60).chain([1032]).for_each(|seed| survive(seed, false));
+}
+
+#[test]
+fn connections_survive_any_change_of_the_ways_to_relays() {
+    (0..60).for_each(|seed| survive(seed, true));
 }
 
 /// The receiver only sends acknowledgements, so it does not notice that its path is broken,

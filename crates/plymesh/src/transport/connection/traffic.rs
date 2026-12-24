@@ -355,7 +355,7 @@ impl Connection {
                 (
                     Remote::Relayed { relay: a, peer: x, .. },
                     Remote::Relayed { relay, peer, .. },
-                ) => a == relay && x != peer,
+                ) => a != relay || x != peer,
                 _ => family(i) == family(first) && ip(i) != ip(first),
             };
             (

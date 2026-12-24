@@ -185,8 +185,7 @@ impl Connection {
         self.selection.rules.relays.link(remote).unwrap_or(*remote).socket()
     }
 
-    /// Whether a path through the relay of another one helps because it uses other
-    /// interfaces.
+    /// Whether a path through a relay helps because it uses another relay or other interfaces.
     fn is_other_way(&self, remote: &Remote) -> bool {
         let Remote::Relayed { relay, local, peer } = *remote else { return false };
         let through = |r: Remote| match r {
@@ -195,7 +194,7 @@ impl Connection {
         };
         let works = || self.paths().filter_map(|p| through(p.remote));
         if works().next().is_none() {
-            return false;
+            return self.wants_relay();
         }
         let socket = self.socket_of(remote);
         let is_direct = |p: PathStats| rank(&p.remote) == 0 && p.remote.socket() == socket;
@@ -208,6 +207,27 @@ impl Connection {
         is_new
             || works().all(|(_, p)| p != peer)
             || is_apart((local, peer)) && !works().any(is_apart)
+    }
+
+    /// Whether another relay should be found, if there is one: a direct path needs one in case
+    /// it fails, and without a direct path, there should be two.
+    pub fn wants_relay(&self) -> bool {
+        let mut has_direct = false;
+        let mut first = None;
+        for p in self.paths() {
+            match p.remote {
+                Remote::Relayed { relay, .. } if first.is_some_and(|f| f != relay) => return false,
+                Remote::Relayed { relay, .. } => first = Some(relay),
+                _ => has_direct = true,
+            }
+        }
+        first.is_none() || !has_direct
+    }
+
+    /// Whether the peer was found there. It may not be there any more.
+    pub fn knows_relay(&self, relay: u64) -> bool {
+        let is_there = |r: Remote| matches!(r, Remote::Relayed { relay: i, .. } if i == relay);
+        self.prober.remotes().chain(self.remotes()).any(is_there)
     }
 
     /// Like [`add_remote`](Self::add_remote) for a UDP address and all interfaces.

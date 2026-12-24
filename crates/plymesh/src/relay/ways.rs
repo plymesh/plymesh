@@ -60,18 +60,11 @@ impl Online {
         let own = nics.interface_of(&self.remote);
         for w in &self.others {
             let works = w.pings == 0 && w.observed.is_some();
-            if !works {
-                continue;
-            }
-            if let Some(e) = self.extras.iter_mut().find(|e| e.remote == w.remote) {
-                // It did not work, but does so again.
-                if e.tries > MAX_PINGS {
-                    e.due = now;
-                }
-                continue;
-            }
-            // The system may have chosen the same one for the usual socket.
-            if own.is_some() && nics.interface_of(&w.remote) == own {
+            if !works
+                || self.extras.iter().any(|e| e.remote == w.remote)
+                // The system may have chosen the same one for the usual socket.
+                || own.is_some() && nics.interface_of(&w.remote) == own
+            {
                 continue;
             }
             let is_unused = |n: &u8| self.extras.iter().all(|e| e.number != *n);

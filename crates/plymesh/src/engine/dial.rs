@@ -13,7 +13,7 @@ use plymesh_proto::carrier::Remote;
 use plymesh_proto::identity::NodeId;
 use plymesh_proto::simultaneous::GRACE;
 
-use super::{CONNECT_TIMEOUT, ConnectError, Engine, Entry, Key, Owner, UNUSED, config, relay_of};
+use super::{CONNECT_TIMEOUT, ConnectError, Engine, Entry, Key, Owner, UNUSED, config};
 use crate::addr::{Access, NodeAddr};
 use crate::nics::Nics;
 use crate::transport::Wakers;
@@ -391,21 +391,17 @@ impl Engine {
     }
 
     /// The new connection may find a better path, or need another one later.
-    fn keep_ways(&mut self, id: u64, ways: Vec<Way>, mut relays: Vec<u64>, now: Time) {
+    fn keep_ways(&mut self, id: u64, ways: Vec<Way>, relays: Vec<u64>, now: Time) {
         let Some(e) = self.connections.get_mut(&id) else { return };
         for way in ways {
             match way {
-                Way::To(remote) => {
-                    relays.retain(|r| Some(*r) != relay_of(&remote));
-                    match remote.addr().filter(|_| remote.is_udp()) {
-                        Some(addr) => e.conn.add_udp(addr, now),
-                        None => e.conn.add_remote(remote, now),
-                    }
-                }
+                Way::To(remote) => match remote.addr().filter(|_| remote.is_udp()) {
+                    Some(addr) => e.conn.add_udp(addr, now),
+                    None => e.conn.add_remote(remote, now),
+                },
                 Way::Tcp(addr) => e.conn.add_tcp(addr, now),
             }
         }
-        // One of them is enough.
-        e.seeking = if relay_of(&e.conn.remote()).is_some() { Vec::new() } else { relays };
+        e.relays = relays;
     }
 }

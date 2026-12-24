@@ -156,8 +156,8 @@ struct Entry {
     /// Waits in the queue for sending.
     queued: bool,
     timer: Option<Time>,
-    /// Relays where the peer may be found, for the case that the direct path fails.
-    seeking: Vec<u64>,
+    /// Relays where the peer may be found.
+    relays: Vec<u64>,
     /// Relays that the policy names, if there is no way through them yet.
     named: Vec<u64>,
     /// One of its own.
@@ -165,10 +165,13 @@ struct Entry {
 }
 
 impl Entry {
-    /// Relays where the peer is still being looked for.
+    /// Relays where the peer is still being looked for. A direct path needs one in case it
+    /// fails. Without one, there should be two for the same reason.
     fn sought(&self) -> impl Iterator<Item = u64> {
-        let all = self.seeking.iter().chain(&self.named).copied();
-        all.filter(|_| self.conn.error().is_none())
+        let is_open = self.conn.error().is_none();
+        let wants_more = is_open && self.conn.wants_relay();
+        let others = self.relays.iter().filter(move |r| wants_more && !self.conn.knows_relay(**r));
+        others.chain(self.named.iter().filter(move |_| is_open)).copied()
     }
 }
 
@@ -620,10 +623,6 @@ impl Engine {
                         .collect();
                     for id in ids {
                         if let Some(e) = self.connections.get_mut(&id) {
-                            // One of them is enough.
-                            if e.seeking.contains(&relay) {
-                                e.seeking.clear();
-                            }
                             e.named.retain(|r| *r != relay);
                         }
                         self.with(id, |c| c.add_remote(route, now));
@@ -670,6 +669,12 @@ impl Engine {
         }
         for (i, h) in &mut self.relays {
             h.relay.forget_unless(|node| sought.contains(&(*i, *node)));
+        }
+        // Some may be needed again.
+        for (i, node) in sought {
+            if self.relays.get(&i).is_some_and(|h| !h.relay.is_looking_for(&node)) {
+                self.find(i, node, now);
+            }
         }
         let mut last = Vec::new();
         for h in self.relays.values_mut().filter(|h| !h.own && !h.used) {
@@ -798,7 +803,7 @@ impl Engine {
             quiet_at: None,
             queued: false,
             timer: None,
-            seeking: Vec::new(),
+            relays: Vec::new(),
             named: Vec::new(),
             has_policy: false,
         };

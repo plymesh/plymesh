@@ -517,6 +517,49 @@ async fn a_little_data_takes_two_ways() {
     assert_eq!(arrived, Vec::from_iter(0..200));
 }
 
+/// Nodes that cannot reach each other directly use two relays.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_two_relays_can_stop() {
+    let dirs = [(); 2].map(|()| TempDir::new());
+    let mut relays = [0, 1].map(|i| Some(Relay::start(&dirs[i], NO_LIMIT)));
+    let node = || {
+        let builder = Endpoint::builder().protocol(PROTOCOL).relay_only();
+        let add = |b: plymesh::Builder, r: &Relay| b.relay(relay_addr(r), token());
+        relays.iter().flatten().fold(builder, add).start().unwrap()
+    };
+    let ends = [node(), node()];
+    let ab = timeout(LIMIT, ends[0].connect(ends[1].node_id(), PROTOCOL)).await.unwrap().unwrap();
+    let ba = ends[1].accept().await.unwrap();
+    let started = Instant::now();
+    let is_through = |r: &Relay| ab.paths().iter().any(|p| p.route == Route::Relay(r.id));
+    while !relays.iter().flatten().all(is_through) {
+        assert!(started.elapsed() < LIMIT, "{:?}", ab.paths());
+        sleep(Duration::from_millis(20)).await;
+    }
+    // Computers with several network interfaces would not need both.
+    let lines = relays.each_ref().map(|r| Line::through(r.as_ref().unwrap().id));
+    let [first, second] = lines;
+    let policy = Policy::new().line("1", first).line("2", second);
+    ab.set_policy(Some(&policy.tiers([Tier::duplicate(["1", "2"])]))).unwrap();
+    let mut stopping = None;
+    let mut arrived = Vec::new();
+    for i in 0..200_u32 {
+        ab.send_datagram(&i.to_be_bytes()).unwrap();
+        if i == 100 {
+            let mut relay = relays[0].take().unwrap();
+            stopping = Some(tokio::task::spawn_blocking(move || relay.stop()));
+        }
+        while let Ok(d) = timeout(Duration::from_millis(5), ba.read_datagram()).await {
+            arrived.push(u32::from_be_bytes(d.unwrap().try_into().unwrap()));
+        }
+    }
+    stopping.unwrap().await.unwrap();
+    arrived.sort_unstable();
+    assert_eq!(arrived, Vec::from_iter(0..200));
+    transfer(&ab, &ba, 3_000_000).await;
+    transfer(&ba, &ab, 3_000_000).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_reader_does_not_affect_others() {
     let dir = TempDir::new();

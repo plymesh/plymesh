@@ -18,6 +18,12 @@ const START: Time = Duration::from_secs(1000);
 const PROTOCOL: &[u8] = b"test/1";
 /// Number of the relay where nodes have indices.
 const RELAY: usize = 200;
+/// Another one, which only accepts UDP.
+const RELAY_2: usize = 199;
+
+fn is_relay(node: usize) -> bool {
+    node == RELAY || node == RELAY_2
+}
 
 fn new_key() -> Arc<SecretKey> {
     Arc::new(SecretKey::generate().unwrap())
@@ -334,6 +340,8 @@ struct World {
     nodes: Vec<Engine>,
     relay: FakeRelay,
     relay_up: bool,
+    second: FakeRelay,
+    second_up: bool,
     queue: BTreeMap<(Time, u64), (usize, Remote, Vec<u8>)>,
     sequence: u64,
     /// Percent of datagrams.
@@ -427,6 +435,8 @@ impl World {
             nodes: Vec::new(),
             relay: FakeRelay::new(new_key()),
             relay_up: true,
+            second: FakeRelay::new(new_key()),
+            second_up: true,
             queue: BTreeMap::new(),
             sequence: 0,
             loss: 0,
@@ -483,6 +493,10 @@ impl World {
         RelayAddr::new(self.relay.key.node_id(), "relay.test:1")
     }
 
+    fn second_addr(&self) -> RelayAddr {
+        RelayAddr::new(self.second.key.node_id(), "second.test:1")
+    }
+
     fn id(&self, node: usize) -> NodeId {
         self.nodes[node].node_id()
     }
@@ -535,7 +549,7 @@ impl World {
         }
         let source = nat.map_or(source, |nat| self.nats[nat].outgoing(nat, from, to));
         if let Some(n) = index(to).filter(|n| !self.behind.contains_key(n)) {
-            return (n == RELAY || n < self.nodes.len()).then_some((n, source));
+            return (is_relay(n) || n < self.nodes.len()).then_some((n, source));
         }
         let nat = Nat::find(to.ip()).filter(|n| Some(*n) != nat)?;
         let node = self.nats[nat].incoming(to, source)?;
@@ -633,7 +647,7 @@ impl World {
         let mut delay = Duration::ZERO;
         let (receiver, source) = match to {
             Remote::Udp(a) | Remote::UdpFrom { addr: a, .. } => {
-                if from != RELAY && a != addr(RELAY) {
+                if !is_relay(from) && ![addr(RELAY), addr(RELAY_2)].contains(&a) {
                     self.revealed.insert(from);
                 }
                 self.datagrams += usize::from(a == addr(RELAY));
@@ -644,7 +658,7 @@ impl World {
                     }
                 };
                 let Some((to, source)) = route else { return };
-                let relayed = from == RELAY || to == RELAY;
+                let relayed = is_relay(from) || is_relay(to);
                 let open = if relayed { self.udp_to_relay } else { self.udp_direct };
                 let max = if relayed { self.max_to_relay } else { self.max_direct };
                 let open = open && !self.broken.contains(&(from, to)) && packet.len() <= max;
@@ -671,7 +685,7 @@ impl World {
         };
         delay += match to {
             Remote::Stream { .. } => self.tcp_delay,
-            _ if from == RELAY || receiver == RELAY => {
+            _ if is_relay(from) || is_relay(receiver) => {
                 self.relay_delay + MS * self.rng.below(3) as u32
             }
             _ => MS * (10 + self.rng.below(3) as u32),
@@ -681,7 +695,7 @@ impl World {
     }
 
     fn send_from_new_port(&mut self, node: usize, to: Remote, packet: Vec<u8>) {
-        assert_eq!(to.addr(), Some(addr(RELAY)));
+        let relay = to.addr().and_then(index).filter(|n| is_relay(*n)).unwrap();
         let cards = self.cards.get(&node);
         let used = |c: &&Card| c.up && (to.socket().is_none() || c.socket == to.socket());
         let card = cards.map(|c| c.iter().find(used).cloned());
@@ -696,16 +710,16 @@ impl World {
         let nobody = usize::MAX / 2 + self.scouts * 10 + packet.len() % 10;
         let port = 20_000 + self.sequence as u16 % 10_000;
         let source = match nat {
-            Some(nat) => self.nats[nat].outgoing(nat, nobody + self.sequence as usize, addr(RELAY)),
+            Some(nat) => self.nats[nat].outgoing(nat, nobody + self.sequence as usize, addr(relay)),
             None => (addr(node).ip(), port).into(),
         };
         self.sequence += 1;
         if self.udp_to_relay
-            && !self.broken.contains(&(node, RELAY))
+            && !self.broken.contains(&(node, relay))
             && self.rng.below(100) >= self.loss
         {
             let at = self.now + self.relay_delay;
-            self.queue.insert((at, self.sequence), (RELAY, Remote::Udp(source), packet));
+            self.queue.insert((at, self.sequence), (relay, Remote::Udp(source), packet));
         }
     }
 
@@ -722,6 +736,10 @@ impl World {
             while let Some(task) = self.nodes[n].next_task() {
                 match task {
                     Task::Resolve(relay) => {
+                        if self.nodes[n].relay_hosts(relay) == ["second.test:1"] {
+                            self.nodes[n].on_resolved(relay, vec![addr(RELAY_2)], now);
+                            continue;
+                        }
                         assert_eq!(self.nodes[n].relay_hosts(relay), ["relay.test:1"]);
                         self.resolved += 1;
                         self.resolving.push((now + self.resolve_delay, n, relay));
@@ -771,6 +789,9 @@ impl World {
         while let Some((to, p)) = self.relay.poll(self.now) {
             self.send(RELAY, to, p);
         }
+        while let Some((to, p)) = self.second.poll(self.now) {
+            self.send(RELAY_2, to, p);
+        }
         let next = self.nodes.iter().map(Engine::next_wakeup).min().unwrap();
         let packet = self.queue.keys().next().map_or(Time::MAX, |k| k.0);
         if next <= self.now {
@@ -793,7 +814,11 @@ impl World {
         while let Some(e) = self.queue.first_entry().filter(|e| e.key().0 <= self.now) {
             let (to, from, packet) = e.remove();
             self.delivered += 1;
-            if to != RELAY {
+            if to == RELAY_2 {
+                if self.second_up {
+                    self.second.receive(from, &packet, self.now);
+                }
+            } else if to != RELAY {
                 self.nodes[to].receive(from, &packet, self.now);
             } else if self.relay_up {
                 self.relay.receive(from, &packet, self.now);
