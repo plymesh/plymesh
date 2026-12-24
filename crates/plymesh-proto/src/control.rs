@@ -32,7 +32,12 @@ pub const MAX_PARTS: usize = 48;
 pub mod feature {
     /// A node understands [`Limit`](super::Limit)s.
     pub const LIMITS: u8 = 1;
+    /// Nodes can [`Attach`](super::ToRelay::Attach) further ways to a relay.
+    pub const WAYS: u8 = 2;
 }
+
+/// Most ways to a relay in addition to the usual one.
+pub const MAX_WAYS: u8 = 3;
 
 /// Codes with which a relay closes a session.
 pub mod close {
@@ -60,6 +65,13 @@ pub enum ToRelay {
     Ping { nonce: u64, padding: usize },
     /// Answers a [`FromRelay::Ping`].
     Pong { nonce: u64 },
+    /// Asks for another address that leads to where this message comes from, which must be
+    /// UDP. `address` is one that the node has registered. Sent regularly, or the way ends.
+    ///
+    /// The token is the one from the last [`FromRelay::Challenge`] for this way.
+    Attach { way: u8, address: RelayAddress, token: u64 },
+    /// The node does not use this way any more.
+    Detach { way: u8 },
 }
 
 /// What an upload contains.
@@ -131,6 +143,18 @@ pub enum FromRelay {
         nonce: u64,
         observed: Candidate,
     },
+    /// The node has to prove that it receives packets on this way, where this is sent.
+    Challenge {
+        way: u8,
+        token: u64,
+    },
+    /// Packets for `extra` now arrive on this way, where this is sent, too. Otherwise, it is
+    /// like `address`.
+    Attached {
+        way: u8,
+        address: RelayAddress,
+        extra: RelayAddress,
+    },
 }
 
 /// How much a node may send through a relay. The relay drops the rest.
@@ -185,6 +209,8 @@ mod to_relay {
     pub const UPLOAD: u8 = 3;
     pub const PING: u8 = 4;
     pub const PONG: u8 = 5;
+    pub const ATTACH: u8 = 6;
+    pub const DETACH: u8 = 7;
 }
 
 mod from_relay {
@@ -196,6 +222,8 @@ mod from_relay {
     pub const PING: u8 = 6;
     pub const PONG: u8 = 7;
     pub const REGISTERED_WITH_LIMIT: u8 = 8;
+    pub const CHALLENGE: u8 = 9;
+    pub const ATTACHED: u8 = 10;
 }
 
 const CANDIDATES: u8 = 1;
@@ -237,6 +265,10 @@ impl ToRelay {
             }
             ToRelay::Ping { nonce, padding } => w.u8(PING).u64(*nonce).fixed(&vec![0; *padding]),
             ToRelay::Pong { nonce } => w.u8(PONG).u64(*nonce),
+            ToRelay::Attach { way, address, token } => {
+                w.u8(ATTACH).u8(*way).u64(address.0).u64(*token)
+            }
+            ToRelay::Detach { way } => w.u8(DETACH).u8(*way),
         }
         .finish())
     }
@@ -273,6 +305,10 @@ impl ToRelay {
             }
             PING => ToRelay::Ping { nonce: r.u64()?, padding: read_padding(&mut r)? },
             PONG => ToRelay::Pong { nonce: r.u64()? },
+            ATTACH => {
+                ToRelay::Attach { way: r.u8()?, address: RelayAddress(r.u64()?), token: r.u64()? }
+            }
+            DETACH => ToRelay::Detach { way: r.u8()? },
             _ => return Ok(None),
         };
         r.finish()?;
@@ -362,6 +398,10 @@ impl FromRelay {
             }
             FromRelay::Ping { nonce, padding } => w.u8(PING).u64(*nonce).fixed(&vec![0; *padding]),
             FromRelay::Pong { nonce, observed } => observed.write(w.u8(PONG).u64(*nonce)),
+            FromRelay::Challenge { way, token } => w.u8(CHALLENGE).u8(*way).u64(*token),
+            FromRelay::Attached { way, address, extra } => {
+                w.u8(ATTACHED).u8(*way).u64(address.0).u64(extra.0)
+            }
         }
         .finish()
     }
@@ -397,6 +437,12 @@ impl FromRelay {
             },
             PING => FromRelay::Ping { nonce: r.u64()?, padding: read_padding(&mut r)? },
             PONG => FromRelay::Pong { nonce: r.u64()?, observed: read_observed(&mut r)? },
+            CHALLENGE => FromRelay::Challenge { way: r.u8()?, token: r.u64()? },
+            ATTACHED => FromRelay::Attached {
+                way: r.u8()?,
+                address: RelayAddress(r.u64()?),
+                extra: RelayAddress(r.u64()?),
+            },
             _ => return Ok(None),
         };
         r.finish()?;
@@ -555,6 +601,8 @@ mod tests {
             ToRelay::Lookup { request: 2, from: address, node },
             ToRelay::Ping { nonce: 3, padding: 0 },
             ToRelay::Pong { nonce: 4 },
+            ToRelay::Attach { way: 1, address, token: 6 },
+            ToRelay::Detach { way: 2 },
         ] {
             check(m.clone(), &m.encode().unwrap(), ToRelay::decode);
         }
@@ -571,6 +619,8 @@ mod tests {
             FromRelay::Removed { address, reason: Refusal::Revoked },
             FromRelay::Ping { nonce: 3, padding: 0 },
             FromRelay::Pong { nonce: 4, observed },
+            FromRelay::Challenge { way: 1, token: 6 },
+            FromRelay::Attached { way: 1, address, extra: RelayAddress(8) },
         ] {
             check(m.clone(), &m.encode(), FromRelay::decode);
         }

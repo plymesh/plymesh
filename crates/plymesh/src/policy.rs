@@ -189,8 +189,9 @@ impl Line {
         Self { relay: Some(relay), ..Self::relay() }
     }
 
-    /// Over this local network interface, where `*` stands for any characters. Only direct
-    /// paths have one. If the interface does not exist now, there are no such paths.
+    /// Over this local network interface, where `*` stands for any characters. For a relay, it
+    /// is the one that leads there. If the interface does not exist now, there are no such
+    /// paths.
     pub fn interface(mut self, name: impl Into<String>) -> Self {
         self.interface = Some(name.into());
         self
@@ -226,7 +227,8 @@ impl Line {
             .peer_network
             .is_none_or(|(net, len)| ip.is_some_and(|ip| len == 0 || in_network(ip, net, len)))
             && self.interface.as_ref().is_none_or(|pattern| {
-                nics.interface_of(remote).is_some_and(|name| matches_glob(pattern, &name))
+                let link = relays.link(remote).unwrap_or(*remote);
+                nics.interface_of(&link).is_some_and(|name| matches_glob(pattern, &name))
             })
     }
 }
@@ -359,16 +361,22 @@ pub struct Rules {
     limited: LineSet,
     pub keep: f64,
     pub delay: Duration,
-    relays: Arc<Relays>,
+    pub relays: Arc<Relays>,
 }
 
+#[cfg(any(test, fuzzing))]
 impl Default for Rules {
     fn default() -> Self {
-        Self::new(&Policy::new(), Arc::default()).expect("it is valid")
+        Self::usual(Arc::default())
     }
 }
 
 impl Rules {
+    /// Those of [`Policy::default`].
+    pub fn usual(relays: Arc<Relays>) -> Self {
+        Self::new(&Policy::new(), relays).expect("it is valid")
+    }
+
     pub fn new(policy: &Policy, relays: Arc<Relays>) -> Result<Self, InvalidPolicy> {
         let error = |text: String| Err(InvalidPolicy(text));
         let built_in = BUILT_IN.map(str::to_owned).into_iter();

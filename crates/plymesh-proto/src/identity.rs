@@ -210,7 +210,16 @@ impl SecretKey {
     /// The address of `node` within `scope` when this node acts as a relay. It stays
     /// the same after restarts, and only those told about it can know it.
     pub fn relay_address(&self, scope: &[u8], node: &NodeId) -> RelayAddress {
-        let msg = Writer::new().fixed(node.as_bytes()).var(scope).finish();
+        self.relay_address_with(scope, node, &[])
+    }
+
+    /// The same for one of the further ways to a node.
+    pub fn extra_relay_address(&self, scope: &[u8], node: &NodeId, way: u8) -> RelayAddress {
+        self.relay_address_with(scope, node, &[way])
+    }
+
+    fn relay_address_with(&self, scope: &[u8], node: &NodeId, way: &[u8]) -> RelayAddress {
+        let msg = Writer::new().fixed(node.as_bytes()).var(scope).fixed(way).finish();
         let tag = hmac::sign(&self.pair.derive(b"plymesh-relay-address-v1"), &msg);
         RelayAddress(u64::from_be_bytes(tag.as_ref()[..8].try_into().expect("tag is 32 bytes")))
     }

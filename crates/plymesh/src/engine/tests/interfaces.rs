@@ -3,7 +3,7 @@
 use super::*;
 use crate::policy::{Line, Tier};
 
-type End = (usize, ConnectionId);
+pub(super) type End = (usize, ConnectionId);
 
 fn card_ip(node: usize, card: usize, behind_nat: bool) -> IpAddr {
     match behind_nat {
@@ -19,7 +19,7 @@ fn owner(node: usize, card: usize, socket: Option<u32>) -> usize {
 
 impl World {
     /// Adds a node with several network interfaces, which uses the relay.
-    fn add_with_cards(&mut self, nats: &[Option<NatKind>]) -> usize {
+    pub(super) fn add_with_cards(&mut self, nats: &[Option<NatKind>]) -> usize {
         let relay = (self.relay_addr(), vec![Access::Listed]);
         let n = self.add(options(new_key(), vec![relay]));
         self.add_cards(n, nats);
@@ -34,7 +34,15 @@ impl World {
                 self.nats.len() - 1
             });
             let delay = Duration::ZERO;
-            cards.push(Card { up: true, silent: false, nat, delay, socket: None });
+            cards.push(Card {
+                up: true,
+                silent: false,
+                nat,
+                delay,
+                socket: None,
+                rate: None,
+                busy: [START; 2],
+            });
         }
         self.cards.insert(node, cards);
         self.update_cards(node);
@@ -75,12 +83,12 @@ impl World {
         self.nodes[node].set_local(local, self.now);
     }
 
-    fn plug(&mut self, node: usize, card: usize, up: bool) {
+    pub(super) fn plug(&mut self, node: usize, card: usize, up: bool) {
         self.cards.get_mut(&node).unwrap()[card].up = up;
         self.update_cards(node);
     }
 
-    fn silence(&mut self, node: usize, card: usize, silent: bool) {
+    pub(super) fn silence(&mut self, node: usize, card: usize, silent: bool) {
         self.cards.get_mut(&node).unwrap()[card].silent = silent;
     }
 
@@ -90,17 +98,17 @@ impl World {
         from: usize,
         socket: Option<u32>,
         to: SocketAddr,
+        size: usize,
         delay: &mut Duration,
     ) -> Option<(usize, Remote)> {
         let mut source = addr(from);
-        if let Some(cards) = self.cards.get(&from) {
+        if let Some(cards) = self.cards.get_mut(&from) {
             let used = |c: &Card| c.up && (socket.is_none() || c.socket == socket);
             let i = cards.iter().position(used)?;
-            let c = cards[i].clone();
-            if c.silent {
+            if cards[i].silent || !cards[i].carry(0, size, self.now, delay) {
                 return None;
             }
-            *delay += c.delay;
+            let c = cards[i].clone();
             let port = socket.map_or(1, |s| 10 + s as u16);
             source = (card_ip(from, i, c.nat.is_some()), port).into();
             if let Some(nat) = c.nat {
@@ -110,13 +118,8 @@ impl World {
         if let Some(nat) = Nat::find(to.ip()) {
             let owner = self.nats[nat].incoming(to, source)?;
             let (card, socket) = (owner / 10_000, (owner % 10_000).checked_sub(1));
-            return self.arrive(
-                card / 100 - 1,
-                card % 100,
-                socket.map(|s| s as u32),
-                source,
-                delay,
-            );
+            let to = (card / 100 - 1, card % 100, socket.map(|s| s as u32));
+            return self.arrive(to, source, size, delay);
         }
         let all: Vec<_> = self.cards.keys().copied().collect();
         for n in all {
@@ -124,7 +127,7 @@ impl World {
             let cards = (0..self.cards[&n].len()).filter(public);
             if let Some(i) = { cards }.find(|i| card_ip(n, *i, false) == to.ip()) {
                 let socket = to.port().checked_sub(10).map(u32::from);
-                return self.arrive(n, i, socket, source, delay);
+                return self.arrive((n, i, socket), source, size, delay);
             }
         }
         let n = index(to).filter(|n| !self.cards.contains_key(n))?;
@@ -132,19 +135,20 @@ impl World {
     }
 
     fn arrive(
-        &self,
-        node: usize,
-        card: usize,
-        socket: Option<u32>,
+        &mut self,
+        (node, card, socket): (usize, usize, Option<u32>),
         from: SocketAddr,
+        size: usize,
         delay: &mut Duration,
     ) -> Option<(usize, Remote)> {
         // Other ports than those of the sockets belong to nobody.
-        let c = &self.cards.get(&node)?[card];
+        let c = &mut self.cards.get_mut(&node)?[card];
         if !c.up || c.silent || socket.is_some() && c.socket != socket {
             return None;
         }
-        *delay += c.delay;
+        if !c.carry(1, size, self.now, delay) {
+            return None;
+        }
         let remote = match socket {
             Some(socket) => Remote::UdpFrom { socket, addr: from },
             None => Remote::Udp(from),
@@ -179,7 +183,7 @@ impl World {
     }
 }
 
-const PORT: Option<NatKind> = Some(NatKind::Port);
+pub(super) const PORT: Option<NatKind> = Some(NatKind::Port);
 
 #[test]
 fn there_is_a_path_over_every_interface() {
@@ -191,7 +195,8 @@ fn there_is_a_path_over_every_interface() {
             let paths = w.nodes[end.0].paths(end.1);
             assert!(matches!(paths[0].route, Route::Direct(_)));
             // The relay stays as a fallback.
-            assert_eq!(paths.iter().filter(|p| matches!(p.route, Route::Relay(_))).count(), 1);
+            let relayed = paths.iter().filter(|p| matches!(p.route, Route::Relay(_))).count();
+            assert!((1..=4).contains(&relayed), "{relayed}");
             assert!(paths.len() <= 9);
         }
         assert_eq!(w.relay.handshakes, 2);
@@ -241,7 +246,7 @@ fn unused_paths_are_measured() {
 
 /// Transfers data while something happens, and returns the longest time without progress
 /// after that.
-fn longest_pause(w: &mut World, ends: [End; 2], f: impl FnOnce(&mut World)) -> Duration {
+pub(super) fn longest_pause(w: &mut World, ends: [End; 2], f: impl FnOnce(&mut World)) -> Duration {
     let (mut f, mut last, mut longest) = (Some(f), (w.now, 0), Duration::ZERO);
     w.transfer(ends[0], ends[1], 6 << 20, |w, received| {
         if received > 1 << 20
@@ -320,10 +325,13 @@ fn new_interfaces_are_used() {
 /// The session with the relay moves to the other interface, without a new handshake.
 #[test]
 fn relays_are_reached_over_another_interface() {
-    for seed in 0..10 {
+    for seed in 0..20 {
+        // Relays may know several ways to a node or not.
+        let features: &[u8] = if seed < 10 { &[] } else { &[control::feature::WAYS] };
         for nats in [[None; 2], [PORT; 2]] {
             for silent in [false, true] {
                 let mut w = World::new(0, seed);
+                w.relay = FakeRelay::with_features(w.relay.key.clone(), features);
                 let nodes = [w.add_with_cards(&nats), w.add_with_cards(&nats)];
                 let ends = connected(&mut w, nodes[0], nodes[1]);
                 w.run(4 * SECOND);
@@ -334,8 +342,8 @@ fn relays_are_reached_over_another_interface() {
                     false => w.plug(nodes[0], 0, false),
                 });
                 assert!(pause < limit, "{pause:?} {seed} {nats:?} {silent}");
-                assert_eq!(w.interface_in_use(ends[0]).unwrap(), "eth1");
                 w.run(30 * SECOND);
+                assert_eq!(w.interface_in_use(ends[0]).unwrap(), "eth1");
                 assert_eq!(w.relay.handshakes, 2);
                 assert!(ends.iter().all(|e| !is_direct(&w, *e)));
                 // And back again.
@@ -438,7 +446,10 @@ fn nothing_is_sent_directly_if_only_relays_may_be_used() {
     w.plug(a, 0, false);
     w.run(10 * SECOND);
     assert!(!w.revealed.contains(&a));
-    assert!(ends.iter().all(|e| !is_direct(&w, *e) && w.nodes[e.0].paths(e.1).len() == 1));
+    assert!(ends.iter().all(|e| {
+        let paths = w.nodes[e.0].paths(e.1);
+        paths.iter().all(|p| matches!(p.route, Route::Relay(_)))
+    }));
     assert!(w.nodes[a].addr().direct.is_empty());
 }
 

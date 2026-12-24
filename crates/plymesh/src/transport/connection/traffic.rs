@@ -288,14 +288,19 @@ impl Connection {
         let mut out = Carriers { paths: found, is_fallback: false, twice };
         if out.paths.is_empty() {
             out.is_fallback = true;
-            // The best ones of what is left. Several relays rarely help.
+            // The best ones of what is left. Several relays rarely help, but several ways to
+            // one do.
             let is_lead = |i: &usize| *i == lead;
             let best = all()
                 .filter(works)
                 .filter(|_| !rule.waits)
                 .min_by_key(|i| (!is_lead(i), rank(*i), self.paths[*i].rtt.min()));
             if let Some(best) = best {
-                let same = |i: &usize| *i == best || rank(*i) == rank(best) && rank(best) < 2;
+                let relay = |i: usize| match self.paths[i].remote {
+                    Remote::Relayed { relay, .. } => Some(relay),
+                    _ => None,
+                };
+                let same = |i: &usize| rank(*i) == rank(best) && relay(*i) == relay(best);
                 out.paths.extend(all().filter(works).filter(same).map(|i| (i, false)));
             } else {
                 // Nothing works for sure, but one of these might.
@@ -345,8 +350,14 @@ impl Connection {
         let ip = |i: usize| self.paths[i].remote.addr().map(|a| a.ip());
         let family = |i: usize| ip(i).map(|ip| ip.is_ipv4());
         let common = |i: usize| {
-            let protection = Protection::of(&self.paths[first].remote, &self.paths[i].remote);
-            let has_other_peer = family(i) == family(first) && ip(i) != ip(first);
+            let protection = self.protection(first, i);
+            let has_other_peer = match (&self.paths[first].remote, &self.paths[i].remote) {
+                (
+                    Remote::Relayed { relay: a, peer: x, .. },
+                    Remote::Relayed { relay, peer, .. },
+                ) => a == relay && x != peer,
+                _ => family(i) == family(first) && ip(i) != ip(first),
+            };
             (
                 lines(i) & lines(first) != 0,
                 Reverse(protection),
@@ -481,7 +492,7 @@ impl Connection {
         let capacity: f64 = carriers.paths.iter().map(|(i, _)| self.capacity(*i)).sum();
         let enough = self.overflow(capacity).max(1);
         let protection = || match carriers.paths[..] {
-            [(a, _), (b, _)] => Protection::of(&self.paths[a].remote, &self.paths[b].remote),
+            [(a, _), (b, _)] => self.protection(a, b),
             _ => Protection::None,
         };
         Traffic {

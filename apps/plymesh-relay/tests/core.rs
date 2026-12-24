@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -192,6 +192,58 @@ fn list(network: &NetworkKey, sequence: u64, revoked: &[(NodeId, u64)]) -> Vec<u
     network.revoke(&RevocationList { sequence, revoked }).unwrap()
 }
 
+impl Net {
+    /// Sends a message from another network address of a node, and returns what comes back
+    /// there.
+    fn ask_from(&mut self, i: usize, from: Remote, msg: &ToRelay) -> Vec<FromRelay> {
+        let now = self.now;
+        let packet = self.node(i).seal(msg, now);
+        self.deliver(from, &packet);
+        let mut out = Vec::new();
+        while let Some((to, packet)) = self.relay.poll(now, self.unix()) {
+            if to == from {
+                self.node(i).messages.clear();
+                self.node(i).receive(&packet, now);
+                out.append(&mut self.node(i).messages);
+            }
+        }
+        // It does not want to move there.
+        self.node(i).outgoing.clear();
+        out.retain(|m| !matches!(m, FromRelay::Ping { .. }));
+        out
+    }
+
+    fn attach(
+        &mut self,
+        i: usize,
+        from: Remote,
+        way: u8,
+        address: RelayAddress,
+    ) -> Option<RelayAddress> {
+        let mut token = 0;
+        for _ in 0..2 {
+            match self.ask_from(i, from, &ToRelay::Attach { way, address, token })[..] {
+                [FromRelay::Challenge { way: w, token: t }] if w == way => token = t,
+                [FromRelay::Attached { way: w, address: a, extra }] if (w, a) == (way, address) => {
+                    return Some(extra);
+                }
+                [] => return None,
+                ref other => panic!("{other:?}"),
+            }
+        }
+        panic!("the token was not accepted");
+    }
+
+    /// Where a packet from one address to another arrives.
+    fn route(&mut self, from: (Remote, RelayAddress), to: RelayAddress) -> Option<Remote> {
+        let r = Relayed { destination: to, source: from.1, packet: b"x" }.encode().unwrap();
+        self.deliver(from.0, &r);
+        let (to, sent) = self.relay.poll(self.now, self.unix())?;
+        assert_eq!(sent, r);
+        Some(to)
+    }
+}
+
 // Who may use the relay
 
 #[test]
@@ -273,6 +325,181 @@ fn a_session_for_another_purpose_is_refused() {
     net.nodes.push((udp(1), client));
     net.wait(5 * SECOND);
     assert!(net.node(0).session.is_none());
+}
+
+// Several ways to one node
+
+#[test]
+fn a_node_can_be_reached_on_several_ways() {
+    let red = network();
+    let mut net = Net::new(with_networks(&[&red]));
+    let [a, b, c] = [1, 2, 3].map(|n| net.connect(udp(n)));
+    let [at_a, at_b] = [a, b].map(|n| net.token(n));
+    let (red_a, red_c) = (net.admitted(a, &red), net.admitted(c, &red));
+    let extra = net.attach(a, udp(11), 1, at_a).unwrap();
+    let red_extra = net.attach(a, udp(11), 1, red_a).unwrap();
+    let third = net.attach(a, udp(12), 2, at_a).unwrap();
+    assert_eq!(HashSet::from([at_a, red_a, extra, red_extra, third]).len(), 5);
+    for (to, remote) in [(at_a, udp(1)), (extra, udp(11)), (third, udp(12))] {
+        assert_eq!(net.route((udp(2), at_b), to), Some(remote));
+        // Each address can be used, no matter where the packet comes from.
+        assert_eq!(net.route((remote, to), at_b), Some(udp(2)));
+        assert_eq!(net.route((udp(1), to), at_b), Some(udp(2)));
+    }
+    // Networks stay separate, nobody else can use these addresses, and nodes do not send
+    // anything to themselves.
+    assert_eq!(net.route((udp(3), red_c), red_extra), Some(udp(11)));
+    assert_eq!(net.route((udp(3), red_c), extra), None);
+    assert_eq!(net.route((udp(11), extra), red_c), None);
+    assert_eq!(net.route((udp(2), extra), at_b), None);
+    assert_eq!(net.route((udp(1), at_a), extra), None);
+    assert_eq!(net.route((udp(11), extra), extra), None);
+    // The session itself is where it was, and lookups lead there.
+    let node = net.node(a).node();
+    assert!(
+        matches!(net.lookup(b, at_b, node), FromRelay::Found { address: Some(x), .. } if x == at_a)
+    );
+
+    net.ask_from(a, udp(1), &ToRelay::Detach { way: 1 });
+    assert_eq!(net.route((udp(2), at_b), extra), None);
+    assert_eq!(net.route((udp(3), red_c), red_extra), None);
+    assert_eq!(net.route((udp(11), at_a), at_b), None);
+    assert_eq!(net.route((udp(2), at_b), third), Some(udp(12)));
+    // The same again.
+    assert_eq!(net.attach(a, udp(13), 1, at_a), Some(extra));
+    assert_eq!(net.route((udp(2), at_b), extra), Some(udp(13)));
+}
+
+#[test]
+fn ways_must_be_proven() {
+    let mut net = Net::new(settings());
+    let [a, b] = [1, 2].map(|n| net.connect(udp(n)));
+    let [at_a, at_b] = [a, b].map(|n| net.token(n));
+    let attach = |way, address, token| ToRelay::Attach { way, address, token };
+    let challenge = |out: Vec<FromRelay>| match out[..] {
+        [FromRelay::Challenge { token, .. }] => token,
+        ref other => panic!("{other:?}"),
+    };
+    let token = challenge(net.ask_from(a, udp(11), &attach(1, at_a, 0)));
+    // It is only good for this address and this session.
+    assert_ne!(challenge(net.ask_from(a, udp(12), &attach(1, at_a, token))), token);
+    assert_ne!(challenge(net.ask_from(b, udp(11), &attach(1, at_b, token))), token);
+    let sent = |net: &mut Net, i, from, msg| net.ask_from(i, from, &msg).len();
+    for (way, address) in [(0, at_a), (4, at_a), (255, at_a), (1, at_b), (1, RelayAddress(5))] {
+        assert_eq!(sent(&mut net, a, udp(11), attach(way, address, token)), 0);
+    }
+    assert_eq!(sent(&mut net, a, tcp(1, 1), attach(1, at_a, 0)), 0, "only UDP");
+    assert_eq!(net.route((udp(11), at_a), at_b), None);
+    assert_eq!(sent(&mut net, a, udp(11), attach(1, at_a, token)), 1);
+    assert_eq!(net.route((udp(11), at_a), at_b), Some(udp(2)));
+}
+
+#[test]
+fn ways_end_with_what_they_belong_to() {
+    let red = network();
+    let mut net = Net::new(with_networks(&[&red]));
+    let [a, b, c] = [1, 2, 3].map(|n| net.connect(udp(n)));
+    let node = net.node(a).node();
+    let (at_a, at_b) = (net.token(a), net.token(b));
+    let (red_a, red_c) = (net.admitted(a, &red), net.admitted(c, &red));
+    let extra = net.attach(a, udp(11), 1, at_a).unwrap();
+    let red_extra = net.attach(a, udp(12), 2, red_a).unwrap();
+    // With the registration.
+    assert_eq!(net.route((udp(3), red_c), red_extra), Some(udp(12)));
+    net.revoke(c, &list(&red, 1, &[(node, 1)])).unwrap();
+    assert_eq!(net.route((udp(3), red_c), red_extra), None);
+    assert_eq!(net.route((udp(12), at_a), at_b), None);
+    assert_eq!(net.route((udp(2), at_b), extra), Some(udp(11)));
+    // If the node says nothing there, although its session stays.
+    for _ in 0..7 {
+        net.wait(10 * SECOND);
+        let now = net.now;
+        for n in [a, b, c] {
+            net.node(n).send(&ToRelay::Ping { nonce: 0, padding: 0 }, now);
+        }
+        net.settle();
+    }
+    assert_eq!(net.route((udp(2), at_b), extra), None);
+    assert_eq!(net.route((udp(2), at_b), at_a), Some(udp(1)));
+    // With the session.
+    assert_eq!(net.attach(a, udp(11), 1, at_a), Some(extra));
+    let now = net.now;
+    net.node(a).session.as_mut().unwrap().0.close(0);
+    net.settle();
+    assert_eq!(net.relay.sessions(), 2);
+    assert_eq!(net.route((udp(2), at_b), extra), None);
+    assert!(!net.relay.has_session(&udp(11)));
+    assert_eq!(net.now, now);
+}
+
+/// The interface of the session fails, and later it comes back.
+#[test]
+fn sessions_can_move_to_a_way_and_back() {
+    let mut net = Net::new(settings());
+    let [a, b] = [1, 2].map(|n| net.connect(udp(n)));
+    let [at_a, at_b] = [a, b].map(|n| net.token(n));
+    let extra = net.attach(a, udp(11), 1, at_a).unwrap();
+    let move_to = |net: &mut Net, to| {
+        net.wait(SECOND);
+        net.nodes[a].0 = to;
+        let now = net.now;
+        net.node(a).send(&ToRelay::Ping { nonce: 1, padding: 0 }, now);
+        net.settle();
+        assert_eq!(net.route((udp(2), at_b), at_a), Some(to));
+    };
+    move_to(&mut net, udp(11));
+    assert_eq!(net.route((udp(2), at_b), extra), Some(udp(11)));
+    assert_eq!(net.route((udp(1), at_a), at_b), None, "nothing belongs there any more");
+    // The way does not take the address from the session, or the other way round.
+    net.ask_from(a, udp(11), &ToRelay::Detach { way: 1 });
+    assert_eq!(net.route((udp(2), at_b), at_a), Some(udp(11)));
+    assert_eq!(net.route((udp(11), at_a), at_b), Some(udp(2)));
+    assert_eq!(net.attach(a, udp(1), 1, at_a), Some(extra));
+    move_to(&mut net, udp(1));
+    move_to(&mut net, udp(20));
+    assert_eq!(net.route((udp(1), extra), at_b), Some(udp(2)));
+    assert_eq!(net.route((udp(11), at_a), at_b), None);
+}
+
+/// A NAT gives its address to another node.
+#[test]
+fn an_address_belongs_to_the_last_one_that_proved_it() {
+    let mut net = Net::new(settings());
+    let [a, b] = [1, 2].map(|n| net.connect(udp(n)));
+    let [at_a, at_b] = [a, b].map(|n| net.token(n));
+    let extra = net.attach(a, udp(11), 1, at_a).unwrap();
+    let other = net.attach(b, udp(11), 1, at_b).unwrap();
+    assert_eq!(net.route((udp(2), at_b), extra), None);
+    assert_eq!(net.route((udp(1), at_a), other), Some(udp(11)));
+    assert_eq!(net.relay.sessions(), 2);
+    // Now a new session begins there.
+    let c = net.connect(udp(11));
+    let at_c = net.token(c);
+    assert_eq!(net.relay.sessions(), 3);
+    assert_eq!(net.route((udp(1), at_a), other), None);
+    assert_eq!(net.route((udp(1), at_a), at_c), Some(udp(11)));
+    // And that one ends when somebody else has its address.
+    net.attach(a, udp(11), 2, at_a).unwrap();
+    assert_eq!(net.relay.sessions(), 2);
+    assert_eq!(net.route((udp(2), at_b), at_a), Some(udp(1)));
+}
+
+#[test]
+fn ways_share_the_limit_of_their_node() {
+    let mut net = Net::new(Settings { node_rate: 1_000_000, ..settings() });
+    let [a, b] = [1, 2].map(|n| net.connect(udp(n)));
+    let [at_a, at_b] = [a, b].map(|n| net.token(n));
+    let extra = net.attach(a, udp(11), 1, at_a).unwrap();
+    let mut arrived = 0;
+    for _ in 0..400 {
+        net.now += Duration::from_millis(10);
+        for from in [(udp(1), at_a), (udp(11), extra)] {
+            arrived += (0..1000).filter(|_| net.route(from, at_b).is_some()).count();
+        }
+    }
+    let packet = Relayed::OVERHEAD + 1;
+    let rate = (arrived * packet) as f64 / 4.0;
+    assert!((1.0e6..1.07e6).contains(&rate), "{rate}");
 }
 
 // Certificates

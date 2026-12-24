@@ -41,12 +41,13 @@ pub enum Protection {
 }
 
 impl Protection {
-    pub(super) fn of(a: &Remote, b: &Remote) -> Self {
+    /// Each with the socket that is used, if it belongs to one interface.
+    fn of((a, on_a): (&Remote, Option<u32>), (b, on_b): (&Remote, Option<u32>)) -> Self {
         let relay = |r: &Remote| match r {
             Remote::Relayed { relay, .. } => Some(*relay),
             _ => None,
         };
-        match (a.socket(), b.socket()) {
+        match (on_a, on_b) {
             (Some(a), Some(b)) if a != b => Self::Interface,
             _ if relay(a) != relay(b) => Self::Relay,
             _ => Self::Path,
@@ -111,6 +112,11 @@ impl Allowance {
 }
 
 impl Connection {
+    pub(super) fn protection(&self, a: usize, b: usize) -> Protection {
+        let [a, b] = [a, b].map(|i| &self.paths[i].remote);
+        Protection::of((a, self.socket_of(a)), (b, self.socket_of(b)))
+    }
+
     /// Whether a class wants everything on two paths, and there are several.
     pub(super) fn sends_twice(&self, class: usize) -> bool {
         self.paths.len() > 1 && self.rule(class).mode == Mode::Duplicate
@@ -272,9 +278,10 @@ mod tests {
         let on = |socket, i| Remote::UdpFrom { socket, addr: addr(i) };
         let (local, peer) = (plymesh_proto::RelayAddress(1), plymesh_proto::RelayAddress(2));
         let relay = |relay| Remote::Relayed { relay, local, peer };
-        let of = |a, b| {
-            assert_eq!(Protection::of(&a, &b), Protection::of(&b, &a));
-            Protection::of(&a, &b)
+        let of = |a: Remote, b: Remote| {
+            let (a, b) = ((&a, a.socket()), (&b, b.socket()));
+            assert_eq!(Protection::of(a, b), Protection::of(b, a));
+            Protection::of(a, b)
         };
         assert_eq!(of(on(1, 1), on(2, 1)), Protection::Interface);
         assert_eq!(of(on(1, 1), on(1, 2)), Protection::Path);
@@ -283,5 +290,7 @@ mod tests {
         assert_eq!(of(on(1, 1), relay(1)), Protection::Relay);
         assert_eq!(of(relay(2), relay(1)), Protection::Relay);
         assert_eq!(of(relay(1), relay(1)), Protection::Path);
+        let over = |a, b| Protection::of((&relay(1), Some(a)), (&relay(1), Some(b)));
+        assert_eq!((over(1, 2), over(1, 1)), (Protection::Interface, Protection::Path));
     }
 }

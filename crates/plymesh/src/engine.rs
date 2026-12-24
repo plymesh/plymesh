@@ -293,6 +293,9 @@ impl Engine {
                 Some(Listener::new(config, Limits::default(), accept)?)
             }
         };
+        // Rules have to know the same relays, whether there is a policy or not.
+        let relay_nodes = Arc::<Relays>::default();
+        let rules = Arc::new(Rules::usual(relay_nodes.clone()));
         let mut engine = Self {
             key,
             settings: options.settings,
@@ -302,8 +305,8 @@ impl Engine {
             resolvers,
             relays: BTreeMap::new(),
             next_relay: 0,
-            rules: Arc::default(),
-            relay_nodes: Arc::default(),
+            rules,
+            relay_nodes,
             next_sweep: now + SWEEP_INTERVAL,
             peers: HashMap::new(),
             peer_timers: HashSet::new(),
@@ -575,17 +578,26 @@ impl Engine {
                 changes.push((*i, c));
             }
         }
+        let changed: BTreeSet<_> = changes.iter().map(|(i, _)| *i).collect();
+        for relay in changed {
+            self.update_addresses(relay, now);
+        }
         for (relay, change) in changes {
             match change {
                 Change::Online => {
-                    // Whatever was on its way through this relay is lost.
-                    let through = |r: &Remote| relay_of(r) == Some(relay);
+                    // Whatever was on its way through this relay is lost. Other interfaces
+                    // have their own addresses.
+                    let nodes = self.relay_nodes.clone();
+                    let through = |r: &Remote| {
+                        matches!(r, Remote::Relayed { relay: i, local, .. }
+                            if *i == relay && !nodes.is_extra(relay, *local))
+                    };
                     for id in self.connections.keys().copied().collect::<Vec<_>>() {
                         self.with(id, |c| c.on_interrupted(through, now));
                     }
                     self.update_candidates(now);
                 }
-                Change::Offline => {}
+                Change::Offline | Change::Addresses => {}
                 Change::Limited { local, limit } => {
                     self.relay_nodes.set_limit(relay, local, limit);
                 }
@@ -621,6 +633,17 @@ impl Engine {
             // The link has changed.
             self.on_link_free();
             self.watching_relays.wake();
+        }
+    }
+
+    /// Tells connections which addresses this node has at a relay, and over which interface
+    /// each of them leads.
+    fn update_addresses(&mut self, relay: u64, now: Time) {
+        let Some(h) = self.relays.get(&relay) else { return };
+        let addresses = if h.relay.is_online() { h.relay.addresses() } else { Vec::new() };
+        let Some(gone) = self.relay_nodes.set_addresses(relay, addresses) else { return };
+        for id in self.connections.keys().copied().collect::<Vec<_>>() {
+            self.with(id, |c| c.on_links_changed(relay, &gone, now));
         }
     }
 
@@ -762,6 +785,7 @@ impl Engine {
             conn.forbid_direct();
         }
         conn.set_nics(self.nics.clone(), now);
+        conn.look_for_ways(now);
         let id = conn.session_id();
         let entry = Entry {
             conn,
@@ -1021,9 +1045,11 @@ impl Engine {
     pub fn paths(&self, id: ConnectionId) -> Vec<PathInfo> {
         let paths = self.connections.get(&id).into_iter().flat_map(|e| e.conn.paths());
         let info = |p: PathStats| {
-            let link = match relay_of(&p.remote) {
-                Some(relay) => self.relays.get(&relay)?.relay.link(),
-                None => Some(p.remote),
+            let link = match p.remote {
+                Remote::Relayed { relay, local, .. } => {
+                    self.relays.get(&relay)?.relay.link_of(local)
+                }
+                remote => Some(remote),
             };
             let nic = link.and_then(|l| l.socket()).and_then(|s| self.nics.get(s));
             Some(PathInfo {
@@ -1142,9 +1168,11 @@ impl Engine {
         while let Some(id) = self.ready.pop_front() {
             let Some(e) = self.connections.get_mut(&id) else { continue };
             let is_free = |remote: &Remote| {
-                let link = match relay_of(remote) {
-                    Some(i) => self.relays.get(&i).and_then(|h| h.relay.link()),
-                    None => Some(*remote),
+                let link = match remote {
+                    Remote::Relayed { relay, local, .. } => {
+                        self.relays.get(relay).and_then(|h| h.relay.link_of(*local))
+                    }
+                    _ => Some(*remote),
                 };
                 link.is_none_or(|l| is_free(&l))
             };
@@ -1170,7 +1198,7 @@ impl Engine {
 
     fn wrap(&self, to: Remote, packet: Vec<u8>) -> Option<(Remote, Vec<u8>)> {
         let Remote::Relayed { relay, local, peer } = to else { return Some((to, packet)) };
-        let link = self.relays.get(&relay)?.relay.link()?;
+        let link = self.relays.get(&relay)?.relay.link_of(local)?;
         let r = Relayed { destination: peer, source: local, packet: &packet };
         Some((link, r.encode().ok()?))
     }

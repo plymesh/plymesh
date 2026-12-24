@@ -23,13 +23,18 @@ use plymesh_proto::control::{
     self, Candidate, Document, FromRelay, Limit, Refusal, ToRelay, Transport, close, feature,
     padding_for, split,
 };
-use plymesh_proto::handshake::{Config, Purpose};
+use plymesh_proto::handshake::{Config, Established, Purpose};
 use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::session::{Event, PathId, Session, destination};
 use plymesh_proto::{Error, MAX_PACKET, RelayAddress, Time};
 
 use crate::addr::Access;
 use crate::nics::Nics;
+
+mod ways;
+
+pub use ways::Address;
+use ways::Extra;
 
 /// Time UDP has before TCP is tried, too, and TCP before WebSocket.
 const HEAD_START: Duration = Duration::from_secs(1);
@@ -95,6 +100,8 @@ pub enum Change {
     /// The relay sees this node at another address than before.
     Observed,
     Refused,
+    /// This node has other addresses there, or packets from them take another way.
+    Addresses,
     /// How much this node may send from one of its addresses.
     Limited {
         local: RelayAddress,
@@ -144,6 +151,10 @@ struct Online {
     /// Where to try UDP, unless nobody knows the relay's address.
     addr: Option<SocketAddr>,
     others: Vec<Other>,
+    /// Those of them with addresses of their own.
+    extras: Vec<Extra>,
+    /// The relay supports that.
+    knows_ways: bool,
     /// The session has moved to another way, and the relay did not confirm it yet.
     moving: bool,
     /// A TCP connection that is no longer in use. The relay closes it when everything it
@@ -309,6 +320,14 @@ impl Relay {
         }
     }
 
+    /// The same for packets from one of the node's addresses.
+    pub fn link_of(&self, local: RelayAddress) -> Option<Remote> {
+        match &self.state {
+            State::Online(o) if o.announced => Some(o.link_of(local)),
+            _ => None,
+        }
+    }
+
     /// Where packets from this node's UDP sockets seem to come from.
     pub fn observed(&self) -> Vec<SocketAddr> {
         let State::Online(o) = &self.state else { return Vec::new() };
@@ -343,6 +362,7 @@ impl Relay {
 
     pub fn has_address(&self, address: RelayAddress) -> bool {
         self.registrations.iter().any(|r| r.address == Some(address))
+            || matches!(&self.state, State::Online(o) if o.has_extra(address))
     }
 
     pub fn owns(&self, remote: &Remote) -> bool {
@@ -545,7 +565,7 @@ impl Relay {
             o.others.push(Other { remote: old, observed, next_ping, pings: 0 });
         }
         (o.moving, o.pings, o.next_ping) = (true, 0, now);
-        self.changes.push_back(Change::Observed);
+        self.changes.extend([Change::Observed, Change::Addresses]);
     }
 
     /// Tries again after some time, which grows with every failure in a row.
@@ -562,12 +582,13 @@ impl Relay {
             let streams = [Some(o.remote), o.leaving].into_iter().flatten();
             self.unused.extend(streams.filter(|r| matches!(r, Remote::Stream { .. })));
             if o.announced {
-                self.changes.push_back(Change::Offline);
+                self.changes.extend([Change::Offline, Change::Addresses]);
             }
         }
     }
 
-    fn on_connected(&mut self, remote: Remote, mut session: Session, now: Time) {
+    fn on_connected(&mut self, remote: Remote, e: Established, now: Time) {
+        let (mut session, knows_ways) = (e.session, e.params.contains(&feature::WAYS));
         let Ok(path) = session.open_path() else { return self.fail(now) };
         self.attempts.retain(|(r, _)| *r != remote);
         let others = std::mem::take(&mut self.attempts).into_iter().map(|(r, _)| r);
@@ -592,6 +613,8 @@ impl Relay {
             remote,
             addr,
             others: others.collect(),
+            extras: Vec::new(),
+            knows_ways,
             moving: false,
             leaving: None,
             since: now,
@@ -666,7 +689,7 @@ impl Relay {
                 while let Some(p) = a.poll(now) {
                     self.outgoing.push_back((remote, p));
                 }
-                self.on_connected(remote, e.session, now);
+                self.on_connected(remote, e, now);
             }
             Ok(None) => {}
             Err(_) => self.end_attempts(|r, _| *r == remote, now),
@@ -681,6 +704,20 @@ impl Relay {
             }
             return;
         };
+        let msg = match &received.event {
+            Event::Data(data) => FromRelay::decode(data).ok().flatten(),
+            _ => None,
+        };
+        // These are not about the session, which stays where it is.
+        match msg {
+            Some(FromRelay::Challenge { way, token }) => {
+                return self.on_challenge(from, way, token, now);
+            }
+            Some(FromRelay::Attached { way, address, extra }) => {
+                return self.on_attached(from, way, (address, extra), now);
+            }
+            _ => {}
+        }
         if from != o.remote {
             // What the relay sends on another way is only a question whether to move the
             // session. Do so if nothing arrives here, or if that way is UDP at last and lets
@@ -705,12 +742,11 @@ impl Relay {
                 self.fail(now);
             }
             Event::Closed(_) => self.fail(now),
-            Event::Data(data) => {
-                if let Ok(Some(msg)) = FromRelay::decode(&data) {
+            _ => {
+                if let Some(msg) = msg {
                     self.on_message(msg, now);
                 }
             }
-            _ => {}
         }
     }
 
@@ -733,6 +769,8 @@ impl Relay {
                 if self.scouts {
                     o.scout(now);
                 }
+                o.add_extras(&self.nics, now);
+                self.on_registrations_changed(now);
                 self.start_lookups(now);
             }
             FromRelay::Found { request, address } => {
@@ -765,6 +803,7 @@ impl Relay {
                     (r.refused, r.due) = (Some(reason), Some(now));
                     self.changes.push_back(Change::Refused);
                 }
+                self.on_registrations_changed(now);
             }
             FromRelay::Ping { nonce, .. } => {
                 let moving = o.moving;
@@ -805,11 +844,15 @@ impl Relay {
                 if self.scouts {
                     o.scout(now);
                 }
+                o.add_extras(&self.nics, now);
                 if o.announced && old != Some(observed) {
                     self.changes.push_back(Change::Observed);
                 }
             }
-            FromRelay::Accepted { .. } => {}
+            // The last two are handled elsewhere.
+            FromRelay::Accepted { .. }
+            | FromRelay::Challenge { .. }
+            | FromRelay::Attached { .. } => {}
         }
     }
 
@@ -834,6 +877,7 @@ impl Relay {
             // Not more often than while waiting for an answer.
             o.next_ping =
                 o.next_ping.min(now.max(o.next_ping.saturating_sub(PING_INTERVAL) + PING_AGAIN));
+            o.check_extras(now);
         }
     }
 
@@ -994,6 +1038,7 @@ impl Relay {
             let nonce = nonce_of(Some(&to));
             self.send_to(to, &ToRelay::Ping { nonce, padding }, now);
         }
+        self.update_extras(now);
     }
 
     pub fn next_wakeup(&self) -> Option<Time> {
@@ -1016,6 +1061,7 @@ impl Relay {
                     .chain(lookups)
                     .chain(o.session.next_wakeup())
                     .chain([o.next_ping])
+                    .chain(o.extras_due())
                     .chain(o.others.iter().map(|w| w.next_ping))
                     .chain(o.scouting.iter().filter(|s| s.rounds > 0).map(|s| s.next))
                     .min()

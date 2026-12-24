@@ -11,16 +11,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use plymesh_proto::Time;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{Candidates, Transport};
 use plymesh_proto::session::{MAX_PAYLOAD, PathId};
+use plymesh_proto::{RelayAddress, Time};
 
 use super::super::frame::{Frame, Violation, put_ack};
 use super::super::path::{Content, Control, Outcome, Path, Receiving};
 use super::super::probe::pause;
 use super::traffic::Carriers;
-use super::{Connection, ConnectionError, IN_USE};
+use super::{Connection, ConnectionError, IN_USE, PathStats};
 use crate::nics::Nics;
 
 /// Paths that are kept in addition to the one in use.
@@ -150,6 +150,66 @@ impl Connection {
         self.try_addresses(now);
     }
 
+    /// This node has other addresses at a relay. Those that are `gone` lead nowhere.
+    pub fn on_links_changed(&mut self, relay: u64, gone: &[RelayAddress], now: Time) {
+        self.selection.forget_lines();
+        let is_gone = |r: &Remote| {
+            matches!(r, Remote::Relayed { relay: i, local, .. }
+                if *i == relay && gone.contains(local))
+        };
+        let known = self.prober.remotes().chain(self.remotes());
+        for r in known.filter(is_gone).collect::<Vec<_>>() {
+            self.on_disconnected(&r, now);
+        }
+        self.look_for_ways(now);
+    }
+
+    /// Like `add_further_ways` for all paths.
+    pub fn look_for_ways(&mut self, now: Time) {
+        for r in self.remotes().collect::<Vec<_>>() {
+            self.add_further_ways(&r, now);
+        }
+    }
+
+    /// Tries the same way to the peer over other interfaces of this node.
+    fn add_further_ways(&mut self, remote: &Remote, now: Time) {
+        for r in self.selection.rules.relays.further_ways(remote) {
+            if !self.prober.contains(&r) {
+                self.add_remote(r, now);
+            }
+        }
+    }
+
+    /// The interface that packets to a remote leave through, if it is known.
+    pub(super) fn socket_of(&self, remote: &Remote) -> Option<u32> {
+        self.selection.rules.relays.link(remote).unwrap_or(*remote).socket()
+    }
+
+    /// Whether a path through the relay of another one helps because it uses other
+    /// interfaces.
+    fn is_other_way(&self, remote: &Remote) -> bool {
+        let Remote::Relayed { relay, local, peer } = *remote else { return false };
+        let through = |r: Remote| match r {
+            Remote::Relayed { relay: i, local, peer } if i == relay => Some((local, peer)),
+            _ => None,
+        };
+        let works = || self.paths().filter_map(|p| through(p.remote));
+        if works().next().is_none() {
+            return false;
+        }
+        let socket = self.socket_of(remote);
+        let is_direct = |p: PathStats| rank(&p.remote) == 0 && p.remote.socket() == socket;
+        let is_new = self.selection.rules.relays.is_extra(relay, local)
+            && works().all(|(l, _)| l != local)
+            && !self.paths().any(is_direct);
+        // Even if one interface fails on each side, they have a path that does not fail.
+        let main = through(self.main().remote);
+        let is_apart = |(l, p)| main.is_some_and(|m| m.0 != l && m.1 != p);
+        is_new
+            || works().all(|(_, p)| p != peer)
+            || is_apart((local, peer)) && !works().any(is_apart)
+    }
+
     /// Like [`add_remote`](Self::add_remote) for a UDP address and all interfaces.
     pub fn add_udp(&mut self, addr: SocketAddr, now: Time) {
         if !self.addrs.contains(&addr) && self.addrs.len() < MAX_ADDRESSES {
@@ -234,6 +294,7 @@ impl Connection {
             })
             || new == 0 && is_new && !self.paths().any(|p| p.remote.addr() == remote.addr())
             || self.is_sought(remote)
+            || new == 2 && self.is_other_way(remote)
             // It could help again.
             || new == current
                 && now < self.last_data + ACTIVE
@@ -254,6 +315,7 @@ impl Connection {
                 self.paths.len() - 1
             }
         };
+        self.add_further_ways(&remote, now);
         let p = &mut self.paths[i];
         (p.usable, p.last_received, p.measured_at) = (true, now, now);
         p.rtt.update(rtt, Duration::ZERO);
@@ -400,9 +462,16 @@ impl Connection {
         if self.paths.len() < 2 || !self.has_room(class, i, now) {
             return false;
         }
+        let own = |id: &u64| self.streams.get(id).is_some_and(|s| s.load.class == class);
+        if (0..self.paths.len())
+            .all(|o| o == i || self.paths[o].overdue_at(|id| own(&id)).is_none())
+        {
+            return false;
+        }
+        let limit = self.allowed_at(i, now).filter(|at| now < *at);
         let streams = &self.streams;
         let is_own = |id: u64| streams.get(&id).is_some_and(|s| s.load.class == class);
-        if let Some(at) = self.paths[i].paced_until(now) {
+        if let Some(at) = self.paths[i].paced_until(now).max(limit) {
             let is_due = |p: &Path| p.overdue_at(is_own).is_some_and(|at| now >= at);
             if (0..self.paths.len()).any(|o| o != i && is_due(&self.paths[o])) {
                 self.paths[i].send_at = Some(at);

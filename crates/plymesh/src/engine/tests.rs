@@ -116,6 +116,25 @@ struct Card {
     nat: Option<usize>,
     delay: Duration,
     socket: Option<u32>,
+    /// Bytes per second in each direction.
+    rate: Option<u32>,
+    /// When everything so far has been sent, and received.
+    busy: [Time; 2],
+}
+
+impl Card {
+    /// Returns false if the packet is dropped because too many are waiting.
+    fn carry(&mut self, direction: usize, size: usize, now: Time, delay: &mut Duration) -> bool {
+        *delay += self.delay;
+        let Some(rate) = self.rate else { return true };
+        let start = self.busy[direction].max(now);
+        if start > now + 50 * MS {
+            return false;
+        }
+        self.busy[direction] = start + Duration::from_secs(1) * size as u32 / rate;
+        *delay += self.busy[direction] - now;
+        true
+    }
 }
 
 /// The last value tells whether it is registered.
@@ -130,6 +149,8 @@ struct FakeRelay {
     previous: HashMap<Remote, RelayAddress>,
     outgoing: VecDeque<(Remote, Vec<u8>)>,
     refuse: bool,
+    /// Further addresses, each with the session, its address, and where it leads.
+    ways: HashMap<RelayAddress, (u64, RelayAddress, Remote)>,
     /// What nodes are told. Nothing is dropped.
     limit: Option<control::Limit>,
     /// Packets for other nodes arrive there.
@@ -144,9 +165,14 @@ fn relay_address(node: &NodeId) -> RelayAddress {
 
 impl FakeRelay {
     fn new(key: Arc<SecretKey>) -> Self {
+        Self::with_features(key, &[control::feature::WAYS])
+    }
+
+    fn with_features(key: Arc<SecretKey>, features: &[u8]) -> Self {
         let config = handshake::Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL);
+        let config = config.unwrap().with_params(features).unwrap();
         let accept = Arc::new(|_, _: &NodeId, _: &[u8]| Decision::Accept(Standing::Idle));
-        let listener = Listener::new(config.unwrap(), Limits::default(), accept).unwrap();
+        let listener = Listener::new(config, Limits::default(), accept).unwrap();
         Self {
             key,
             listener,
@@ -154,6 +180,7 @@ impl FakeRelay {
             previous: HashMap::new(),
             outgoing: VecDeque::new(),
             refuse: false,
+            ways: HashMap::new(),
             limit: None,
             passes_on: true,
             handshakes: 0,
@@ -162,13 +189,20 @@ impl FakeRelay {
     }
 
     fn registered(&self, address: RelayAddress) -> Option<Remote> {
+        if let Some((id, _, remote)) = self.ways.get(&address) {
+            return self.clients.values().any(|c| c.0.local_id() == *id).then_some(*remote);
+        }
         let mut all = self.clients.iter();
         all.find(|(_, c)| c.3 && relay_address(&c.2) == address).map(|(r, _)| *r)
     }
 
     fn receive(&mut self, from: Remote, packet: &[u8], now: Time) {
         if let Ok(r) = Relayed::decode(packet) {
-            let sender = self.clients.get(&from).filter(|c| c.3).map(|c| relay_address(&c.2));
+            let mut sender = self.clients.get(&from).filter(|c| c.3).map(|c| relay_address(&c.2));
+            let mut ways = self.ways.iter();
+            if let Some((extra, (_, base, _))) = ways.find(|(_, w)| w.2 == from) {
+                sender = Some(if r.source == *extra { *extra } else { *base });
+            }
             if self.passes_on
                 && sender.or(self.previous.get(&from).copied()) == Some(r.source)
                 && let Some(to) = self.registered(r.destination)
@@ -245,6 +279,28 @@ impl FakeRelay {
                 FromRelay::Found { request, address }
             }
             ToRelay::Ping { nonce, .. } => FromRelay::Pong { nonce, observed },
+            ToRelay::Attach { way, address, token } => {
+                assert!(from != seen && seen.is_udp());
+                let expected = u64::from(observed.addr.port()) + 7;
+                let extra = RelayAddress(address.0.wrapping_add(way.into()));
+                let c = self.clients.get_mut(&from).unwrap();
+                let answer = match token == expected {
+                    true => {
+                        self.ways.retain(|_, w| w.2 != seen);
+                        self.ways.insert(extra, (c.0.local_id(), address, seen));
+                        FromRelay::Attached { way, address, extra }
+                    }
+                    false => FromRelay::Challenge { way, token: expected },
+                };
+                let answer = c.0.seal(c.1, &answer.encode(), now).unwrap();
+                return self.outgoing.push_back((seen, answer));
+            }
+            ToRelay::Detach { way } => {
+                let c = &self.clients[&from];
+                let extra = RelayAddress(relay_address(&c.2).0.wrapping_add(way.into()));
+                self.ways.remove(&extra);
+                return;
+            }
             _ => return,
         };
         let c = self.clients.get_mut(&from).unwrap();
@@ -583,7 +639,9 @@ impl World {
                 self.datagrams += usize::from(a == addr(RELAY));
                 let route = match self.cards.is_empty() {
                     true => self.route(from, a).map(|(to, source)| (to, Remote::Udp(source))),
-                    false => self.route_between_cards(from, to.socket(), a, &mut delay),
+                    false => {
+                        self.route_between_cards(from, to.socket(), a, packet.len(), &mut delay)
+                    }
                 };
                 let Some((to, source)) = route else { return };
                 let relayed = from == RELAY || to == RELAY;
@@ -2067,3 +2125,4 @@ fn relays_are_checked_when_the_network_changes() {
 
 mod interfaces;
 mod relays;
+mod ways;

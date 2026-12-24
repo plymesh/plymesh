@@ -49,6 +49,10 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Answers kept for repeated requests.
 const MAX_ANSWERS: usize = 8;
 
+mod ways;
+
+use ways::{Extra, Way};
+
 /// Seconds since the Unix epoch, for certificates.
 pub type UnixTime = u64;
 
@@ -144,6 +148,7 @@ struct Client {
     /// The connection it used before. Packets may still arrive there.
     previous: Option<Remote>,
     check: Option<Check>,
+    ways: Vec<Way>,
     last_seen: Time,
     /// Since when it has no registration.
     unregistered: Option<Time>,
@@ -168,10 +173,14 @@ pub struct Core {
     listener: Listener,
     /// By the session ID that the node's packets carry.
     clients: HashMap<u64, Client>,
-    /// There is one session per network address. Includes previous connections.
+    /// There is one session per network address. Includes previous connections and ways.
     remotes: HashMap<Remote, u64>,
     unregistered: BTreeSet<(Time, u64)>,
     registrations: HashMap<RelayAddress, Registration>,
+    /// Addresses of further ways.
+    extras: HashMap<RelayAddress, Extra>,
+    /// For tokens, see [`ways`].
+    secret: [u8; 32],
     groups: HashMap<Group, GroupState>,
     quotas: Quotas,
     resets: Bucket,
@@ -187,7 +196,10 @@ impl Core {
         limits: Limits,
         now: Time,
     ) -> Result<Self, Error> {
-        let config = Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL)?;
+        let config = Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL)?
+            .with_params(&[feature::WAYS])?;
+        let mut secret = [0; 32];
+        fill(&mut secret)?;
         let accept = Arc::new(|_, _: &NodeId, _: &[u8]| Decision::Accept(Standing::Idle));
         let networks = settings.networks.iter().map(|(id, l)| (Group::Network(*id), *l));
         let groups = networks.chain([(Group::Access, settings.access)]).map(|(group, limits)| {
@@ -204,6 +216,8 @@ impl Core {
             remotes: HashMap::new(),
             unregistered: BTreeSet::new(),
             registrations: HashMap::new(),
+            extras: HashMap::new(),
+            secret,
             resets: Bucket::new(1000.0, 1000.0, now),
             next_sweep: now + SWEEP_INTERVAL,
             outgoing: VecDeque::new(),
@@ -261,12 +275,13 @@ impl Core {
     /// Where a relayed packet goes, if it may be passed on.
     fn route(&mut self, from: &Remote, r: &Relayed<'_>, len: usize, now: Time) -> Option<Remote> {
         let sender = self.remotes.get(from)?;
-        let source = self.registrations.get(&r.source).filter(|s| s.client == *sender)?;
-        let target = self.registrations.get(&r.destination)?;
-        if source.group != target.group || r.source == r.destination {
+        let (source, _) = self.find(&r.source)?;
+        let (target, to) = self.find(&r.destination)?;
+        let source = self.registrations.get(&source).filter(|s| s.client == *sender)?;
+        let target = self.registrations.get(&target)?;
+        if source.group != target.group || source.client == target.client {
             return None;
         }
-        let to = self.clients.get(&target.client)?.remote;
         let group = self.groups.get_mut(&source.group)?;
         let limit = (&source.group, &mut group.bucket);
         self.quotas.take(&source.node, limit, source.limit.is_shared, len, now).ok()?;
@@ -278,9 +293,7 @@ impl Core {
         let (node, mut session) = (established.peer, established.session);
         let Ok(path) = session.open_path() else { return };
         // The previous session at this address cannot be in use any more.
-        if let Some(old) = self.remotes.get(&remote).copied() {
-            self.remove(old, None, now);
-        }
+        self.vacate(&remote, session.local_id(), now);
         while self.unregistered.len() >= MAX_UNREGISTERED {
             let Some((_, oldest)) = self.unregistered.first().copied() else { break };
             self.remove(oldest, Some(close::BUSY), now);
@@ -295,6 +308,7 @@ impl Core {
             remote,
             previous: None,
             check: None,
+            ways: Vec::new(),
             last_seen: now,
             unregistered: Some(now),
             registered: HashSet::new(),
@@ -344,6 +358,10 @@ impl Core {
                 self.send(id, &pong, now);
             }
             ToRelay::Pong { nonce } => self.on_checked(id, remote, nonce, now),
+            ToRelay::Attach { way, address, token } => {
+                self.on_attach(id, remote, (way, address), token, now);
+            }
+            ToRelay::Detach { way } => self.detach(id, way),
             ToRelay::Register { request, access } => {
                 if !self.repeat_answer(id, request, now) {
                     let Some(c) = self.clients.get(&id) else { return };
@@ -533,6 +551,8 @@ impl Core {
 
     /// Ends one registration, telling the node why if there is a reason.
     fn unregister(&mut self, address: RelayAddress, reason: Option<Refusal>, now: Time) {
+        let Some(client) = self.registrations.get(&address).map(|r| r.client) else { return };
+        self.detach_address(client, address);
         let Some(r) = self.registrations.remove(&address) else { return };
         info!(node = %r.node, group = %r.group, ?reason, "unregistered");
         if let Some(g) = self.groups.get_mut(&r.group) {
@@ -615,13 +635,11 @@ impl Core {
             _ => (Some(old), c.previous),
         };
         c.previous = previous.filter(|r| *r != remote);
-        if let Some(gone) = gone.filter(|r| self.remotes.get(r) == Some(&id)) {
-            self.remotes.remove(&gone);
+        if let Some(gone) = gone {
+            self.release(id, &gone);
         }
-        if let Some(other) = self.remotes.insert(remote, id).filter(|o| *o != id) {
-            self.remove(other, None, now);
-            self.remotes.insert(remote, id);
-        }
+        self.vacate(&remote, id, now);
+        self.remotes.insert(remote, id);
     }
 
     /// A stream connection ended.
@@ -639,9 +657,15 @@ impl Core {
     // Output
 
     fn send(&mut self, id: u64, msg: &FromRelay, now: Time) {
+        if let Some(to) = self.clients.get(&id).map(|c| c.remote) {
+            self.send_to(id, to, msg, now);
+        }
+    }
+
+    fn send_to(&mut self, id: u64, to: Remote, msg: &FromRelay, now: Time) {
         let Some(c) = self.clients.get_mut(&id) else { return };
         if let Ok(p) = c.session.seal(c.path, &msg.encode(), now) {
-            self.outgoing.push_back((c.remote, p));
+            self.outgoing.push_back((to, p));
         }
     }
 
@@ -701,6 +725,9 @@ impl Core {
         });
         for id in idle.map(|(id, _)| *id).collect::<Vec<_>>() {
             self.remove(id, Some(close::IDLE), now);
+        }
+        for id in self.clients.keys().copied().collect::<Vec<_>>() {
+            self.detach_silent(id, now);
         }
         let registered: HashSet<_> = self.registrations.values().map(|r| r.node).collect();
         self.quotas.sweep(|node| registered.contains(node), now);
