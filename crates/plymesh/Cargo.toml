@@ -9,13 +9,22 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Policies in configuration files.
+toml = ["dep:serde", "dep:toml"]
+
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 if-addrs.workspace = true
 plymesh-proto.workspace = true
 rustls.workspace = true
+serde = { workspace = true, optional = true }
 socket2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
+toml = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

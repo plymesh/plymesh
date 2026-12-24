@@ -388,9 +388,11 @@ dependencies = [
  "libc",
  "plymesh-proto",
  "rustls",
+ "serde",
  "socket2",
  "tokio",
  "tokio-rustls",
+ "toml",
  "windows-sys 0.61.2",
 ]
 

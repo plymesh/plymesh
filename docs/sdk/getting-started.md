@@ -264,6 +264,40 @@ async fn back_up(connection: &Connection) -> Result<SendStream, plymesh::Connect
 - 数据报用 `Connection::set_datagram_class` 指定。
 - 策略中没有的类别不起作用，仍自动判断。
 
+### 写在配置文件中
+
+启用功能 `toml` 后，`Policy::from_toml` 可以从文本读取策略：
+
+```toml
+[line.wired]
+via = "direct"              # 或 "udp"、"tcp"、"relay"，不写表示不限
+interface = "en0"
+
+[line.hk]
+relay = "hk"                # 中继的 NodeId，或调用时给出的名字
+max_mbit = 10
+
+[line.vpn]
+peer_network = "100.64.0.0/10"
+
+[[traffic.bulk]]
+use = ["wired"]
+mode = "fastest"            # 或 "overflow"、"aggregate"、"duplicate"
+
+[[traffic.bulk]]
+from_mbit = 50
+use = ["wired", "vpn"]
+mode = "aggregate"
+
+[[traffic.interactive]]
+use = ["wired", "hk"]
+mode = "duplicate"
+max_extra_mbit = 2
+fallback = "wait"           # 都不通时等待。默认 "any"，改用其他路径
+```
+
+不想使用某些线路时，在最前面写 `deny = ["hk"]`。写错时整个拒绝，并指出位置。
+
 ## 限制谁能连接
 
 默认接受任何知道地址的节点。请用 `filter` 限制，或在 `accept` 之后检查 `peer()`：

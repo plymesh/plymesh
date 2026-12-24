@@ -12,6 +12,9 @@ use plymesh_proto::identity::NodeId;
 
 use crate::nics::{Nics, in_network};
 
+#[cfg(feature = "toml")]
+mod text;
+
 /// Lines that need no definition.
 const BUILT_IN: [&str; 3] = ["direct", "relay", "all"];
 /// Lines are numbered, and sets of them are bits of a number.
