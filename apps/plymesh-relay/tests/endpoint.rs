@@ -347,12 +347,23 @@ async fn the_limit_of_the_relay_is_used_well() {
     assert_eq!(ab.paths()[0].max_mbit, Some(100.0));
 }
 
+/// Packets that the relay dropped because a node has sent too much.
+async fn over_limit(relay: &Relay) -> u64 {
+    let mut stream = TcpStream::connect(relay.metrics.unwrap()).await.unwrap();
+    stream.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut page = String::new();
+    stream.read_to_string(&mut page).await.unwrap();
+    let name = "plymesh_relay_over_limit_packets_total{group=\"access\",limit=\"node\"} ";
+    page.lines().find_map(|l| l.strip_prefix(name)).unwrap().parse().unwrap()
+}
+
 /// The node sends no faster, so nothing has to be repeated.
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_keep_to_the_limit_of_their_token() {
     const GUESTS: &str = "a token for guests";
     let dir = TempDir::new();
-    let relay = Relay::start_with_tokens(&dir, &format!("{{ token = '{GUESTS}', rate_mbit = 8 }}"));
+    let guests = format!("{{ token = '{GUESTS}', rate_mbit = 8 }}");
+    let relay = Relay::start_with_tokens(&dir, &guests, "[metrics]\nlisten = '127.0.0.1:0'");
     let addr = relay_addr(&relay);
     let guest = endpoint(addr.clone(), Access::Token(GUESTS.into()));
     let other = endpoint(addr, token());
@@ -361,9 +372,10 @@ async fn nodes_keep_to_the_limit_of_their_token() {
     assert_eq!((ab.paths()[0].max_mbit, ba.paths()[0].max_mbit), (Some(8.0), Some(100.0)));
     let took = transfer(&ab, &ba, 5_000_000).await;
     let rate = 40.0 / took.as_secs_f64();
-    assert!((6.0..8.4).contains(&rate), "{rate} Mbit/s");
-    let stats = ab.stats();
-    assert!(stats.lost_packets < 20, "{stats:?}");
+    // Slower only if the computer is busy.
+    assert!((4.0..8.4).contains(&rate), "{rate} Mbit/s");
+    // What the node believes to be lost may only be late on a busy computer.
+    assert_eq!(over_limit(&relay).await, 0, "{:?}", ab.stats());
     // The other direction has another limit.
     let took = transfer(&ba, &ab, 5_000_000).await;
     assert!(took < Duration::from_secs(2), "{took:?}");

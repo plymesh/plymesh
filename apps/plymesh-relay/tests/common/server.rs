@@ -64,8 +64,8 @@ impl Relay {
         Self::start_at(dir, ANY_PORT, more)
     }
 
-    pub fn start_with_tokens(dir: &TempDir, tokens: &str) -> Self {
-        Self::run(&config_with_tokens(&dir.0, ANY_PORT, tokens, ""))
+    pub fn start_with_tokens(dir: &TempDir, tokens: &str, more: &str) -> Self {
+        Self::run(&config_with_tokens(&dir.0, ANY_PORT, tokens, more))
     }
 
     pub fn start_at(dir: &TempDir, listen: SocketAddr, more: &str) -> Self {
