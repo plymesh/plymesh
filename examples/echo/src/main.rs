@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! cargo run -p plymesh-example-echo -- listen [<relay> [<token>]]
-//! cargo run -p plymesh-example-echo -- connect <address printed by the other one>
+//! cargo run -p plymesh-example-echo -- connect <address printed by the other one> [<token>]
 //! ```
 //!
 //! An empty line shows the ways to the other node.
@@ -27,8 +27,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ["listen", relay, token] => {
             listen(Some(relay.parse()?), Access::Token(token.to_string())).await
         }
-        ["connect", addr] => connect(addr.parse()?).await,
-        _ => Err("usage: echo listen [<relay> [<token>]] | echo connect <address>".into()),
+        ["connect", addr] => connect(addr.parse()?, Access::Listed).await,
+        ["connect", addr, token] => connect(addr.parse()?, Access::Token(token.to_string())).await,
+        _ => {
+            Err("usage: echo listen [<relay> [<token>]] | echo connect <address> [<token>]".into())
+        }
     }
 }
 
@@ -63,8 +66,12 @@ async fn answer(connection: &Connection) -> Box<dyn Error + Send + Sync> {
     }
 }
 
-async fn connect(addr: NodeAddr) -> Result<(), Box<dyn Error>> {
-    let endpoint = Endpoint::builder().proxy(Proxy::from_env()?).start()?;
+async fn connect(addr: NodeAddr, access: Access) -> Result<(), Box<dyn Error>> {
+    let mut builder = Endpoint::builder().proxy(Proxy::from_env()?);
+    for relay in &addr.relays {
+        builder = builder.relay(relay.clone(), access.clone());
+    }
+    let endpoint = builder.start()?;
     let connection = endpoint.connect(addr, PROTOCOL).await?;
     eprintln!("connected, {:?}", connection.route());
     let (mut send, recv) = connection.open_bi().await?;
