@@ -203,7 +203,7 @@ pub struct Bbr {
     noise: f64,
     noise_at: Time,
     round_min_rtt: Duration,
-    /// How fast packets arrived in the last rounds.
+    /// How fast packets arrived in the last rounds with enough to send.
     arrival_rates: [f64; 3],
     /// Send at most this fast until so much was delivered.
     gentle: Option<(f64, u64)>,
@@ -512,8 +512,11 @@ impl Bbr {
         let no_queue = self
             .min_rtt
             .is_some_and(|min| round_min_rtt <= min + min / 8 + Duration::from_millis(1));
-        self.arrival_rates.rotate_left(1);
-        self.arrival_rates[2] = self.sample.rate;
+        // Little arrives if there is little to send, which says nothing about the path.
+        if !self.sample.packet.app_limited {
+            self.arrival_rates.rotate_left(1);
+            self.arrival_rates[2] = self.sample.rate;
+        }
 
         if let Some((_, end)) = self.gentle {
             if self.delivered >= end || !no_queue {

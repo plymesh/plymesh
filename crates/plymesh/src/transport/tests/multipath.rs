@@ -413,6 +413,23 @@ fn messages_hardly_wait_when_a_path_fails() {
     });
 }
 
+/// The rate must not depend on how little the application sent before.
+#[test]
+fn messages_arrive_soon_although_packets_get_lost() {
+    for_all(24, |seed| {
+        for trips in [&[20][..], &[80, 20]] {
+            let lossy = Line { loss: 0.02, ..line(10.0, 50 * MS) };
+            let mut w = World::new(&vec![lossy; trips.len()], seed);
+            let messages = App::Messages(200_000, 700 * MS);
+            w.add(&ways(trips), messages, Settings::default(), 2 * SECOND);
+            w.run(23 * SECOND);
+            let longest = *w.flows[0].latencies.iter().max().unwrap();
+            println!("{seed}: {trips:?} {longest:?}");
+            assert!(longest < 800 * MS, "{seed}: {trips:?} {longest:?}");
+        }
+    });
+}
+
 /// A slow path cannot repeat everything that got lost on a fast one.
 #[test]
 fn what_got_lost_takes_the_faster_path() {
