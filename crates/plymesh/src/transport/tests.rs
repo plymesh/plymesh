@@ -314,6 +314,9 @@ fn a_changing_order_costs_little() {
         let repeated = stats.sent_bytes as f64 / size as f64;
         assert!(repeated < most, "{jitter} ms: {repeated}");
     }
+    let mut net = Net::new(Link { jitter: 3 * MS, ..CLEAN }, 1);
+    let took = transfer(&mut net, &mut pair_with([cubic(); 2]), 30_000_000).unwrap();
+    assert!(took < 4 * SECOND, "CUBIC: {took:?}");
     // Real losses still count.
     let mut net = Net::new(Link { loss: 1, jitter: 3 * MS, rate: 2_500_000, ..CLEAN }, 1);
     let mut ends = pair_with([cubic(); 2]);

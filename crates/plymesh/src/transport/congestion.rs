@@ -166,25 +166,16 @@ impl Controller {
 
     /// Losses begin, at most once per round trip. Returns what [`undo`](Self::undo) needs.
     pub fn on_loss(&mut self) -> Option<Cubic> {
-        match self {
-            Self::Bbr(b) => {
-                b.on_loss_event();
-                None
-            }
-            Self::Cubic(c) => {
-                let before = c.clone();
-                c.on_loss();
-                Some(before)
-            }
-        }
+        let Self::Cubic(c) = self else { return None };
+        let before = c.clone();
+        c.on_loss();
+        Some(before)
     }
 
     /// The losses since then were none.
-    pub fn undo(&mut self, before: Option<Cubic>) {
-        match (self, before) {
-            (Self::Bbr(b), _) => b.undo(),
-            (Self::Cubic(c), Some(before)) => c.undo(before),
-            _ => {}
+    pub fn undo(&mut self, before: Cubic) {
+        if let Self::Cubic(c) = self {
+            c.undo(before);
         }
     }
 

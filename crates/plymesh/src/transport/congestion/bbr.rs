@@ -39,6 +39,11 @@ const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
 const EXTRA_ACKED_ROUNDS: u64 = 10;
 
+/// On shorter round trips, what is seen depends more on when the computers get around to
+/// looking at packets than on the path. So the rate is not measured over less time than this,
+/// and as much data as fits into it may be on its way. Pacing still limits the rate.
+const SHORT: Duration = Duration::from_millis(4);
+
 /// Seconds between two tests for more bandwidth. The draft always waits for the minimum.
 const MIN_PROBE_WAIT: f64 = 2.0;
 const MAX_PROBE_WAIT: f64 = 10.0;
@@ -103,6 +108,15 @@ struct Sample {
     rate: f64,
 }
 
+/// How much had been delivered at some time.
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    at: Time,
+    delivered: u64,
+    /// The application did not always provide enough since then.
+    app_limited: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Bbr {
     // Everything so far, in bytes.
@@ -116,11 +130,14 @@ pub struct Bbr {
 
     next_round: u64,
     round_start: bool,
+    /// For measuring the rate if the round trip is short.
+    marks: [Mark; 2],
     rounds: u64,
     rounds_since_up: u64,
 
     state: State,
     cwnd: f64,
+    /// Before the round trip time was measured with a small one.
     prior_cwnd: f64,
     pacing_rate: f64,
     pacing_gain: f64,
@@ -180,9 +197,6 @@ pub struct Bbr {
     probe_too_high: bool,
     probe_precautionary: bool,
 
-    undo: Option<State>,
-    undo_limits: (f64, f64, f64),
-
     // Loss without congestion.
     noise: f64,
     noise_at: Time,
@@ -210,6 +224,7 @@ impl Bbr {
             sample: Sample::default(),
             next_round: 0,
             round_start: false,
+            marks: [Mark { at: now, delivered: 0, app_limited: false }; 2],
             rounds: 0,
             rounds_since_up: 0,
             state: State::Startup,
@@ -259,8 +274,6 @@ impl Bbr {
             probe_stopping: false,
             probe_too_high: false,
             probe_precautionary: false,
-            undo: None,
-            undo_limits: (f64::INFINITY, f64::INFINITY, f64::INFINITY),
             noise: 0.0,
             noise_at: now,
             round_min_rtt: Duration::MAX,
@@ -329,11 +342,6 @@ impl Bbr {
         self.delivered += size as u64;
     }
 
-    /// The first loss after a while, which may turn out to be none.
-    pub fn on_loss_event(&mut self) {
-        self.save_cwnd();
-    }
-
     pub fn on_packet_lost(&mut self, p: &Snapshot, size: usize, now: Time) {
         self.lost += size as u64;
         if p.gentle {
@@ -341,7 +349,6 @@ impl Bbr {
         }
         if !self.loss_in_round {
             self.loss_round = self.delivered;
-            self.save_state_upon_loss();
         }
         self.loss_in_round = true;
         // The reason for the others is gone.
@@ -381,6 +388,17 @@ impl Bbr {
         if interval >= self.min_rtt.unwrap_or_default() && !interval.is_zero() {
             s.rate = s.delivered / interval.as_secs_f64();
         }
+        // Packets noticed together seem to have arrived fast.
+        let old = self.marks[0];
+        let span = now.saturating_sub(old.at);
+        if interval < SHORT && span >= SHORT / 2 {
+            s.rate = (self.delivered - old.delivered) as f64 / span.as_secs_f64();
+            s.packet.app_limited |= old.app_limited;
+        }
+        if now >= self.marks[1].at + SHORT / 2 {
+            let app_limited = self.app_limited > 0;
+            self.marks = [self.marks[1], Mark { at: now, delivered: self.delivered, app_limited }];
+        }
         let in_flight = in_flight as f64;
 
         self.update_latest_delivery_signals();
@@ -416,6 +434,7 @@ impl Bbr {
     /// There is nothing to send although the window has room.
     pub fn on_idle(&mut self, in_flight: usize) {
         self.app_limited = (self.delivered + in_flight as u64).max(1);
+        self.marks.iter_mut().for_each(|mark| mark.app_limited = true);
     }
 
     /// Nothing got through for a long time, so the path may have become a different one.
@@ -424,6 +443,7 @@ impl Bbr {
             delivered: self.delivered,
             lost: self.lost,
             next_round: self.delivered,
+            marks: [Mark { at: now, delivered: self.delivered, app_limited: false }; 2],
             loss_round: self.delivered,
             lost_unprovoked: self.lost_unprovoked,
             loss_round_base: (self.delivered, self.lost_unprovoked),
@@ -603,7 +623,6 @@ impl Bbr {
         if grows && !extreme {
             return;
         }
-        self.undo = Some(State::Startup);
         self.ended_by_loss = Some(s.lost / s.packet.in_flight);
         self.full_bw_reached = true;
         self.inflight_longterm = self.bdp(1.0).max(self.inflight_latest);
@@ -801,7 +820,6 @@ impl Bbr {
             self.inflight_longterm = in_flight.max(target * BETA);
         }
         if self.state == State::Up {
-            self.undo = Some(State::Up);
             self.start_down(now);
         }
     }
@@ -851,35 +869,6 @@ impl Bbr {
         (self.bw_shortterm, self.inflight_shortterm) = (f64::INFINITY, f64::INFINITY);
     }
 
-    fn save_state_upon_loss(&mut self) {
-        self.save_cwnd();
-        self.undo = None;
-        self.undo_limits = (self.bw_shortterm, self.inflight_shortterm, self.inflight_longterm);
-    }
-
-    /// The losses since the last event were none.
-    pub fn undo(&mut self) {
-        self.cwnd = self.cwnd.max(self.prior_cwnd);
-        (self.loss_in_round, self.loss_events) = (false, 0);
-        self.reset_full_bw();
-        let (bw, short, long) = self.undo_limits;
-        self.bw_shortterm = self.bw_shortterm.max(bw);
-        self.inflight_shortterm = self.inflight_shortterm.max(short);
-        self.inflight_longterm = self.inflight_longterm.max(long);
-        match self.undo.take() {
-            Some(State::Startup) if self.state != State::Startup => {
-                self.full_bw_reached = false;
-                if self.state != State::ProbeRtt {
-                    self.enter_startup();
-                }
-            }
-            Some(State::Up) if !matches!(self.state, State::Up | State::ProbeRtt) => {
-                self.start_refill();
-            }
-            _ => {}
-        }
-    }
-
     fn enter_startup(&mut self) {
         self.state = State::Startup;
         (self.pacing_gain, self.cwnd_gain) = (STARTUP_PACING_GAIN, CWND_GAIN);
@@ -901,7 +890,7 @@ impl Bbr {
 
     fn check_probe_rtt(&mut self, in_flight: f64, now: Time) {
         if self.state != State::ProbeRtt && self.min_rtt_expired && !self.idle_restart {
-            self.save_cwnd();
+            self.prior_cwnd = self.cwnd;
             self.state = State::ProbeRtt;
             self.gentle = None;
             (self.pacing_gain, self.cwnd_gain) = (1.0, PROBE_RTT_CWND_GAIN);
@@ -948,7 +937,7 @@ impl Bbr {
     // Results
 
     fn bdp_of(&self, bw: f64, gain: f64) -> f64 {
-        self.min_rtt.map_or(INITIAL_WINDOW, |rtt| gain * bw * rtt.as_secs_f64())
+        self.min_rtt.map_or(INITIAL_WINDOW, |rtt| gain * bw * rtt.max(SHORT).as_secs_f64())
     }
 
     fn bdp(&self, gain: f64) -> f64 {
@@ -975,13 +964,6 @@ impl Bbr {
         }
     }
 
-    fn save_cwnd(&mut self) {
-        self.prior_cwnd = match !self.loss_in_round && self.state != State::ProbeRtt {
-            true => self.cwnd,
-            false => self.prior_cwnd.max(self.cwnd),
-        };
-    }
-
     fn probe_rtt_cwnd(&self) -> f64 {
         self.bdp(PROBE_RTT_CWND_GAIN).min(self.probe_rtt_cwnd).max(MIN_CWND)
     }
@@ -1004,10 +986,105 @@ impl Bbr {
             State::Cruise | State::ProbeRtt => self.inflight_with_headroom(),
             State::Startup | State::Drain => f64::INFINITY,
         };
-        self.cwnd = self.cwnd.min(cap.min(self.inflight_shortterm).max(MIN_CWND));
+        let mut cap = cap.min(self.inflight_shortterm).max(MIN_CWND);
+        if self.min_rtt.is_some_and(|rtt| rtt < SHORT) {
+            cap = cap.max(self.bdp(1.0));
+        }
+        self.cwnd = self.cwnd.min(cap);
     }
 }
 
 fn seconds(d: Duration) -> f64 {
     d.as_secs_f64().max(1e-5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RTT: Duration = Duration::from_millis(50);
+
+    /// Plays a sender that has `count` packets for each round trip, and loses some.
+    struct Rounds {
+        bbr: Bbr,
+        now: Time,
+        number: u64,
+        round_trip: Duration,
+    }
+
+    impl Rounds {
+        fn new() -> Self {
+            Self { bbr: Bbr::new(Time::ZERO), now: Time::ZERO, number: 0, round_trip: RTT }
+        }
+
+        fn run(&mut self, count: usize, lost: impl Fn(u64) -> bool, idle: bool) {
+            let size = MSS as usize;
+            let packets: Vec<_> = (1..=count)
+                .map(|i| {
+                    let at = self.now + self.round_trip * i as u32 / count as u32 / 2;
+                    (at, self.bbr.on_sent(size, i * size, at))
+                })
+                .collect();
+            if idle {
+                self.bbr.on_idle(count * size);
+            }
+            for (i, (at, p)) in packets.iter().enumerate() {
+                self.number += 1;
+                self.now = *at + self.round_trip;
+                match lost(self.number) {
+                    true => self.bbr.on_packet_lost(p, size, self.now),
+                    false => self.bbr.on_packet_acked(p, *at, self.number, size, self.now),
+                }
+                self.bbr.on_ack(Some(self.round_trip), (count - 1 - i) * size, self.now);
+            }
+        }
+    }
+
+    #[test]
+    fn loss_of_the_path_is_learned_and_forgotten() {
+        let mut r = Rounds::new();
+        (0..200).for_each(|_| r.run(50, |n| n % 10 == 0, false));
+        assert!((0.07..0.13).contains(&r.bbr.noise), "{}", r.bbr.noise);
+
+        // An interruption changes nothing about that, but the speed has to be found anew.
+        let mut other = r.bbr.clone();
+        other.collapse(r.now);
+        assert_eq!(other.noise, r.bbr.noise);
+        assert!(other.window() < INITIAL_WINDOW && other.state == State::Startup);
+
+        (0..600).for_each(|_| r.run(50, |_| false, false));
+        assert!(r.bbr.noise < 0.02, "{}", r.bbr.noise);
+    }
+
+    /// The application may need the full speed again at any time.
+    #[test]
+    fn nothing_is_measured_while_the_application_has_little_to_send() {
+        let mut r = Rounds::new();
+        (0..40).for_each(|_| r.run(50, |_| false, false));
+        for _ in 0..400 {
+            r.run(3, |n| n % 10 == 0, true);
+            assert!(r.bbr.gentle.is_none());
+        }
+    }
+
+    /// Between two requests, for example. The pauses say nothing about the path.
+    #[test]
+    fn pauses_do_not_end_the_start() {
+        let mut r = Rounds { round_trip: Duration::from_millis(1), ..Rounds::new() };
+        for _ in 0..10 {
+            (0..2).for_each(|_| r.run(40, |_| false, false));
+            r.run(40, |_| false, true);
+            assert_eq!(r.bbr.state, State::Startup);
+            r.now += Duration::from_millis(20);
+        }
+    }
+
+    #[test]
+    fn late_packets_are_not_lost() {
+        let mut r = Rounds::new();
+        r.run(10, |n| n == 5, false);
+        assert_eq!(r.bbr.lost, MSS as u64);
+        r.bbr.on_late_packet(MSS as usize);
+        assert_eq!((r.bbr.lost, r.bbr.delivered), (0, 10 * MSS as u64));
+    }
 }

@@ -19,13 +19,15 @@ struct Way {
     /// Drops what exceeds this rate instead of letting it wait, with this many bytes of
     /// tolerance.
     policer: Option<(f64, f64)>,
+    /// Up to this much later, packets are noticed by the receiver.
+    busy: Duration,
 }
 
 impl Way {
     fn new(mbit: f64, round_trip: Duration, queue: f64) -> Self {
         let rate = mbit * 1e6 / 8.0;
         let queue = queue * rate * round_trip.as_secs_f64();
-        Self { rate, queue, round_trip, loss: 0.0, burst: 1.0, policer: None }
+        Self { rate, queue, round_trip, loss: 0.0, burst: 1.0, policer: None, busy: Duration::ZERO }
     }
 
     fn lossy(self, loss: f64) -> Self {
@@ -43,6 +45,8 @@ struct Flow {
     dropped: u64,
     /// When the last packet of a burst of losses was lost, for each direction.
     unlucky: [Option<Time>; 2],
+    /// When the receiver looks for packets next, for each direction.
+    noticed: [Time; 2],
 }
 
 #[derive(Debug)]
@@ -75,11 +79,21 @@ fn run_seed(
             let mut ends = pair_with([settings; 2]);
             let id = ends[0].open(W).unwrap();
             let start = START + start;
-            Flow { ends, id, start, read: 0, sent: 0, dropped: 0, unlucky: [None; 2] }
+            Flow {
+                ends,
+                id,
+                start,
+                read: 0,
+                sent: 0,
+                dropped: 0,
+                unlucky: [None; 2],
+                noticed: [START; 2],
+            }
         })
         .collect();
     let (from, to) = (START + from, START + to);
     let mut rng = Rng(seed);
+    let mut busy_rng = Rng(seed + 1000);
     let mut lost = |unlucky: &mut Option<Time>, now: Time| {
         let chance = match *unlucky {
             _ if way.burst == 1.0 => way.loss,
@@ -141,7 +155,14 @@ fn run_seed(
                         continue;
                     }
                     order += 1;
-                    on_way.push(Reverse((at + way.round_trip / 2, order, i, 1 - end, p)));
+                    let late = busy_rng.below(way.busy.as_nanos() as u64 + 1);
+                    let arrival = at + way.round_trip / 2;
+                    // Whoever is late then finds everything that has arrived meanwhile.
+                    let noticed = &mut f.noticed[end];
+                    if arrival > *noticed {
+                        *noticed = arrival + Duration::from_nanos(late);
+                    }
+                    on_way.push(Reverse((*noticed, order, i, 1 - end, p)));
                 }
                 let next = f.ends[end].next_wakeup(now).map(|at| at.max(now + MS / 100));
                 timers[i][end] = next;
@@ -320,4 +341,68 @@ fn bad_luck_at_the_start_is_forgotten() {
         let o = run_seed(way, &[(Bbr, FROM_START)], 10 * SECOND, 20 * SECOND, seed);
         assert!(o.rates[0] > 9.0, "{seed}: {o:?}");
     }
+    let way = Way { burst: 3.0, ..Way::new(80.0, 235 * MS, 0.5).lossy(0.14) };
+    let o = run_seed(way, &[(Bbr, FROM_START)], 8 * SECOND, 12 * SECOND, 6);
+    assert!(o.rates[0] > 20.0, "{o:?}");
+}
+
+#[test]
+fn the_start_ends_when_too_much_is_lost() {
+    let policer = Some((500_000.0, 50_000.0));
+    let way = Way { policer, ..Way::new(100.0, 160 * MS, 1.0) };
+    let (_, dropped) = alone(way, FROM_START, 4 * SECOND);
+    assert!(dropped < 0.22, "{dropped}");
+}
+
+/// With a high speed, CUBIC needs long to recover from each loss.
+#[test]
+fn fast_paths_are_shared() {
+    let way = Way::new(50.0, 40 * MS, 0.25);
+    let o = run(way, &[(Bbr, FROM_START), (Cubic, 2 * SECOND)], 15 * SECOND, 45 * SECOND);
+    assert!(o.rates[0] > 17.0 && o.rates[1] > 17.0, "{o:?}");
+}
+
+/// Each sees the packets of the other in the queue, unless both make room at times.
+#[test]
+fn several_connections_do_not_fill_a_long_queue() {
+    let way = Way::new(20.0, 40 * MS, 4.0);
+    let o = run(way, &[(Bbr, FROM_START), (Bbr, 3 * SECOND)], 15 * SECOND, 45 * SECOND);
+    assert!(o.waiting < 75 * MS, "{o:?}");
+}
+
+/// Lost data holds up the application, but not the sender.
+#[test]
+fn the_receiver_makes_room_when_much_is_lost() {
+    let way = Way::new(80.0, 235 * MS, 0.5).lossy(0.14);
+    let rates = (1..=4)
+        .map(|seed| run_seed(way, &[(Bbr, FROM_START)], FROM_START, 10 * SECOND, seed).rates[0]);
+    let mean = rates.sum::<f64>() / 4.0;
+    assert!(mean > 25.0, "{mean}");
+}
+
+/// The burst that the limit allows ends suddenly, and with a round trip this short the
+/// acknowledgements depend on when the computers look for packets.
+#[test]
+fn a_limited_rate_is_used_by_busy_computers() {
+    for (round_trip, busy) in [(100, 0), (100, 500), (100, 2000), (300, 1000), (1000, 3000)] {
+        let way = Way {
+            policer: Some((12.5e6, 3e6)),
+            busy: Duration::from_micros(busy),
+            queue: 1e6,
+            ..Way::new(1500.0, Duration::from_micros(round_trip), 1.0)
+        };
+        for seed in 1..=4 {
+            let o = run_seed(way, &[(Bbr, FROM_START)], FROM_START, 2 * SECOND, seed);
+            let context = format!("{round_trip} us, {busy} us late, {seed}: {o:?}");
+            assert!(o.rates[0] > 90.0 && o.dropped[0] < 0.5, "{context}");
+        }
+    }
+}
+
+/// Without a limit, packets that are noticed late must not look like a slow path.
+#[test]
+fn busy_computers_use_a_short_path() {
+    let way = Way { busy: 2 * MS, ..Way::new(1000.0, MS, 2.0) };
+    let (rate, dropped) = alone(way, SECOND, 4 * SECOND);
+    assert!(rate > 800.0 && dropped < 0.1, "{rate} {dropped}");
 }

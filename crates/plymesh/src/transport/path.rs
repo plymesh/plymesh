@@ -68,8 +68,8 @@ struct Sent {
 struct Event {
     /// Losses of packets sent earlier belong to this event.
     start: Time,
-    /// The window is restored if all of them arrive, with this for CUBIC.
-    undo: Option<Option<Cubic>>,
+    /// The window is restored if all of them arrive. BBR needs no help with that.
+    undo: Option<Cubic>,
     missing: usize,
 }
 
@@ -259,7 +259,7 @@ impl Path {
         out
     }
 
-    fn start_event(&mut self, undo: Option<Option<Cubic>>, now: Time) {
+    fn start_event(&mut self, undo: Option<Cubic>, now: Time) {
         self.missing.clear();
         self.event = Some(Event { start: now, undo, missing: 0 });
     }
@@ -316,7 +316,7 @@ impl Path {
         let Some((_, last)) = lost.last() else { return };
         if self.event.as_ref().is_none_or(|e| last.packet.at > e.start) {
             let undo = self.congestion.on_loss();
-            self.start_event(Some(undo), now);
+            self.start_event(undo, now);
         }
         for (_, p) in &lost {
             self.congestion.on_packet_lost(&p.packet, now);
