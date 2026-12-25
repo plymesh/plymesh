@@ -212,7 +212,11 @@ pub enum Refusal {
 #[non_exhaustive]
 pub enum Transport {
     Udp = 1,
+    /// The node accepts connections there.
     Tcp = 2,
+    /// The node connects from there, and lets this side in if it connects at the same time.
+    /// Such addresses are only valid for a few seconds.
+    TcpPunch = 3,
 }
 
 /// An address at which a node might be reachable directly.
@@ -532,6 +536,7 @@ impl Candidate {
         let transport = match transport {
             1 => Transport::Udp,
             2 => Transport::Tcp,
+            3 => Transport::TcpPunch,
             _ => return Ok(None),
         };
         let ip = match len {
@@ -659,7 +664,8 @@ mod tests {
         }
 
         let one = candidate(Transport::Udp, "192.0.2.1:4000");
-        for list in [vec![], vec![one, observed], vec![observed; MAX_CANDIDATES]] {
+        let ready = candidate(Transport::TcpPunch, "192.0.2.1:4001");
+        for list in [vec![], vec![one, observed, ready], vec![observed; MAX_CANDIDATES]] {
             let m = Candidates { revision: 4, list };
             check(m.clone(), &m.encode().unwrap(), Candidates::decode);
         }

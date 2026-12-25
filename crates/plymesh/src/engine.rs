@@ -43,6 +43,8 @@ const MAX_LINKS_PER_SOURCE: usize = 64;
 /// Time for making use of one.
 const LINK_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_CANDIDATES: usize = 32;
+/// How long a port is used for connecting to others that do the same.
+pub const PUNCH_TIME: Duration = Duration::from_secs(15);
 /// Relays of other nodes are left if they were not needed for between one and two of
 /// these.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -190,6 +192,13 @@ pub enum Task {
     ConnectWebSocket(Owner, SocketAddr),
     /// The same through the proxy, to a host name with a port.
     ConnectByProxy(Owner, Proxy, String),
+    /// Make a TCP connection to this address from a new port, which others can use at the same
+    /// time, and tell the port with [`Engine::on_port_opened`]. Then send the packet, and keep the
+    /// connection for [`PUNCH_TIME`].
+    OpenPort(SocketAddr, Vec<u8>),
+    /// Connect from this port to that address, again and again for a few seconds. The other side
+    /// does the same, which lets the connections of both through their NATs.
+    Punch(Owner, SocketAddr, SocketAddr),
     /// Send each packet from a new port of the same network interface, whose answers are
     /// not needed.
     SendFromNewPorts(Remote, Vec<Vec<u8>>),
@@ -232,6 +241,15 @@ struct Home {
     used: bool,
 }
 
+/// A port for TCP at which others can reach this node if both connect at the same time.
+struct Port {
+    /// This side's address.
+    local: Option<SocketAddr>,
+    /// How others see it.
+    public: Option<SocketAddr>,
+    until: Time,
+}
+
 type Resolvers = Arc<Mutex<HashMap<Key, Resolver>>>;
 
 pub struct Engine {
@@ -270,6 +288,7 @@ pub struct Engine {
     local: Vec<Candidate>,
     /// What peers are told, which includes addresses that relays see.
     candidates: Candidates,
+    port: Option<Port>,
     /// Start of the current second, and notices sent in it.
     resets: (Time, u32),
     closed: bool,
@@ -336,6 +355,7 @@ impl Engine {
             nics: Arc::default(),
             local: Vec::new(),
             candidates: Candidates { revision: 0, list: Vec::new() },
+            port: None,
             resets: (now, 0),
             closed: false,
         };
@@ -552,6 +572,51 @@ impl Engine {
         self.update_candidates(now);
     }
 
+    /// Finds out which port others see for a TCP connection, so that peers can connect there.
+    fn open_port(&mut self, now: Time) {
+        if self.port.is_some() || self.closed {
+            return;
+        }
+        let ask = |h: &mut Home| h.relay.ask_for_port(now);
+        let Some((relay, packet)) = self.relays.values_mut().find_map(ask) else { return };
+        self.port = Some(Port { local: None, public: None, until: now + PUNCH_TIME });
+        self.tasks.push_back(Task::OpenPort(relay, packet));
+    }
+
+    /// The connection for [`Task::OpenPort`] exists and has this local address.
+    pub fn on_port_opened(&mut self, local: SocketAddr) {
+        if let Some(p) = &mut self.port {
+            p.local = Some(local);
+            self.punch_all();
+        }
+    }
+
+    /// Uses the port for everyone who waits for that.
+    fn punch_all(&mut self) {
+        let all: Vec<_> = self.connections.keys().copied().collect();
+        all.into_iter().for_each(|id| self.punch(id));
+    }
+
+    fn punch(&mut self, id: ConnectionId) {
+        let Some(Port { local: Some(local), public: Some(public), .. }) = self.port else { return };
+        let Some(e) = self.connections.get_mut(&id).filter(|e| e.active) else { return };
+        if e.conn.owes_port(public) {
+            // Only those who need it are told, and nobody has to be told when it is gone.
+            self.candidates.revision += 1;
+            let mut all = self.candidates.clone();
+            all.list.truncate(MAX_CANDIDATES - 1);
+            all.list.push(Candidate { transport: Transport::TcpPunch, addr: public });
+            if let Ok(encoded) = all.encode() {
+                e.conn.tell_port(encoded);
+                self.touch(id);
+            }
+        }
+        let Some(e) = self.connections.get_mut(&id) else { return };
+        if let Some(to) = e.conn.take_punch(|a| a.is_ipv4() == local.is_ipv4()) {
+            self.tasks.push_back(Task::Punch(Owner::Connection(id), local, to));
+        }
+    }
+
     fn observed(&self) -> impl Iterator<Item = Candidate> {
         let relays = || self.relays.values().map(|h| &h.relay);
         let others = relays().flat_map(Relay::alternatives);
@@ -635,6 +700,12 @@ impl Engine {
                     self.relay_nodes.set_limit(relay, local, limit);
                 }
                 Change::Observed => self.update_candidates(now),
+                Change::Port(public) => {
+                    if let Some(p) = &mut self.port {
+                        p.public = Some(public);
+                        self.punch_all();
+                    }
+                }
                 Change::Refused | Change::Missing => self.end_refused(now),
                 Change::Found { node, local, peer } => {
                     let route = Remote::Relayed { relay, local, peer };
@@ -1181,6 +1252,7 @@ impl Engine {
         if now >= self.next_sweep {
             self.sweep(now);
         }
+        self.port.take_if(|p| now >= p.until);
         loop {
             let (to, packet) = self.next_packet(now, &is_free)?;
             if let Some(out) = self.wrap(to, packet) {
@@ -1265,6 +1337,11 @@ impl Engine {
         while let Some(addr) = e.conn.next_tcp(now) {
             self.tasks.push_back(Task::ConnectTcp(Owner::Connection(id), addr));
         }
+        if e.active && e.conn.wants_punch(now) {
+            self.open_port(now);
+            self.punch(id);
+        }
+        let Some(e) = self.connections.get_mut(&id) else { return };
         let mut wakeup = e.conn.next_wakeup(now).into_iter().chain(flush).chain(e.quiet_at).min();
         if (quiet || e.conn.is_suspicious())
             && let Some(h) = relay_of(&e.conn.remote()).and_then(|i| self.relays.get_mut(&i))
@@ -1320,7 +1397,8 @@ impl Engine {
         let listener = self.listener.as_ref().and_then(Listener::next_wakeup);
         let ready = (!self.ready.is_empty() || !self.outgoing.is_empty()).then_some(Time::ZERO);
         let timer = self.timers.first().map(|(at, _)| *at);
-        let others = [listener, self.peers_due, timer, ready].into_iter().flatten();
+        let port = self.port.as_ref().map(|p| p.until);
+        let others = [listener, self.peers_due, timer, ready, port].into_iter().flatten();
         relays.chain(others).fold(self.next_sweep, Time::min)
     }
 

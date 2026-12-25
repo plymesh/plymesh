@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use plymesh_proto::carrier::{Framing, Remote};
 use plymesh_proto::control::{Candidate, Transport};
+use plymesh_proto::handshake::random_u64;
 use plymesh_proto::websocket::Side;
 use plymesh_proto::{MAX_DATAGRAM, Time};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -20,9 +21,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket, lookup_host};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{sleep_until, timeout};
+use tokio::time::{sleep, sleep_until, timeout};
 
-use crate::engine::{Engine, Owner, Task};
+use crate::engine::{Engine, Owner, PUNCH_TIME, Task};
 use crate::interfaces::{
     Interface, changes, choose, default_source, interfaces, restrict, source_of,
 };
@@ -42,6 +43,9 @@ const SCAN_INTERVAL_ALONE: Duration = Duration::from_secs(5);
 const SCAN_PAUSE: Duration = Duration::from_millis(200);
 /// For finding the addresses of a relay or connecting to it.
 const TASK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one attempt to connect to a node behind a NAT may take, and the pause after it.
+const PUNCH_AGAIN: Duration = Duration::from_millis(2500);
+const PUNCH_PAUSE: Duration = Duration::from_millis(100);
 /// A TCP connection ends if the relay accepts no data for this long.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// When closing, how long to deliver what the application has written.
@@ -79,6 +83,8 @@ enum Event {
     Resolved(u64, Vec<(SocketAddr, String)>),
     Connected(Owner, Stream, SocketAddr),
     NotConnected(Owner),
+    /// With the local address.
+    PortOpened(SocketAddr),
     Accepted(TcpStream, SocketAddr),
     Packet(u64, Vec<u8>),
     Disconnected(u64),
@@ -584,6 +590,29 @@ impl Driver {
                     let _ = sender.send(event).await;
                 });
             }
+            Task::OpenPort(relay, packet) => {
+                let ip = self.tcp_local.iter().map(SocketAddr::ip);
+                let ip = ip.into_iter().find(|ip| ip.is_ipv4() == relay.is_ipv4());
+                let local = SocketAddr::new(ip.unwrap_or_else(|| any(relay.is_ipv4())), 0);
+                self.tasks.spawn(async move {
+                    let open = connect_tcp(relay, Some(local));
+                    let Ok(Ok(mut stream)) = timeout(TASK_TIMEOUT, open).await else { return };
+                    let Ok(local) = stream.local_addr() else { return };
+                    let _ = sender.send(Event::PortOpened(local)).await;
+                    if let Ok(bytes) = Framing::Tcp.encode([packet]) {
+                        let _ = stream.write_all(&bytes).await;
+                    }
+                    // As long as it is there, the port is not given to others.
+                    sleep(PUNCH_TIME).await;
+                });
+            }
+            Task::Punch(owner, local, to) => {
+                self.tasks.spawn(async move {
+                    if let Ok(stream) = timeout(PUNCH_TIME, punch(local, to)).await {
+                        let _ = sender.send(Event::Connected(owner, Stream::Tcp(stream), to)).await;
+                    }
+                });
+            }
             Task::ConnectWebSocket(owner, addr) => {
                 // From another port than for TCP, because that may be in use for this address.
                 let local = self.tcp_local.iter().find(|l| l.is_ipv4() == addr.is_ipv4());
@@ -708,6 +737,7 @@ impl Driver {
                 self.shared.lock().on_resolved(relay, addrs, now);
             }
             Event::Connected(owner, stream, addr) => self.add_link(Some(owner), stream, addr),
+            Event::PortOpened(local) => self.shared.lock().on_port_opened(local),
             Event::NotConnected(owner) => self.shared.lock().on_tcp_failed(owner, now),
             Event::Scanned(all) => {
                 self.is_scanning = false;
@@ -797,6 +827,25 @@ pub async fn connect_tcp(addr: SocketAddr, local: Option<SocketAddr>) -> io::Res
         socket.bind(local)?;
     }
     socket.connect(addr).await
+}
+
+fn any(ipv4: bool) -> IpAddr {
+    if ipv4 { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() }
+}
+
+/// Connects to a node that does the same in the other direction, so that the NATs of both think
+/// that it was their node who started. Never ends without success.
+async fn punch(local: SocketAddr, to: SocketAddr) -> TcpStream {
+    loop {
+        // The system repeats its packets less and less often, so it is better to start again. If
+        // the other side is not ready yet, its NAT may refuse the connection.
+        if let Ok(Ok(stream)) = timeout(PUNCH_AGAIN, connect_tcp(to, Some(local))).await {
+            return stream;
+        }
+        // If both always waited equally long, they could miss each other every time.
+        let more = random_u64().unwrap_or(0) % PUNCH_PAUSE.as_millis() as u64;
+        sleep(PUNCH_PAUSE + Duration::from_millis(more)).await;
+    }
 }
 
 /// Reads packets until the connection ends.

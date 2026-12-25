@@ -96,6 +96,28 @@ pub(super) struct TcpTarget {
     tries: u32,
 }
 
+/// Connecting over TCP when both sides are behind a NAT: both have to do it at the same time.
+#[derive(Debug, Default)]
+pub(super) struct Punching {
+    /// When this side starts the next time, if there is no direct path until then.
+    pub next: Option<Time>,
+    tries: u32,
+    /// Where the peer is ready, and since when, unless this was used.
+    peer: Option<(SocketAddr, Time)>,
+    /// The peer waits for a port of this side.
+    owes: bool,
+    /// The last port the peer was told.
+    told: Option<SocketAddr>,
+}
+
+/// How long to look for a direct path in other ways first.
+const PUNCH_DELAY: Duration = Duration::from_secs(5);
+/// Between attempts, at first.
+const PUNCH_PAUSE: Duration = Duration::from_secs(60);
+const MAX_PUNCH_TRIES: u32 = 3;
+/// How long the port of the peer is of use.
+const PEER_PORT_TIME: Duration = Duration::from_secs(10);
+
 impl Connection {
     /// Tells the peer where this side might be reached. `list` is a [`Candidates`]
     /// message with a higher revision than before.
@@ -120,6 +142,9 @@ impl Connection {
         self.try_addresses(now);
         for a in addrs(Transport::Tcp) {
             self.add_tcp(a, now);
+        }
+        if let Some(a) = addrs(Transport::TcpPunch).next() {
+            (self.punching.peer, self.punching.owes) = (Some((a, now)), true);
         }
         for t in &mut self.tcp {
             if let Some(old) = known.iter().find(|k| k.addr == t.addr) {
@@ -271,6 +296,40 @@ impl Connection {
         t.next = now + pause(5 * TCP_DELAY, t.tries);
         t.tries += 1;
         Some(t.addr)
+    }
+
+    /// Whether this node should find out now which port others see for a TCP connection.
+    pub fn wants_punch(&mut self, now: Time) -> bool {
+        if self.relay_only || !self.wants_tcp() {
+            self.punching = Punching::default();
+            return false;
+        }
+        let p = &mut self.punching;
+        p.peer = p.peer.filter(|(_, at)| now < *at + PEER_PORT_TIME);
+        let next = p.next.get_or_insert(now + PUNCH_DELAY);
+        let is_due = now >= *next;
+        if is_due || p.peer.is_some() {
+            *next = now + PUNCH_PAUSE * (1 << p.tries.min(MAX_PUNCH_TRIES));
+        }
+        p.tries += u32::from(is_due);
+        p.owes |= is_due;
+        is_due || p.peer.is_some()
+    }
+
+    /// Whether the peer must be told that this side is ready at this port.
+    pub fn owes_port(&mut self, port: SocketAddr) -> bool {
+        std::mem::take(&mut self.punching.owes) && self.punching.told.replace(port) != Some(port)
+    }
+
+    /// Like [`set_candidates`](Self::set_candidates) for a list that only has a port more.
+    pub fn tell_port(&mut self, list: Vec<u8>) {
+        self.candidates = list;
+        self.controls.insert(Control::Candidates);
+    }
+
+    /// The port of the peer to connect to now, from the one that the peer was told.
+    pub fn take_punch(&mut self, is_usable: impl Fn(&SocketAddr) -> bool) -> Option<SocketAddr> {
+        self.punching.peer.take_if(|(a, _)| is_usable(a)).map(|(a, _)| a)
     }
 
     pub(super) fn wants_tcp(&self) -> bool {

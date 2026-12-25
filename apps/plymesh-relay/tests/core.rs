@@ -13,8 +13,8 @@ use common::{Client, NOW, TOKEN, certificate, key, member};
 use plymesh_proto::attempt::Attempt;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{
-    Access, Document, FromRelay, Limit, Refusal, ToRelay, Transport, close, feature, padding_for,
-    split,
+    Access, Candidate, Document, FromRelay, Limit, Refusal, ToRelay, Transport, close, feature,
+    padding_for, split,
 };
 use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
 use plymesh_proto::identity::{NodeId, SecretKey};
@@ -271,6 +271,30 @@ fn nodes_exchange_packets_over_udp_and_tcp() {
             assert_eq!(observed.addr, tcp(2, 1).addr().unwrap());
         }
         other => panic!("{other:?}"),
+    }
+}
+
+/// To connect to each other over TCP, nodes have to know how others see a port.
+#[test]
+fn nodes_can_ask_about_another_tcp_connection() {
+    let mut net = Net::new(settings());
+    for (n, home) in [udp(1), tcp(2, 1)].into_iter().enumerate() {
+        let a = net.connect(home);
+        let at_a = net.token(a);
+        let from = tcp(9, 5 + n as u64);
+        let packet = {
+            let now = net.now;
+            net.node(a).seal(&ToRelay::Ping { nonce: 77, padding: 0 }, now)
+        };
+        net.deliver(from, &packet);
+        net.settle();
+        let expected = Candidate { transport: Transport::Tcp, addr: from.addr().unwrap() };
+        let is_answer = |m: &FromRelay| matches!(m, FromRelay::Pong { nonce: 77, observed } if *observed == expected);
+        assert!(net.node(a).messages.iter().any(is_answer));
+        // The session stays where it was.
+        let b = net.connect(udp(20 + n as u8));
+        let at_b = net.token(b);
+        assert!(net.passes((b, at_b), (a, at_a)));
     }
 }
 

@@ -103,6 +103,8 @@ pub enum Change {
     Offline,
     /// The relay sees this node at another address than before.
     Observed,
+    /// The answer to [`Relay::ask_for_port`].
+    Port(SocketAddr),
     Refused,
     /// A node that was looked up is not there.
     Missing,
@@ -907,6 +909,12 @@ impl Relay {
                     }
                 }
             }
+            FromRelay::Pong { nonce, observed } if nonce == PORT => {
+                // Without a port, another program has passed on the connection.
+                if observed.transport == Transport::Tcp && observed.addr.port() != 0 {
+                    self.changes.push_back(Change::Port(observed.addr));
+                }
+            }
             FromRelay::Pong { nonce, observed } => {
                 let old = if nonce == nonce_of(None) {
                     if std::mem::take(&mut o.moving) {
@@ -949,6 +957,15 @@ impl Relay {
         if let Some(p) = msg.encode().ok().and_then(|m| o.session.seal(o.path, &m, now).ok()) {
             self.outgoing.push_back((to, p));
         }
+    }
+
+    /// To find out where a TCP connection of this node seems to come from: the packet must be
+    /// sent on a new one to the address. The answer is [`Change::Port`].
+    pub fn ask_for_port(&mut self, now: Time) -> Option<(SocketAddr, Vec<u8>)> {
+        let State::Online(o) = &mut self.state else { return None };
+        let addr = o.addr.filter(|_| o.announced)?;
+        let ping = ToRelay::Ping { nonce: PORT, padding: 0 }.encode().ok()?;
+        Some((addr, o.session.seal(o.path, &ping, now).ok()?))
     }
 
     /// Connections get no answers, maybe because the relay is unreachable.
@@ -1166,6 +1183,8 @@ impl Relay {
 
 /// Marks answers to packets from other ports.
 const SCOUT: u64 = 1 << 63;
+/// The same for a port for TCP.
+const PORT: u64 = 1 << 62;
 
 /// Tells apart what the relay sees at each socket: zero is for the one in use.
 fn nonce_of(remote: Option<&Remote>) -> u64 {

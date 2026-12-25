@@ -25,7 +25,7 @@ use crate::nics::Nics;
 use crate::policy::Rules;
 use classes::Load;
 use coding::{CodeHash, Coding, MAX_PEER_CODES};
-use paths::{Role, TcpTarget, Turn};
+use paths::{Punching, Role, TcpTarget, Turn};
 use traffic::{Carriers, Flow, Selection};
 use trials::Trial;
 
@@ -381,6 +381,7 @@ pub struct Connection {
     probe_path: Option<PathId>,
     answers: VecDeque<(Remote, u64)>,
     tcp: Vec<TcpTarget>,
+    punching: Punching,
     /// This side's addresses for the peer, encoded.
     candidates: Vec<u8>,
     peer_revision: Option<u32>,
@@ -470,6 +471,7 @@ impl Connection {
             probe_path: None,
             answers: VecDeque::new(),
             tcp: Vec::new(),
+            punching: Punching::default(),
             candidates: Vec::new(),
             peer_revision: None,
             chosen_at: now,
@@ -1784,6 +1786,7 @@ impl Connection {
             .chain(self.coding.check_at())
             .chain(probes)
             .chain(tcp)
+            .chain(self.punching.next)
             .chain([self.last_received + self.idle_timeout])
             .chain([self.last_activity + self.settings.keep_alive]);
         let timeout = self.main().next_timeout();

@@ -277,7 +277,8 @@ impl FakeRelay {
     }
 
     fn on_message(&mut self, from: Remote, seen: Remote, msg: ToRelay, now: Time) {
-        let observed = Candidate { transport: Transport::Udp, addr: seen.addr().unwrap() };
+        let transport = if seen.is_udp() { Transport::Udp } else { Transport::Tcp };
+        let observed = Candidate { transport, addr: seen.addr().unwrap() };
         let answer = match msg {
             ToRelay::Register { request, .. } if self.refuse => {
                 FromRelay::Refused { request, reason: Refusal::NotAllowed }
@@ -409,6 +410,18 @@ struct World {
     /// Nodes that sent something to others without the relay.
     revealed: HashSet<usize>,
     nats: Vec<Nat>,
+    /// The same ones for TCP, where a node has other ports.
+    tcp_nats: Vec<Nat>,
+    /// The public addresses of both sides of connections that both have made.
+    punched: HashMap<u64, [SocketAddr; 2]>,
+    /// Until when nodes try to connect: which, for what, from where and where to.
+    punching: Vec<(Time, usize, Owner, SocketAddr, SocketAddr)>,
+    /// The connections of nodes for which this has worked.
+    got_through: Vec<(usize, Owner, Remote)>,
+    /// Whether TCP can get through at all in this way.
+    tcp_punch: bool,
+    /// How often a node wanted to know its port.
+    ports: u16,
     /// The NAT each node is behind.
     behind: HashMap<usize, usize>,
     /// Nodes with several network interfaces, starting with the usual one.
@@ -491,6 +504,12 @@ impl World {
             max_direct: usize::MAX,
             revealed: HashSet::new(),
             nats: Vec::new(),
+            tcp_nats: Vec::new(),
+            punched: HashMap::new(),
+            punching: Vec::new(),
+            got_through: Vec::new(),
+            tcp_punch: false,
+            ports: 0,
             behind: HashMap::new(),
             cards: HashMap::new(),
             sockets: 0,
@@ -538,6 +557,7 @@ impl World {
     /// Adds a NAT with nodes behind it, which use the relay.
     fn add_nat(&mut self, kind: NatKind, nodes: usize) -> Vec<usize> {
         self.nats.push(Nat::new(kind));
+        self.tcp_nats.push(Nat::new(kind));
         let nat = self.nats.len() - 1;
         let add = |_| {
             let relay = (self.relay_addr(), vec![Access::Listed]);
@@ -627,6 +647,55 @@ impl World {
         }
     }
 
+    /// The source of what a node sends from a TCP port.
+    fn tcp_source(&mut self, node: usize, port: u16, to: SocketAddr) -> SocketAddr {
+        match self.behind.get(&node) {
+            Some(nat) => self.tcp_nats[*nat].outgoing(*nat, port.into(), to),
+            None => (addr(node).ip(), port).into(),
+        }
+    }
+
+    fn open_port(&mut self, node: usize, to: SocketAddr, packet: Vec<u8>) {
+        if to != addr(RELAY) || !self.relay_up || !self.tcp_to_relay {
+            return;
+        }
+        self.ports += 1;
+        let port = 30_000 + self.ports;
+        let local = (self.private(node).ip(), port).into();
+        self.nodes[node].on_port_opened(local);
+        let from = Remote::Stream { addr: self.tcp_source(node, port, to), connection: 0 };
+        self.sequence += 1;
+        self.queue.insert((self.now + self.tcp_delay, self.sequence), (RELAY, from, packet));
+    }
+
+    /// Connects two nodes if both try it at the same time.
+    fn punch(&mut self, node: usize, owner: Owner, local: SocketAddr, to: SocketAddr) {
+        let now = self.now;
+        self.punching.retain(|p| now < p.0);
+        let from = self.tcp_source(node, local.port(), to);
+        let other = self.punching.iter().position(|p| (p.3, p.4) == (to, from));
+        let Some(other) = other.filter(|_| self.tcp_punch) else {
+            return self.punching.push((now + PUNCH_TIME, node, owner, from, to));
+        };
+        let (_, peer, theirs, ..) = self.punching.remove(other);
+        self.connections += 1;
+        let connection = self.connections;
+        self.tcp.insert(connection, (node, peer));
+        self.punched.insert(connection, [from, to]);
+        for (n, owner, addr) in [(node, owner, to), (peer, theirs, from)] {
+            self.got_through.push((n, owner, Remote::Stream { addr, connection }));
+        }
+    }
+
+    fn finish_punching(&mut self) {
+        for (n, owner, remote) in std::mem::take(&mut self.got_through) {
+            let Remote::Stream { connection, .. } = remote else { panic!("{remote} is not TCP") };
+            if !self.nodes[n].on_tcp_connected(owner, remote, self.now) {
+                self.end_tcp(connection, Some(n));
+            }
+        }
+    }
+
     /// The address that a node knows for its connection to the relay.
     fn relay_side(&self, connection: u64) -> SocketAddr {
         if self.proxied.contains(&connection) { proxy_addr() } else { addr(RELAY) }
@@ -636,7 +705,8 @@ impl World {
     fn end_tcp(&mut self, connection: u64, closed_by: Option<usize>) {
         let Some((a, b)) = self.tcp.remove(&connection) else { return };
         let far = if b == RELAY { self.relay_side(connection) } else { tcp_addr(b) };
-        for (n, other) in [(a, far), (b, addr(a))] {
+        let [near, far] = self.punched.remove(&connection).unwrap_or([addr(a), far]);
+        for (n, other) in [(a, far), (b, near)] {
             if n != RELAY && Some(n) != closed_by {
                 let remote = Remote::Stream { addr: other, connection };
                 self.nodes[n].on_disconnected(&remote, self.now);
@@ -699,7 +769,9 @@ impl World {
                 }
                 let to = if from == a { b } else { a };
                 // The side that made the connection knows the port of the other.
+                let punched = self.punched.get(&connection);
                 let source = match from == b {
+                    is_b if let Some(p) = punched => p[usize::from(is_b)],
                     true if b == RELAY => self.relay_side(connection),
                     true => tcp_addr(b),
                     false => addr(from),
@@ -752,6 +824,7 @@ impl World {
     fn step(&mut self) {
         self.close_idle_tcp();
         self.finish_resolving();
+        self.finish_punching();
         let now = self.now;
         for (_, node, owner, to) in self.opening.extract_if(.., |o| now >= o.0).collect::<Vec<_>>()
         {
@@ -786,6 +859,8 @@ impl World {
                             false => self.nodes[n].on_tcp_failed(owner, self.now),
                         }
                     }
+                    Task::OpenPort(to, packet) => self.open_port(n, to, packet),
+                    Task::Punch(owner, local, to) => self.punch(n, owner, local, to),
                     Task::SendFromNewPorts(to, packets) => {
                         self.scouts += packets.len();
                         packets.into_iter().for_each(|p| self.send_from_new_port(n, to, p));
@@ -1698,6 +1773,71 @@ fn nodes_behind_nats_reach_each_other() {
     }
 }
 
+/// If a firewall lets only TCP through, both sides have to connect at the same time.
+#[test]
+fn tcp_gets_through_nats() {
+    use NatKind::*;
+    for (a, b, possible) in [
+        (Open, Open, true),
+        (Address, Port, true),
+        (Port, Port, true),
+        (Symmetric, Open, false),
+        (Symmetric, Port, false),
+        (Symmetric, Symmetric, false),
+    ] {
+        for seed in 0..6 {
+            let mut w = World::new(0, seed);
+            (w.udp_to_relay, w.tcp_punch) = (seed % 2 == 0, true);
+            let (a, b) = if seed % 3 == 0 { (b, a) } else { (a, b) };
+            let (x, y) = (w.add_nat(a, 1)[0], w.add_nat(b, 1)[0]);
+            let ends = connected(&mut w, x, y);
+            w.run(8 * SECOND);
+            let is_tcp = |w: &World, end| matches!(route(w, end), Route::DirectTcp(_));
+            for end in ends {
+                assert_eq!(is_tcp(&w, end), possible, "{a:?} {b:?} {seed}");
+            }
+            w.transfer(ends[0], ends[1], 1 << 20, |_, _| {});
+            w.transfer(ends[1], ends[0], 1 << 20, |_, _| {});
+            if possible {
+                // One attempt was enough, and a lost connection is made again.
+                assert!(w.ports <= 2, "{}", w.ports);
+                let link = *w.punched.keys().next().unwrap();
+                assert_eq!(w.punched.len(), 1);
+                w.end_tcp(link, None);
+                w.run(8 * SECOND);
+                assert!(ends.into_iter().all(|e| is_tcp(&w, e)));
+                assert_eq!(w.punched.len(), 1);
+            }
+            let before = w.ports;
+            w.run(600 * SECOND);
+            let more = w.ports - before;
+            assert!(if possible { more == 0 } else { (2..=10).contains(&more) }, "{more}");
+            ends.into_iter().for_each(|e| w.release(e));
+            w.assert_clean();
+        }
+    }
+}
+
+#[test]
+fn ports_for_tcp_are_only_told_to_those_who_need_them() {
+    let mut w = World::new(0, 5);
+    w.tcp_punch = true;
+    let nodes: Vec<_> = (0..3).map(|_| w.add_nat(NatKind::Port, 1)[0]).collect();
+    let first = connected(&mut w, nodes[0], nodes[1]);
+    let second = connected(&mut w, nodes[0], nodes[2]);
+    w.run(10 * SECOND);
+    let is_tcp = |w: &World, end| matches!(route(w, end), Route::DirectTcp(_));
+    assert!(first.into_iter().chain(second).all(|e| is_tcp(&w, e)));
+    // One port is enough for connecting to several nodes.
+    assert!(w.ports <= 4, "{}", w.ports);
+    // A direct path over UDP is better, and then nobody wants another one.
+    w.udp_direct = true;
+    w.nodes[nodes[0]].set_local(vec![], w.now);
+    let before = w.ports;
+    w.run(120 * SECOND);
+    assert_eq!(w.ports, before);
+}
+
 /// Some providers spread the packets of a node over several public addresses.
 #[test]
 fn nats_with_several_public_addresses_are_passed() {
@@ -2068,7 +2208,7 @@ fn paths_for_small_packets_only_are_not_used() {
 fn addresses_stay_private_if_only_relays_may_be_used() {
     for relay_only in 0..2 {
         let mut w = World::new(1, 10);
-        w.udp_direct = true;
+        (w.udp_direct, w.tcp_punch) = (true, true);
         let relay = (w.relay_addr(), vec![Access::Listed]);
         let n = w.add(Options { relay_only: true, ..options(new_key(), vec![relay]) });
         let local = Candidate { transport: Transport::Udp, addr: addr(n) };
@@ -2079,6 +2219,7 @@ fn addresses_stay_private_if_only_relays_may_be_used() {
         w.run(20 * SECOND);
         assert!(ends.iter().all(|e| !is_direct(&w, *e)));
         assert!(!w.revealed.contains(&n) && w.tcp.is_empty());
+        assert!(w.punching.iter().all(|p| p.1 != n) && w.punched.is_empty());
         let addr = w.nodes[n].addr();
         assert!(addr.direct.is_empty() && addr.relays.len() == 1);
         // Not even somebody who knows the address gets an answer.
