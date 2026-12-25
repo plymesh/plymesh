@@ -20,6 +20,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::config::Tls;
 use crate::core::Target;
+use crate::front::{Again, Pipe};
 
 const TLS_HANDSHAKE: u8 = 22;
 
@@ -30,6 +31,12 @@ pub struct Opened {
     pub framing: Framing,
     /// What was read already.
     pub received: Vec<u8>,
+}
+
+pub enum Accepted {
+    Tcp(TcpStream),
+    /// By another program.
+    Front(Box<dyn Pipe>),
 }
 
 /// Finds out what a connection carries.
@@ -55,20 +62,33 @@ impl Opener {
         rates.take(&Remote::Stream { addr, connection: 0 }, self.start.elapsed())
     }
 
-    pub async fn open(&self, stream: TcpStream, addr: SocketAddr) -> io::Result<Opened> {
-        let mut first = [0];
-        if stream.peek(&mut first).await? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+    pub async fn open(&self, stream: Accepted, addr: SocketAddr) -> io::Result<Opened> {
+        match stream {
+            Accepted::Tcp(stream) => {
+                let mut first = [0];
+                if stream.peek(&mut first).await? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                if first[0] == TLS_HANDSHAKE {
+                    return self.open_tls(stream, addr).await;
+                }
+                let (reader, writer) = stream.into_split();
+                let (reader, writer) = (Box::new(reader), Box::new(writer));
+                Ok(Opened { reader, writer, framing: Framing::Tcp, received: Vec::new() })
+            }
+            Accepted::Front(mut stream) => {
+                let first = stream.read_u8().await?;
+                if first == TLS_HANDSHAKE {
+                    return self.open_tls(Again::new(first, stream), addr).await;
+                }
+                let (reader, writer) = split(stream);
+                let (reader, writer) = (Box::new(reader), Box::new(writer));
+                Ok(Opened { reader, writer, framing: Framing::Tcp, received: vec![first] })
+            }
         }
-        if first[0] != TLS_HANDSHAKE {
-            let (reader, writer) = stream.into_split();
-            return Ok(Opened {
-                reader: Box::new(reader),
-                writer: Box::new(writer),
-                framing: Framing::Tcp,
-                received: Vec::new(),
-            });
-        }
+    }
+
+    async fn open_tls(&self, stream: impl Pipe + 'static, addr: SocketAddr) -> io::Result<Opened> {
         if !self.allows_tls(addr) {
             return Err(io::Error::other("too many TLS connections"));
         }

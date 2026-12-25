@@ -7,6 +7,7 @@ mod bucket;
 pub mod callback;
 pub mod config;
 pub mod core;
+mod front;
 mod limits;
 mod metrics;
 pub mod server;

@@ -86,6 +86,8 @@ fn base64(bytes: &[u8]) -> String {
 pub struct Relay {
     pub addr: SocketAddr,
     pub metrics: Option<SocketAddr>,
+    /// Where other programs pass on connections.
+    pub fronts: Vec<SocketAddr>,
     pub id: NodeId,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -118,13 +120,13 @@ impl Relay {
             tokio::runtime::Runtime::new().unwrap().block_on(async move {
                 let server = Server::new(&config).unwrap();
                 let addr = server.local_addrs().unwrap()[0];
-                started.send((addr, server.metrics_addr())).unwrap();
+                started.send((addr, server.metrics_addr(), server.front_addrs())).unwrap();
                 server.run(async { drop(stopped.await) }).await;
             });
         });
-        let (addr, metrics) = addr.recv().unwrap();
+        let (addr, metrics, fronts) = addr.recv().unwrap();
         let id = SecretKey::from_secret_str(&fs::read_to_string(key_file).unwrap()).unwrap();
-        Self { addr, metrics, id: id.node_id(), stop: Some(stop), thread: Some(thread) }
+        Self { addr, metrics, fronts, id: id.node_id(), stop: Some(stop), thread: Some(thread) }
     }
 
     pub fn stop(&mut self) {

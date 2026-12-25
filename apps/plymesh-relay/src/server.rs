@@ -15,7 +15,7 @@ use plymesh_proto::listener::Limits;
 use plymesh_proto::{MAX_DATAGRAM, RelayTag, Time};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
+use tokio::net::{TcpListener, UdpSocket, lookup_host};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet, spawn_blocking};
 use tokio::time::{interval, sleep, sleep_until, timeout};
@@ -24,9 +24,10 @@ use tracing::{debug, error, info, warn};
 use crate::callback::{Answers, Asker};
 use crate::config::{Config, default_listen};
 use crate::core::{Core, Target, Task, UnixTime};
+use crate::front;
 use crate::metrics::{self, Transport};
 use crate::state::StateDir;
-use crate::stream::{self, Opened, Opener};
+use crate::stream::{self, Accepted, Opened, Opener};
 
 /// Packets waiting for one TCP connection, about 150 kB.
 const WRITE_QUEUE: usize = 128;
@@ -49,7 +50,7 @@ const SOCKET_BUFFER: usize = 4 << 20;
 const LINGER: Duration = Duration::from_secs(2);
 
 enum Input {
-    Connected(TcpStream, SocketAddr),
+    Connected(Accepted, SocketAddr),
     Packet(u64, Vec<u8>),
     Disconnected(u64),
     /// The addresses of another relay.
@@ -68,6 +69,8 @@ pub struct Server {
     state: StateDir,
     udp: Vec<UdpSocket>,
     listeners: Vec<TcpListener>,
+    /// Where other programs pass on connections.
+    fronts: Vec<front::Listener>,
     connections: HashMap<u64, Connection>,
     per_source: HashMap<[u8; 8], usize>,
     max_connections: usize,
@@ -192,6 +195,13 @@ impl Server {
             info!(address = %udp.local_addr()?, "listening on UDP and TCP");
         }
         let metrics = config.metrics.map(|a| listen_for_metrics(a).map_err(|e| named(&a, e)));
+        let mut fronts = Vec::new();
+        for address in &config.fronts {
+            let named = |e: io::Error| io::Error::new(e.kind(), format!("front {address}: {e}"));
+            let listener = front::Listener::new(address).map_err(named)?;
+            info!(%address, "listening for connections that other programs pass on");
+            fronts.push(listener);
+        }
         let (udp, listeners) = sockets.into_iter().unzip();
         let (input, inputs) = mpsc::channel(1024);
         Ok(Self {
@@ -199,6 +209,7 @@ impl Server {
             state,
             udp,
             listeners,
+            fronts,
             connections: HashMap::new(),
             per_source: HashMap::new(),
             max_connections,
@@ -220,6 +231,11 @@ impl Server {
         self.udp.iter().map(UdpSocket::local_addr).collect()
     }
 
+    /// Where other programs can pass on connections, as far as this is over TCP.
+    pub fn front_addrs(&self) -> Vec<SocketAddr> {
+        self.fronts.iter().filter_map(front::Listener::local_addr).collect()
+    }
+
     /// Where metrics are served, if at all.
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
         self.metrics.as_ref()?.local_addr().ok()
@@ -234,6 +250,15 @@ impl Server {
         let mut accepting = JoinSet::new();
         for listener in std::mem::take(&mut self.listeners) {
             accepting.spawn(accept(listener, self.input.clone()));
+        }
+        for front in std::mem::take(&mut self.fronts) {
+            let input = self.input.clone();
+            accepting.spawn(front.accept(move |stream, from| {
+                let input = input.clone();
+                async move {
+                    let _ = input.send(Input::Connected(Accepted::Front(stream), from)).await;
+                }
+            }));
         }
         let (questions, mut asked) = mpsc::channel::<oneshot::Sender<String>>(1);
         if let Some(listener) = self.metrics.take() {
@@ -331,14 +356,13 @@ impl Server {
         }
     }
 
-    fn on_connected(&mut self, stream: TcpStream, addr: SocketAddr, now: Time) {
+    fn on_connected(&mut self, stream: Accepted, addr: SocketAddr, now: Time) {
         let remote = Remote::Stream { addr, connection: self.next_connection };
         let count = self.per_source.get(&remote.group()).copied().unwrap_or_default();
         if self.connections.len() >= self.max_connections || count >= MAX_PER_SOURCE {
             debug!(%addr, "too many connections");
             return;
         }
-        let _ = stream.set_nodelay(true);
         let opener = self.opener.clone();
         self.add_connection(addr, now, |mut queue| async move {
             let opened = tokio::select! {
@@ -510,6 +534,8 @@ async fn accept(listener: TcpListener, input: mpsc::Sender<Input>) {
     loop {
         match listener.accept().await {
             Ok((stream, addr)) => {
+                let _ = stream.set_nodelay(true);
+                let stream = Accepted::Tcp(stream);
                 if input.send(Input::Connected(stream, addr)).await.is_err() {
                     return;
                 }

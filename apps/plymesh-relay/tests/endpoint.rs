@@ -19,7 +19,7 @@ use plymesh::{
     Refusal, RelayAddr, Route, SecretKey, StreamError, Tier,
 };
 use server::{Relay, TempDir, free_port};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{sleep, timeout};
 
@@ -57,6 +57,37 @@ enum Allowed {
     Tls,
 }
 
+/// How connections over TCP get to the relay.
+#[derive(Clone)]
+enum Way {
+    Direct,
+    /// With this before everything else.
+    Front(SocketAddr, &'static [u8]),
+    #[cfg(unix)]
+    Unix(std::path::PathBuf, &'static [u8]),
+}
+
+trait Pipe: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Pipe for T {}
+
+impl Way {
+    async fn connect(&self, relay: SocketAddr) -> Box<dyn Pipe> {
+        let (mut stream, header): (Box<dyn Pipe>, _) = match self {
+            Self::Direct => return Box::new(TcpStream::connect(relay).await.unwrap()),
+            Self::Front(addr, header) => {
+                (Box::new(TcpStream::connect(addr).await.unwrap()), header)
+            }
+            #[cfg(unix)]
+            Self::Unix(path, header) => {
+                (Box::new(tokio::net::UnixStream::connect(path).await.unwrap()), header)
+            }
+        };
+        stream.write_all(header).await.unwrap();
+        stream
+    }
+}
+
 /// A network between nodes and the relay.
 struct Network {
     /// The relay's address in it.
@@ -68,6 +99,10 @@ struct Network {
 
 impl Network {
     async fn new(relay: &Relay, allowed: Allowed) -> Self {
+        Self::with(relay, allowed, Way::Direct).await
+    }
+
+    async fn with(relay: &Relay, allowed: Allowed, way: Way) -> Self {
         let (listener, socket) = loop {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             if let Ok(s) = UdpSocket::bind(listener.local_addr().unwrap()).await {
@@ -79,14 +114,14 @@ impl Network {
         let count = connections.clone();
         tokio::spawn(async move {
             while let Ok((mut inside, _)) = listener.accept().await {
-                let count = count.clone();
+                let (count, way) = (count.clone(), way.clone());
                 tokio::spawn(async move {
                     let mut first = [0];
                     inside.peek(&mut first).await.unwrap();
                     if allowed == Allowed::Tls && first[0] != 22 {
                         return sleep(LIMIT).await;
                     }
-                    let mut outside = TcpStream::connect(target).await.unwrap();
+                    let mut outside = way.connect(target).await;
                     count.fetch_add(1, Ordering::Relaxed);
                     let _ = copy_bidirectional(&mut inside, &mut outside).await;
                     count.fetch_sub(1, Ordering::Relaxed);
@@ -177,6 +212,57 @@ async fn data_arrives_through_the_relay() {
         ab.send_datagram(b"hello").unwrap();
         assert_eq!(timeout(LIMIT, ba.read_datagram()).await.unwrap().unwrap(), b"hello");
     }
+}
+
+/// For example a load balancer.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_programs_can_pass_on_connections() {
+    let dir = TempDir::new();
+    let more = format!("{NO_LIMIT}\n[[front]]\nlisten = '127.0.0.1:0'\n");
+    let unix = if cfg!(unix) { "[[front]]\nlisten = 'unix:front.sock'" } else { "" };
+    let mut relay = Relay::start(&dir, &format!("{more}{unix}"));
+    let text = b"PROXY TCP4 192.0.2.7 192.0.2.1 40000 443\r\n";
+    let binary = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c\xc0\0\x02\x08\xc0\0\x02\x01\x9c\x40\x01\xbb";
+    let mut ways = vec![
+        (Allowed::Tcp, Way::Front(relay.fronts[0], text)),
+        (Allowed::Tls, Way::Front(relay.fronts[0], binary)),
+    ];
+    #[cfg(unix)]
+    ways.push((Allowed::Tcp, Way::Unix(dir.0.join("front.sock"), binary)));
+    let addr = relay.fronts[0];
+    for (allowed, way) in ways {
+        let network = Network::with(&relay, allowed, way).await;
+        let (_ends, [ab, ba]) = pair(&network.relay).await;
+        tokio::join!(transfer(&ab, &ba, 5_000_000), transfer(&ba, &ab, 5_000_000));
+    }
+
+    // The limits are for the address in the header, and not for the other program.
+    let mut open = Vec::new();
+    for _ in 0..70 {
+        open.push(Way::Front(addr, text).connect(relay.addr).await);
+    }
+    let count = async |open: &mut Vec<Box<dyn Pipe>>| {
+        let mut n = 0;
+        for s in open {
+            let end = timeout(Duration::from_millis(5), s.read(&mut [0; 1])).await;
+            n += usize::from(end.is_err());
+        }
+        n
+    };
+    let start = Instant::now();
+    while count(&mut open).await > 64 {
+        assert!(start.elapsed() < Duration::from_secs(8), "too many connections");
+    }
+    assert_eq!(count(&mut open).await, 64);
+    let network = Network::with(&relay, Allowed::Tcp, Way::Front(addr, binary)).await;
+    timeout(LIMIT, endpoint(network.relay, token()).online()).await.unwrap().unwrap();
+
+    // Without a header, nobody knows where it is from.
+    let network = Network::with(&relay, Allowed::Tcp, Way::Front(addr, b"")).await;
+    let e = endpoint(network.relay, token());
+    assert!(timeout(Duration::from_secs(3), e.online()).await.is_err());
+    relay.stop();
+    assert!(!dir.0.join("front.sock").exists());
 }
 
 /// One node uses UDP, one TCP and one WebSocket, and each reaches the others.

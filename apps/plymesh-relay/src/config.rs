@@ -20,6 +20,7 @@ use crate::core::{
     CallbackSettings, ControllerSettings, Group, GroupLimits, MeshLink, MeshRelay, MeshSettings,
     PeerSettings, Settings, hash_token,
 };
+use crate::front;
 
 /// Where metrics are served by default. Only programs on the same computer can get them.
 pub const METRICS: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9750));
@@ -39,6 +40,13 @@ pub struct Tls {
     pub key: PathBuf,
 }
 
+/// Another program on this computer that accepts connections for the relay.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Front {
+    listen: String,
+}
+
 /// The file as it is written. Tokens must not get into error messages.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +54,8 @@ struct File {
     state_dir: PathBuf,
     listen: Option<Vec<SocketAddr>>,
     tls: Option<Tls>,
+    #[serde(default, rename = "front")]
+    fronts: Vec<Front>,
     #[serde(default)]
     access: Access,
     #[serde(default, rename = "network")]
@@ -383,6 +393,8 @@ pub struct Config {
     pub state_dir: PathBuf,
     /// `None` generates a certificate, which is good enough for nodes.
     pub tls: Option<Tls>,
+    /// Where other programs on this computer pass on connections.
+    pub fronts: Vec<front::Address>,
     pub settings: Settings,
     /// Together with the one in `settings`.
     pub callback: Option<Callback>,
@@ -470,6 +482,11 @@ impl Config {
         // Relative to the file, wherever the program was started.
         if let Some(dir) = path.parent() {
             config.state_dir = dir.join(&config.state_dir);
+            for front in &mut config.fronts {
+                if let front::Address::Unix(path) = front {
+                    *path = dir.join(&*path);
+                }
+            }
             if let Some(tls) = &mut config.tls {
                 tls.certificate = dir.join(&tls.certificate);
                 tls.key = dir.join(&tls.key);
@@ -499,6 +516,8 @@ impl Config {
                 false => Err(format!("must have {MIN_TOKEN} to {MAX_TOKEN} bytes")),
             }
         })?;
+        let fronts = file.fronts.iter().map(|f| f.listen.parse()).collect::<Result<_, _>>();
+        let fronts = fronts.map_err(|e| Invalid(format!("front.listen: {e}")))?;
         let mut networks = HashMap::new();
         for n in &file.networks {
             let Ok(id) = n.id.parse::<NetworkId>() else {
@@ -546,6 +565,7 @@ impl Config {
             listen: file.listen,
             state_dir: file.state_dir,
             tls: file.tls,
+            fronts,
             settings: Settings {
                 public: file.access.public,
                 nodes,
