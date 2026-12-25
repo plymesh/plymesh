@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*", "apps/*", "examples/*"]
 # Not in Rust.
-exclude = ["examples/access-oidc"]
+exclude = ["examples/access-oidc", "examples/chat"]
 
 [workspace.package]
 version = "0.0.0"
@@ -16,6 +16,7 @@ aws-lc-rs = "1.20"
 if-addrs = "0.16"
 libc = "0.2"
 plymesh = { path = "crates/plymesh", version = "0.0.0" }
+plymesh-local = { path = "crates/plymesh-local", version = "0.0.0" }
 plymesh-proto = { path = "crates/plymesh-proto", version = "0.0.0" }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }

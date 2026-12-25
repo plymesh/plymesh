@@ -424,6 +424,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "plymesh-client"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "plymesh",
+ "plymesh-local",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "plymesh-example-echo"
 version = "0.0.0"
 dependencies = [
@@ -436,6 +451,15 @@ name = "plymesh-example-file"
 version = "0.0.0"
 dependencies = [
  "plymesh",
+ "tokio",
+]
+
+[[package]]
+name = "plymesh-local"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

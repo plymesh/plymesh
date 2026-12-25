@@ -1,0 +1,271 @@
+use std::io::IsTerminal;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::{env, io};
+
+use plymesh_client::admin::{Command, Reply};
+use plymesh_client::client::{Client, Local};
+use plymesh_client::config::{CONFIG_FILE, Config};
+use plymesh_client::files::{self, format_size};
+use plymesh_client::forward::{self, Service};
+use plymesh_client::own::Own;
+use tokio::net::TcpListener;
+use tracing::warn;
+use tracing_subscriber::EnvFilter;
+
+const USAGE: &str = "\
+Usage: plymesh-client [--dir <directory>] <command>
+
+  run                                Run the client. The others need it
+  status                             Show this node, the others and the applications
+  address                            Print what others need to add this node
+
+  peer add <name> <address>          Add a node. Both sides have to add each other
+  peer remove <name>
+
+  app approve <app>                  Let an application use this node
+  app remove <app>
+  app allow <app> <peer>             Let a node reach an application
+  app deny <app> <peer>
+
+  share [--with <peer>]... <name>=<host:port>...
+                                     Let nodes use TCP services, all nodes if none is given
+  forward [<ip>:]<port> <peer> <name>
+                                     Use such a service through a local port
+  receive [--from <peer>]... [<directory>]
+                                     Receive files, from all nodes if none is given
+  send <peer> <file>...              Send files
+
+  --version";
+
+fn main() -> ExitCode {
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    let mut directory = None;
+    if args.first().is_some_and(|a| a == "--dir") && args.len() > 1 {
+        directory = Some(PathBuf::from(args.remove(1)));
+        args.remove(0);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args[..] {
+        ["--version"] => {
+            println!("plymesh-client {}", env!("CARGO_PKG_VERSION"));
+            Ok(true)
+        }
+        ["--help" | "help"] => {
+            println!("{USAGE}");
+            Ok(true)
+        }
+        _ => directory.map_or_else(plymesh_local::directory, Ok).and_then(|d| execute(&d, &args)),
+    };
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Returns `false` if there is no such command.
+#[tokio::main]
+async fn execute(directory: &Path, args: &[&str]) -> io::Result<bool> {
+    if args == ["run"] {
+        return run(directory).await.map(|()| true);
+    }
+    let text = |s: &str| s.to_owned();
+    let command = match *args {
+        ["status"] => Command::Status,
+        ["address"] => Command::Address,
+        ["peer", "add", name, address] => {
+            Command::AddPeer { name: text(name), address: text(address) }
+        }
+        ["peer", "remove", name] => Command::RemovePeer { name: text(name) },
+        ["app", "approve", app] => Command::Approve { app: text(app) },
+        ["app", "remove", app] => Command::RemoveApp { app: text(app) },
+        ["app", action @ ("allow" | "deny"), app, peer] => {
+            Command::Allow { app: text(app), peer: text(peer), is_allowed: action == "allow" }
+        }
+        _ => return service(directory, args).await,
+    };
+    let is_address = matches!(command, Command::Address);
+    let is_status = matches!(command, Command::Status);
+    let reply = Own::load(directory)?.ask(command).await?;
+    if is_address {
+        println!("{}", reply.address.as_deref().unwrap_or_default());
+    }
+    if is_status {
+        show(&reply);
+    }
+    Ok(true)
+}
+
+fn show(reply: &Reply) {
+    println!("this node  {}", reply.address.as_deref().unwrap_or_default());
+    println!("\nnodes");
+    for p in &reply.peers {
+        println!("  {:<20} {}", p.name, p.route.as_deref().unwrap_or("offline"));
+    }
+    if reply.peers.is_empty() {
+        println!("  none, see \"peer add\"");
+    }
+    println!("\napplications");
+    for a in &reply.apps {
+        let state = match (a.is_waiting, a.is_running) {
+            (true, _) => format!("waits for \"app approve {}\"", a.app),
+            (_, true) => "running".into(),
+            _ => "not running".into(),
+        };
+        let nodes = if a.nodes.is_empty() { "nobody".into() } else { a.nodes.join(", ") };
+        println!("  {:<30} {state}, reachable by {nodes}", a.app);
+    }
+    if reply.apps.is_empty() {
+        println!("  none");
+    }
+}
+
+/// Takes all `--name <value>` from the start.
+fn take_options<'a>(name: &str, mut args: &'a [&'a str]) -> (Vec<String>, &'a [&'a str]) {
+    let mut values = Vec::new();
+    while let [first, value, rest @ ..] = args
+        && *first == name
+    {
+        values.push((*value).to_owned());
+        args = rest;
+    }
+    (values, args)
+}
+
+/// Commands that run for a while.
+async fn service(directory: &Path, args: &[&str]) -> io::Result<bool> {
+    let stopped = stopped()?;
+    let work = async {
+        match args {
+            ["share", args @ ..] => {
+                let (nodes, services) = take_options("--with", args);
+                if services.is_empty() || services.iter().any(|s| s.starts_with('-')) {
+                    return Ok(false);
+                }
+                let services =
+                    services.iter().map(|s| s.parse()).collect::<Result<Vec<Service>, _>>();
+                let services = services.map_err(io::Error::other)?;
+                start_logging("warn")?;
+                let own = Own::load(directory)?;
+                let nodes = own.or_all(nodes).await?;
+                let text = nodes.join(", ");
+                let end = forward::share(&own, services, nodes).await?;
+                eprintln!("ready, for {}", if text.is_empty() { "nobody" } else { &text });
+                Err(end.await)
+            }
+            ["forward", local, node, name] => {
+                let listener = match local.parse::<u16>() {
+                    Ok(port) => TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await,
+                    Err(_) => TcpListener::bind(local).await,
+                };
+                let named = |e: io::Error| io::Error::new(e.kind(), format!("{local}: {e}"));
+                let listener = listener.map_err(named)?;
+                start_logging("warn")?;
+                eprintln!("listening on {}", listener.local_addr()?);
+                let own = Own::load(directory)?;
+                let (node, name) = ((*node).to_owned(), (*name).to_owned());
+                Err(forward::forward(&own, listener, node, name).await?.await)
+            }
+            ["receive", args @ ..] => {
+                let (nodes, args) = take_options("--from", args);
+                let target = match args {
+                    [] => ".",
+                    [target] if !target.starts_with('-') => target,
+                    _ => return Ok(false),
+                };
+                let own = Own::load(directory)?;
+                let nodes = own.or_all(nodes).await?;
+                let text = nodes.join(", ");
+                let show = |file: io::Result<files::Received>| match file {
+                    Ok(f) => println!("{}: {} ({})", f.from, f.path.display(), format_size(f.size)),
+                    Err(e) => eprintln!("{e}"),
+                };
+                let end = files::receive(&own, nodes, Path::new(target), show).await?;
+                eprintln!("ready, for {}", if text.is_empty() { "nobody" } else { &text });
+                Err(end.await)
+            }
+            ["send", node, paths @ ..] if !paths.is_empty() => {
+                let own = Own::load(directory)?;
+                for path in paths {
+                    let name = files::send(&own, node, Path::new(path)).await?;
+                    println!("{path}: received as {name}");
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    };
+    tokio::select! {
+        result = work => result,
+        // Then it is not there completely.
+        () = stopped => match args.first() {
+            Some(&"send") => Err(io::ErrorKind::Interrupted.into()),
+            _ => Ok(true),
+        },
+    }
+}
+
+fn start_logging(filter: &str) -> io::Result<()> {
+    let filter = EnvFilter::try_new(filter).map_err(io::Error::other)?;
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .with_ansi(io::stderr().is_terminal())
+        .init();
+    Ok(())
+}
+
+async fn run(directory: &Path) -> io::Result<()> {
+    let config = Config::load(directory)?;
+    start_logging(&config.log)?;
+    let stopped = stopped()?;
+    let client = Client::start(directory, &config, Local::Usual).await?;
+    if !config.has_relays() {
+        let path = directory.join(CONFIG_FILE);
+        warn!(
+            "without a relay in {}, only nodes in the same network are reachable",
+            path.display()
+        );
+    }
+    stopped.await;
+    client.stop().await;
+    Ok(())
+}
+
+/// Completes when the system or the user asks the program to stop.
+#[cfg(unix)]
+fn stopped() -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
+}
+
+/// Completes when the system or the user asks the program to stop.
+#[cfg(windows)]
+fn stopped() -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+    let (mut c, mut b) = (ctrl_c()?, ctrl_break()?);
+    let (mut close, mut shutdown) = (ctrl_close()?, ctrl_shutdown()?);
+    Ok(async move {
+        tokio::select! {
+            _ = c.recv() => {}
+            _ = b.recv() => {}
+            _ = close.recv() => {}
+            _ = shutdown.recv() => {}
+        }
+    })
+}

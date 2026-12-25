@@ -1,0 +1,20 @@
+# plymesh-client 示例配置，改名为 config.toml 放进客户端的目录，见 docs/app/client.md。
+# 所有设置都可以省略。没有中继时，只能与同一局域网的节点通信。
+
+# 只经中继通信，对方因此不会得知本机的 IP 地址。
+# relay_only = false
+
+# 在这些地址接受 TCP 直连，用于屏蔽 UDP 的网络。
+# listen_tcp = ["0.0.0.0:7000"]
+
+# 连接中继时使用的 HTTP 代理，"env" 表示读取环境变量 HTTPS_PROXY。
+# proxy = "http://proxy.example.com:3128"
+
+# 日志级别：error、warn、info、debug。
+# log = "info"
+
+# 可以有几个中继。token、credential、certificate（文件名）取决于中继的接入方式，公开的中继都不需要。
+# [[relay]]
+# address = "pm1…@relay.example.com:443"
+# name = "home"
+# token = "…"
