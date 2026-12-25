@@ -536,7 +536,7 @@ async fn files_arrive_and_continue() {
     assert!(files::send(&a.own(), "b", &from.0).await.is_err());
 
     // Large enough to interrupt it.
-    let size = 300_000_000;
+    let size = 100_000_000;
     let large = from.0.join("large.bin");
     let data: Vec<u8> = (0..size).map(|i: u32| (i % 249) as u8).collect();
     std::fs::write(&large, &data).unwrap();

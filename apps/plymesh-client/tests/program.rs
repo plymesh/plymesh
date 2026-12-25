@@ -66,7 +66,9 @@ impl Drop for Computer {
 }
 
 fn client(dir: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_plymesh-client"));
+    // The tests may run elsewhere than where they were built.
+    let path = std::env::var_os("CARGO_BIN_EXE_plymesh-client");
+    let mut command = Command::new(path.unwrap_or(env!("CARGO_BIN_EXE_plymesh-client").into()));
     command.arg("--dir").arg(dir).args(args);
     command
 }
@@ -95,9 +97,15 @@ impl Computer {
     }
 
     fn chat(&self, python: &str, node: &str) -> Running {
-        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/chat/chat.py");
+        let package = std::env::var_os("CARGO_MANIFEST_DIR");
+        let package = PathBuf::from(package.unwrap_or(env!("CARGO_MANIFEST_DIR").into()));
         let mut command = Command::new(python);
-        command.arg(example).arg(node).env("PLYMESH_DIR", &self.dir);
+        // Otherwise pipes have another encoding on Windows.
+        command
+            .args(["-X", "utf8"])
+            .arg(package.join("../../examples/chat/chat.py"))
+            .arg(node)
+            .env("PLYMESH_DIR", &self.dir);
         Running::new(command.env("CHAT_TOKEN", self.dir.join("chat-token")))
     }
 }
