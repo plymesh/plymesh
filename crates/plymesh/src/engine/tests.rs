@@ -155,6 +155,8 @@ struct FakeRelay {
     previous: HashMap<Remote, RelayAddress>,
     outgoing: VecDeque<(Remote, Vec<u8>)>,
     refuse: bool,
+    /// The one that has not expired.
+    credential: Vec<u8>,
     /// Further addresses, each with the session, its address, and where it leads.
     ways: HashMap<RelayAddress, (u64, RelayAddress, Remote)>,
     /// What nodes are told. Nothing is dropped.
@@ -185,6 +187,7 @@ impl FakeRelay {
             previous: HashMap::new(),
             outgoing: VecDeque::new(),
             refuse: false,
+            credential: Vec::new(),
             ways: HashMap::new(),
             limit: None,
             passes_on: true,
@@ -279,7 +282,10 @@ impl FakeRelay {
             ToRelay::Register { request, .. } if self.refuse => {
                 FromRelay::Refused { request, reason: Refusal::NotAllowed }
             }
-            ToRelay::Register { request, .. } => {
+            ToRelay::Upload { request, data, .. } if data != self.credential => {
+                FromRelay::Refused { request, reason: Refusal::CredentialExpired }
+            }
+            ToRelay::Register { request, .. } | ToRelay::Upload { request, .. } => {
                 let peer = self.clients[&from].2;
                 // The node has reconnected.
                 let old = |r: &Remote, c: &mut Client| *r != from && c.2 == peer && c.3;
@@ -1258,6 +1264,52 @@ fn a_relay_may_refuse() {
     w.relay.refuse = false;
     w.wait(31 * SECOND, |w| w.nodes[0].online_relays().pop());
     assert_eq!(w.nodes[0].refusal(), None);
+}
+
+#[test]
+fn an_expired_credential_is_not_shown_again_and_again() {
+    use control::feature::{CREDENTIALS, WAYS};
+    let credential = |text: &str| vec![Access::Credential(text.into())];
+    for knows in [true, false] {
+        let mut w = World::new(0, 11);
+        let features: &[u8] = if knows { &[WAYS, CREDENTIALS] } else { &[WAYS] };
+        let start_relay = |w: &mut World| {
+            w.relay = FakeRelay::with_features(w.relay.key.clone(), features);
+            w.relay.credential = b"new".to_vec();
+        };
+        start_relay(&mut w);
+        let relay = w.relay_addr();
+        let n = w.add(options(new_key(), vec![(relay.clone(), credential("old"))]));
+        let refusal = w.wait(SECOND, |w| w.nodes[n].refusal());
+        if !knows {
+            // An older relay would not answer at all.
+            assert_eq!((refusal, w.nodes[n].expired()), (Refusal::NotAllowed, None));
+            continue;
+        }
+        assert_eq!(refusal, Refusal::CredentialExpired);
+        assert_eq!(w.nodes[n].expired(), Some(relay.clone()));
+        // The relay does not keep nodes that are not registered.
+        start_relay(&mut w);
+        w.run(500 * SECOND);
+        assert_eq!(w.nodes[n].refusal(), Some(Refusal::CredentialExpired));
+        assert_eq!(w.relay.handshakes, 0);
+        w.run(150 * SECOND);
+        assert_eq!(w.relay.handshakes, 1);
+
+        let now = w.now;
+        w.nodes[n].set_access(&relay.node, credential("new"), now).unwrap();
+        w.wait(SECOND, |w| w.nodes[n].online_relays().pop());
+        assert_eq!((w.nodes[n].refusal(), w.nodes[n].expired()), (None, None));
+
+        // A new one in time keeps everything.
+        w.relay.credential = b"newer".to_vec();
+        let handshakes = w.relay.handshakes;
+        let now = w.now;
+        w.nodes[n].set_access(&relay.node, credential("newer"), now).unwrap();
+        w.run(SECOND);
+        assert_eq!(w.nodes[n].online_relays(), [relay]);
+        assert_eq!((w.nodes[n].expired(), w.relay.handshakes), (None, handshakes));
+    }
 }
 
 #[test]
