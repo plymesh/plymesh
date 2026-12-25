@@ -29,6 +29,8 @@ const UP_PACING_GAIN: f64 = 1.25;
 const CWND_GAIN: f64 = 2.0;
 const UP_CWND_GAIN: f64 = 2.25;
 const PROBE_RTT_CWND_GAIN: f64 = 0.5;
+/// The window is not smaller than this only because of loss while there is little to send.
+const LIGHT_CWND_GAIN: f64 = 1.5;
 const PACING_MARGIN: f64 = 0.99;
 const LOSS_THRESHOLD: f64 = 0.02;
 const STARTUP_FULL_LOSS_COUNT: u32 = 6;
@@ -126,6 +128,8 @@ pub struct Bbr {
     first_sent: Time,
     /// Up to this much delivered, the application did not provide enough.
     app_limited: u64,
+    /// The same, but only if the application had nothing to send.
+    idle_until: u64,
     sample: Sample,
 
     next_round: u64,
@@ -203,6 +207,8 @@ pub struct Bbr {
     noise: f64,
     noise_at: Time,
     round_min_rtt: Duration,
+    /// Nothing had to wait in the last round.
+    no_queue: bool,
     /// How fast packets arrived in the last rounds with enough to send.
     arrival_rates: [f64; 3],
     /// Send at most this fast until so much was delivered.
@@ -226,6 +232,7 @@ impl Bbr {
             delivered_at: now,
             first_sent: now,
             app_limited: 0,
+            idle_until: 0,
             sample: Sample::default(),
             next_round: 0,
             round_start: false,
@@ -283,6 +290,7 @@ impl Bbr {
             noise: 0.0,
             noise_at: now,
             round_min_rtt: Duration::MAX,
+            no_queue: false,
             arrival_rates: [0.0; 3],
             gentle: None,
             gentle_after: (now, 0, 0),
@@ -461,6 +469,7 @@ impl Bbr {
     /// There is nothing to send although the window has room.
     pub fn on_idle(&mut self, in_flight: usize) {
         self.app_limited = (self.delivered + in_flight as u64).max(1);
+        self.idle_until = self.app_limited;
         self.marks.iter_mut().for_each(|mark| mark.app_limited = true);
     }
 
@@ -493,6 +502,11 @@ impl Bbr {
         }
     }
 
+    /// Whether the application had nothing to send within the last round trip.
+    fn is_light(&self) -> bool {
+        self.state != State::ProbeRtt && self.delivered <= self.idle_until
+    }
+
     // Rounds
 
     fn update_round(&mut self) {
@@ -520,6 +534,7 @@ impl Bbr {
         let no_queue = self
             .min_rtt
             .is_some_and(|min| round_min_rtt <= min + min / 8 + Duration::from_millis(1));
+        self.no_queue = no_queue;
         // Little arrives if there is little to send, which says nothing about the path.
         if !self.sample.packet.app_limited {
             self.arrival_rates.rotate_left(1);
@@ -882,8 +897,16 @@ impl Bbr {
         let lost = (self.lost_unprovoked - lost) as f64;
         let sent = (self.delivered - delivered) as f64 + lost;
         self.loss_round_base = (self.delivered, self.lost_unprovoked);
+        // The application sends less than it may, and nothing has to wait. Then this is probably
+        // not congestion, and how much arrives only shows how much was sent. If the window
+        // shrank to that, the application would have to wait more and more.
+        let is_light = self.is_light() && self.no_queue && lost <= MAX_NOISE * sent;
         if !self.is_probing_bw() && lost > 0.0 {
-            if lost > self.expected_loss(sent) {
+            if is_light {
+                let least = self.bdp_of(self.max_bw, LIGHT_CWND_GAIN);
+                self.bw_shortterm = self.bw_shortterm.max(self.max_bw);
+                self.inflight_shortterm = self.inflight_shortterm.max(least);
+            } else if lost > self.expected_loss(sent) {
                 if self.bw_shortterm.is_infinite() {
                     self.bw_shortterm = self.max_bw;
                 }
@@ -913,6 +936,14 @@ impl Bbr {
     // Round trip time
 
     fn update_min_rtt(&mut self, rtt: Option<Duration>, now: Time) {
+        if self.is_light()
+            && let (Some(rtt), Some(min)) = (rtt, self.min_rtt)
+            && rtt <= min + min / 8 + Duration::from_millis(1)
+        {
+            // There is no queue, although the window stayed as it is. The draft makes it
+            // smaller nevertheless, which would delay what an application sends regularly.
+            self.min_rtt_at = now;
+        }
         self.min_rtt_expired = now > self.min_rtt_at + MIN_RTT_WINDOW;
         if self.min_rtt_expired {
             self.probe_rtt_cwnd = self.bdp(PROBE_RTT_CWND_GAIN);
