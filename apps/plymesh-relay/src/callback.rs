@@ -16,9 +16,10 @@ use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::{Semaphore, mpsc};
-use tokio::time::timeout;
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
@@ -29,6 +30,8 @@ const MAX_RESPONSE: usize = 64 * 1024;
 /// Notices about nodes that left. More are dropped if the service is too slow for them.
 const LEAVING_AT_ONCE: usize = 16;
 const LEAVING_WAITING: usize = 1000;
+/// Between trying several addresses.
+const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 /// If the service does not say how long its answer is valid.
 const DEFAULT_VALID: u64 = 600;
 /// One megabit per second, in bytes.
@@ -200,7 +203,7 @@ impl Client {
             hex(signed.sign().as_ref()),
         );
         let request = [head.as_bytes(), body].concat();
-        let stream = TcpStream::connect((self.url.name.as_str(), self.url.port)).await?;
+        let stream = connect(&self.url.name, self.url.port).await?;
         match &self.tls {
             None => exchange(stream, &request).await,
             Some(tls) => {
@@ -278,6 +281,31 @@ impl Asker {
             let _ = client.ask(&question, crate::server::unix_time()).await;
             drop(waiting);
         });
+    }
+}
+
+/// Does not wait long for addresses that do not work. On Windows, that takes two seconds even
+/// on the same computer.
+async fn connect(name: &str, port: u16) -> io::Result<TcpStream> {
+    let mut addrs = lookup_host((name, port)).await?;
+    let mut attempts = JoinSet::new();
+    let mut result = Err(io::Error::new(io::ErrorKind::NotFound, "the name has no address"));
+    loop {
+        let next = addrs.next();
+        let is_last = next.is_none();
+        if let Some(addr) = next {
+            attempts.spawn(TcpStream::connect(addr));
+        }
+        tokio::select! {
+            Some(joined) = attempts.join_next() => {
+                result = joined.map_err(io::Error::other).flatten();
+                if result.is_ok() {
+                    return result;
+                }
+            }
+            () = sleep(NEXT_ADDRESS), if !is_last => {}
+            else => return result,
+        }
     }
 }
 

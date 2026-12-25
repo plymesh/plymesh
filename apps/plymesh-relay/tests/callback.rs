@@ -15,7 +15,7 @@ use plymesh::{Access, ConnectError, Connection, Endpoint, Refusal, RelayAddr};
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::PrivateKeyDer;
-use server::{Relay, TempDir, config, free_port, pem};
+use server::{Relay, TempDir, config, free_port, pem, program_path};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
@@ -293,14 +293,15 @@ async fn services_need_a_trusted_certificate() {
         let listen = free_port();
         let config = config(&dir.0, listen, &service.config("https"));
         fs::write(dir.0.join("roots.pem"), trusted).unwrap();
-        let mut program = Command::new(env!("CARGO_BIN_EXE_plymesh-relay"));
+        let addr = RelayAddr::new(Relay::id_in(&dir), listen.to_string());
+        let mut program = Command::new(program_path());
         program.args(["run", &config]).env("SSL_CERT_FILE", dir.0.join("roots.pem"));
         let mut child = program.env_remove("SSL_CERT_DIR").stderr(Stdio::null()).spawn().unwrap();
-        let addr = RelayAddr::new(Relay::id_in(&dir), listen.to_string());
         let n = node(&addr, "a");
-        let result = timeout(LIMIT, n.online()).await.unwrap();
+        let result = timeout(LIMIT, n.online()).await;
         child.kill().unwrap();
         child.wait().unwrap();
+        let result = result.unwrap();
         assert_eq!(result.is_ok(), works, "{result:?}");
     }
 }

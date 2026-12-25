@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{env, fs, thread};
+use std::{fs, thread};
 
 use common::{Client, TOKEN, key, member};
 use plymesh_proto::RelayAddress;
@@ -22,7 +22,7 @@ use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
-use server::{ANY_PORT, Relay, TempDir, config, free_port, pem};
+use server::{ANY_PORT, Relay, TempDir, config, free_port, pem, program_path};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -567,9 +567,7 @@ fn only_the_owner_can_read_the_key() {
 // The program
 
 fn program(args: &[&str]) -> Command {
-    // The variable allows running these tests on another machine than built them.
-    let path = env::var_os("CARGO_BIN_EXE_plymesh-relay");
-    let mut c = Command::new(path.unwrap_or(env!("CARGO_BIN_EXE_plymesh-relay").into()));
+    let mut c = Command::new(program_path());
     c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     c
 }

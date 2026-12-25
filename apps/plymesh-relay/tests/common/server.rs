@@ -1,6 +1,7 @@
 //! Runs a relay on real sockets.
 #![allow(dead_code)]
 
+use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -56,6 +57,12 @@ fn config_with_tokens(dir: &Path, listen: SocketAddr, tokens: &str, more: &str) 
     );
     fs::write(&path, text).unwrap();
     path.to_str().unwrap().to_owned()
+}
+
+pub fn program_path() -> OsString {
+    // The variable allows running these tests on another machine than built them.
+    let path = env::var_os("CARGO_BIN_EXE_plymesh-relay");
+    path.unwrap_or(env!("CARGO_BIN_EXE_plymesh-relay").into())
 }
 
 /// The usual text form of a certificate or key.

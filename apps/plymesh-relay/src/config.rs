@@ -690,6 +690,8 @@ mod tests {
             .map(|l| l + "\n")
             .collect();
         let all = ids.iter().fold(all, |all, id| all.replacen("pm1…", &id.to_string(), 1));
+        let secret = TOKEN.repeat(2);
+        let all = all.replace("secret = \"…\"", &format!("secret = '{secret}'"));
         let all = all.replacen('…', TOKEN, 1).replace('…', "another-secret-token");
         let expected = format!(
             "state_dir = 'x'
@@ -699,6 +701,9 @@ mod tests {
             [access]
             tokens = ['{TOKEN}', {{ token = 'another-secret-token', rate_mbit = 4 }}]
             nodes = ['{a}', {{ id = '{b}', rate_mbit = 50 }}]
+            [access.callback]
+            url = 'https://auth.example.com/plymesh'
+            secret = '{secret}'
             [[network]]
             id = '{network}'
             node_rate_mbit = 100
@@ -718,6 +723,9 @@ mod tests {
         let (all, expected) = (Config::parse(&all).unwrap(), Config::parse(&expected).unwrap());
         assert_eq!(all.settings, expected.settings);
         assert_eq!((all.tls, all.log), (expected.tls, expected.log));
+        let [all, expected] =
+            [all.callback, expected.callback].map(|c| c.map(|c| (c.url, c.timeout)));
+        assert_eq!(all, expected);
     }
 
     #[test]

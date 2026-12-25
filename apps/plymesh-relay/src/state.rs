@@ -4,6 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use plymesh_proto::Time;
 use plymesh_proto::identity::SecretKey;
@@ -27,7 +28,30 @@ fn invalid(path: &Path, e: impl std::fmt::Display) -> io::Error {
 /// Only the owner can read it, except on Windows, where the directory decides.
 fn write(path: &Path, data: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
-    match fs::remove_file(&temporary) {
+    write_new(&temporary, data)?;
+    fs::rename(&temporary, path)?;
+    sync_directory(path)
+}
+
+/// Fails if the file exists already, even if another program creates it at the same time.
+fn create(path: &Path, data: &[u8]) -> io::Result<()> {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+    write_new(&temporary, data)?;
+    let result = match fs::hard_link(&temporary, path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            // Not all file systems have links.
+            return fs::rename(&temporary, path).and_then(|()| sync_directory(path));
+        }
+        result => result,
+    };
+    fs::remove_file(&temporary)?;
+    result.and_then(|()| sync_directory(path))
+}
+
+fn write_new(temporary: &Path, data: &[u8]) -> io::Result<()> {
+    match fs::remove_file(temporary) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
@@ -35,11 +59,13 @@ fn write(path: &Path, data: &[u8]) -> io::Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temporary)?;
+    let mut file = options.open(temporary)?;
     file.write_all(data)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, path)?;
+    file.sync_all()
+}
+
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
         fs::File::open(dir)?.sync_all()?;
@@ -65,8 +91,12 @@ impl StateDir {
             Ok(text) => SecretKey::from_secret_str(text.trim()).map_err(|e| invalid(&path, e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let key = SecretKey::generate().map_err(io::Error::other)?;
-                write(&path, key.to_secret_string().as_bytes())?;
-                Ok(key)
+                match create(&path, key.to_secret_string().as_bytes()) {
+                    Ok(()) => Ok(key),
+                    // Somebody else was faster.
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self.key(),
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
         }
@@ -116,5 +146,28 @@ impl StateDir {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn programs_that_start_at_once_get_the_same_key() {
+        let name = format!("plymesh-relay-state-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let path = &path;
+        for _ in 0..20 {
+            let key = || StateDir::open(path).unwrap().key().unwrap().node_id();
+            let ids = thread::scope(|s| {
+                let threads: Vec<_> = (0..4).map(|_| s.spawn(key)).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+            });
+            assert!(ids.iter().all(|id| *id == ids[0]));
+            fs::remove_dir_all(path).unwrap();
+        }
     }
 }
