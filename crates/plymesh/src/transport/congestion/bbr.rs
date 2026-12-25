@@ -209,7 +209,7 @@ pub struct Bbr {
     round_min_rtt: Duration,
     /// Nothing had to wait in the last round.
     no_queue: bool,
-    /// How fast packets arrived in the last rounds with enough to send.
+    /// How fast packets arrived in the last rounds, if there was enough to send in all of them.
     arrival_rates: [f64; 3],
     /// Send at most this fast until so much was delivered.
     gentle: Option<(f64, u64)>,
@@ -536,7 +536,10 @@ impl Bbr {
             .is_some_and(|min| round_min_rtt <= min + min / 8 + Duration::from_millis(1));
         self.no_queue = no_queue;
         // Little arrives if there is little to send, which says nothing about the path.
-        if !self.sample.packet.app_limited {
+        // What arrived before that may be long ago, when this side was still slow.
+        if self.sample.packet.app_limited {
+            self.arrival_rates = [0.0; 3];
+        } else {
             self.arrival_rates.rotate_left(1);
             self.arrival_rates[2] = self.sample.rate;
         }
@@ -665,9 +668,11 @@ impl Bbr {
         // As long as more arrives when more is sent, the path is not full.
         let grows =
             s.rate >= self.full_bw * 1.25 || self.full_bw_count == 0 && !s.packet.app_limited;
+        // If there is little to send and nothing has to wait, the path is not full either.
+        let is_light = self.is_light() && self.no_queue;
         // Among few packets, many can be lost by chance.
         let extreme = s.lost >= EXTREME_LOSS * s.packet.in_flight.max(EXTREME_LOSS_MIN);
-        if grows && !extreme {
+        if (grows || is_light) && !extreme {
             return;
         }
         self.ended_by_loss = Some(s.lost / s.packet.in_flight);
@@ -1128,10 +1133,13 @@ mod tests {
     fn nothing_is_measured_while_the_application_has_little_to_send() {
         let mut r = Rounds::new();
         (0..40).for_each(|_| r.run(50, |_| false, false));
+        assert!(!r.bbr.arrival_rates.contains(&0.0));
         for _ in 0..400 {
             r.run(3, |n| n % 10 == 0, true);
             assert!(r.bbr.gentle.is_none());
         }
+        // What was measured before may be wrong by now.
+        assert_eq!(r.bbr.arrival_rates, [0.0; 3]);
     }
 
     /// Between two requests, for example. The pauses say nothing about the path.

@@ -50,7 +50,8 @@ fn images_stop_less_often_than_if_they_are_sent_twice() {
     assert!(protected.0 < 0.5 * twice.0 && protected.1 < 1.1 * twice.1);
     let [twice, protected] = compare(&[lossy(0.065)], &[240], 8);
     println!("one path: {twice:?} {protected:?}");
-    assert!(protected.0 < 0.2 * twice.0);
+    // Hardly any is left, so nothing had to wait for the congestion control either.
+    assert!(protected.0 < 1.0 && twice.0 > 100.0);
 }
 
 #[test]

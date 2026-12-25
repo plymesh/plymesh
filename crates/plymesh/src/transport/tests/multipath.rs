@@ -512,12 +512,13 @@ fn useless_paths_get_another_chance() {
     assert!(before < 10.0 && after > 17.0, "{before} {after}");
 }
 
-/// Several paths through the same link, together with a connection that has only one.
-fn share(line: Line, trips: &[u64]) -> [f64; 2] {
+/// Several paths through the same link, together with a connection that has only one and
+/// starts later.
+fn share(line: Line, trips: &[u64], later: Duration) -> [f64; 2] {
     let mut w = World::new(&[line], 1);
     let ways: Vec<_> = trips.iter().map(|ms| (0, *ms as u32 * MS)).collect();
     w.add(&ways, App::Bulk, Settings::default(), NOW);
-    w.add(&ways[..1], App::Bulk, Settings::default(), 700 * MS);
+    w.add(&ways[..1], App::Bulk, Settings::default(), later);
     let rates = w.rates(20 * SECOND, 50 * SECOND);
     println!("{trips:?} {line:?} {rates:.1?}");
     [rates[0], rates[1]]
@@ -526,13 +527,21 @@ fn share(line: Line, trips: &[u64]) -> [f64; 2] {
 #[test]
 fn several_paths_do_not_take_more_of_a_shared_link() {
     let cases: [&[u64]; 4] = [&[30, 32], &[20, 60], &[30, 31, 32, 33], &[50, 20]];
-    for_all(8, |n| {
-        let n = n as usize - 1;
-        let [ours, other] = share(line(10.0, [50, 150][n / 4] * MS), cases[n % 4]);
-        // Two connections with one path each get between 4.5 and 5.1. Without trials, several
-        // paths get up to 8.3.
-        assert!(ours < 7.0 && ours + other > 9.0, "{ours} {other}");
+    // It depends a lot on when the tests for more bandwidth meet.
+    const STARTS: usize = 8;
+    let rates = for_all(8 * STARTS as u64, |n| {
+        let (n, start) = ((n as usize - 1) / STARTS, (n as u32 - 1) % STARTS as u32);
+        let later = (500 + 100 * start) * MS;
+        (n, share(line(10.0, [50, 150][n / 4] * MS), cases[n % 4], later))
     });
+    for n in 0..8 {
+        let rates: Vec<_> = rates.iter().filter(|r| r.0 == n).map(|r| r.1).collect();
+        let [ours, other] = [0, 1].map(|i| rates.iter().map(|r| r[i]).sum::<f64>() / STARTS as f64);
+        println!("{n}: {ours:.1} {other:.1}");
+        // Two connections with one path each get between 4.6 and 4.9. Without trials, several
+        // paths get up to 8.3.
+        assert!(ours < 6.5 && ours + other > 9.0, "{n}: {ours} {other}");
+    }
 }
 
 #[test]
