@@ -805,6 +805,19 @@ fn idle_connections_stay_and_dead_ones_end() {
     }
 }
 
+/// The peer learns at once that a connection has ended, although an address is to be tested.
+#[test]
+fn nothing_comes_before_the_end() {
+    let [mut c, _] = pair();
+    while c.poll(START, &|_| true).is_some() {}
+    let now = START + 61 * SECOND;
+    c.add_remote(Remote::Udp(SocketAddr::from(([192, 0, 2, 9], 9))), now);
+    assert!(c.poll(now, &|_| true).is_some());
+    assert_eq!(c.error(), Some(ConnectionError::TimedOut));
+    assert!(c.poll(now, &|_| true).is_none());
+    assert_eq!(c.next_wakeup(now), None);
+}
+
 /// The side that only receives has nothing that would confirm its acknowledgements.
 #[test]
 fn acknowledgements_do_not_grow_forever() {

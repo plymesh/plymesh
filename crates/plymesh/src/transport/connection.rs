@@ -1238,6 +1238,8 @@ impl Connection {
             self.on_timers(now);
             // The main path may be another one now.
             self.look_at_links(is_free);
+        }
+        if self.error.is_none() {
             if let Some((to, payload)) = self.next_probe(now) {
                 return self.seal_probe(to, &payload, now);
             }
