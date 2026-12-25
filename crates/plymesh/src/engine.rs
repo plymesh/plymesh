@@ -22,7 +22,7 @@ use crate::nics::Nics;
 use crate::policy::{InvalidPolicy, Policy, Relays, Rules};
 use crate::proxy::Proxy;
 use crate::relay::{self, Change, Relay};
-use crate::transport::{Connection, PathStats, Settings, Traffic, Wakers};
+use crate::transport::{Codes, Connection, PathStats, Settings, Traffic, Wakers};
 use dial::Dial;
 
 mod dial;
@@ -141,6 +141,7 @@ pub struct Options {
     /// Never use or reveal addresses of nodes.
     pub relay_only: bool,
     pub settings: Settings,
+    pub codes: Codes,
 }
 
 struct Entry {
@@ -235,6 +236,7 @@ type Resolvers = Arc<Mutex<HashMap<Key, Resolver>>>;
 pub struct Engine {
     key: Arc<SecretKey>,
     settings: Settings,
+    codes: Codes,
     proxy: Option<Proxy>,
     relay_only: bool,
     listener: Option<Listener>,
@@ -284,7 +286,8 @@ impl Engine {
         let listener = match options.protocols.is_empty() {
             true => None,
             false => {
-                let config = config(&key, b"", &options.settings)?.accepting(options.protocols)?;
+                let config = config(&key, b"", &options.settings, &options.codes)?
+                    .accepting(options.protocols)?;
                 let (resolvers, filter) = (resolvers.clone(), options.filter);
                 let accept = Arc::new(move |id, peer: &NodeId, protocol: &[u8]| {
                     if !filter(peer, protocol) {
@@ -305,6 +308,7 @@ impl Engine {
         let mut engine = Self {
             key,
             settings: options.settings,
+            codes: options.codes,
             proxy: options.proxy,
             relay_only: options.relay_only,
             listener,
@@ -786,8 +790,9 @@ impl Engine {
     ) -> Option<ConnectionId> {
         let larger = self.node_id() > key.0;
         let rules = self.rules.clone();
+        let (settings, codes) = (self.settings, self.codes.clone());
         let mut conn =
-            Connection::new(e.session, larger, remote, &e.params, self.settings, rules, now)
+            Connection::new(e.session, larger, remote, &e.params, settings, codes, rules, now)
                 .ok()?;
         if self.relay_only {
             conn.forbid_direct();
@@ -1319,9 +1324,11 @@ fn config(
     key: &Arc<SecretKey>,
     protocol: &[u8],
     settings: &Settings,
+    codes: &Codes,
 ) -> Result<handshake::Config, Error> {
-    handshake::Config::new(key.clone(), Purpose::EndToEnd, protocol)?
-        .with_params(&settings.encode())
+    let mut params = settings.encode();
+    codes.encode(&mut params);
+    handshake::Config::new(key.clone(), Purpose::EndToEnd, protocol)?.with_params(&params)
 }
 
 #[cfg(test)]

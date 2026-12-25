@@ -208,6 +208,7 @@ impl Connection {
             new.enter(tier, TierChange::NewPolicy, now);
         }
         self.flows = flows;
+        self.coding.forget_waiting();
         self.paths.iter_mut().for_each(|p| p.slot = None);
         self.forget_trials();
     }
@@ -272,7 +273,7 @@ impl Connection {
         let works = |i: &usize| !self.paths[*i].is_probing();
         let rank = |i: usize| rank(&self.paths[i].remote);
 
-        let twice = rule.mode == Mode::Duplicate;
+        let twice = rule.mode.needs_two();
         let mut found: Vec<(usize, bool)> = Vec::new();
         for (n, line) in rule.lines.iter().enumerate() {
             let is_new = |i: &usize| {
@@ -342,7 +343,7 @@ impl Connection {
         out.paths.sort_by_key(|(i, spare)| (Some(*i) != chosen, *spare, delay(*i)));
         match rule.mode {
             Mode::Fastest => out.paths.truncate(1),
-            Mode::Duplicate => self.keep_two(rule, &mut out.paths),
+            _ if twice => self.keep_two(rule, &mut out.paths),
             _ => {}
         }
         out
@@ -419,7 +420,7 @@ impl Connection {
         is_free: impl Fn(usize) -> bool,
         now: Time,
     ) -> bool {
-        if self.can_copy(class, &is_free) {
+        if self.can_copy(class, &is_free) || self.can_repair(class, &is_free, now) {
             return true;
         }
         if !self.has_work(class) {

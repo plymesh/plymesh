@@ -294,7 +294,7 @@ impl Connection {
             Some(i) => {
                 let outcome = self.paths[i].on_interrupted(now);
                 self.remove_path(i);
-                self.process(outcome);
+                self.process(outcome, now);
             }
         }
     }
@@ -390,7 +390,7 @@ impl Connection {
         let old = self.main().remote;
         self.paths[0].usable = false;
         let outcome = self.paths[0].on_interrupted(now);
-        self.process(outcome);
+        self.process(outcome, now);
         self.use_path(i, now);
         self.prober.on_failed(&old, now);
         if matches!(old, Remote::Stream { .. }) && !self.prober.contains(&old) {
@@ -502,7 +502,7 @@ impl Connection {
         for other in (0..self.paths.len()).filter(|o| *o != i) {
             let lost = self.paths[other].overtake(arrival, now, is_own);
             if !lost.is_empty() {
-                self.process(Outcome { lost, ..Outcome::default() });
+                self.process(Outcome { lost, ..Outcome::default() }, now);
                 return true;
             }
         }
@@ -598,7 +598,7 @@ impl Connection {
             let outcome = self.paths[i].on_interrupted(now);
             self.prober.remove(&self.paths[i].remote);
             self.remove_path(i);
-            self.process(outcome);
+            self.process(outcome, now);
         }
     }
 
@@ -627,10 +627,10 @@ impl Connection {
                 continue;
             }
             let outcome = self.paths[i].on_timeout(true, now);
-            self.process(outcome);
+            self.process(outcome, now);
             if self.paths[i].is_suspicious() {
                 let outcome = self.paths[i].on_interrupted(now);
-                self.process(outcome);
+                self.process(outcome, now);
                 self.paths[i].usable = false;
                 self.prober.on_failed(&self.paths[i].remote, now);
             }
@@ -640,7 +640,7 @@ impl Connection {
         if !self.main().blocked || fallback.is_some() {
             let others = fallback.is_some_and(|i| !self.paths[i].is_probing());
             let outcome = self.paths[0].on_timeout(others, now);
-            self.process(outcome);
+            self.process(outcome, now);
         }
         if self.main().is_suspicious()
             && let Some(i) = fallback

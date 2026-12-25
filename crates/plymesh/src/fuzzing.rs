@@ -14,9 +14,10 @@ use plymesh_proto::listener::{Limits, Listener};
 use plymesh_proto::session::Session;
 
 use crate::addr::{NodeAddr, RelayAddr};
+use crate::coding::{Code, ReedSolomon, Wanted};
 use crate::nics::{Nic, Nics};
 use crate::proxy::Proxy;
-use crate::transport::{Connection, Settings};
+use crate::transport::{CodeId, Codes, Connection, Frame, Settings};
 
 static CONFIGS: LazyLock<[Config; 2]> = LazyLock::new(|| {
     [(); 2].map(|()| {
@@ -67,9 +68,12 @@ pub fn connection(data: &[u8]) {
         max_streams: 4,
         ..Settings::default()
     };
-    let (params, w) = (settings.encode(), Waker::noop());
+    let (codes, rules) = (Codes::default(), Arc::default());
+    let (mut params, w) = (settings.encode(), Waker::noop());
+    codes.encode(&mut params);
     let mut victim =
-        Connection::new(victim, true, remote, &params, settings, Arc::default(), now).unwrap();
+        Connection::new(victim, true, remote, &params, settings, codes, rules, now).unwrap();
+    let mut units = 0;
     let mut rest = data;
     while let Some(([kind, n], tail)) = rest.split_first_chunk::<2>() {
         rest = tail;
@@ -102,10 +106,21 @@ pub fn connection(data: &[u8]) {
                 let source_of = Arc::new(|_| Some(IpAddr::from([10, 0, 0, 2])));
                 victim.set_nics(Arc::new(Nics { list, source_of, names: Vec::new() }), now);
             }
-            _ => {
+            kind => {
                 let content;
                 (content, rest) = rest.split_at(rest.len().min((*n).into()));
-                let packet = peer.seal(path, content, now).unwrap();
+                let mut frames = content.to_vec();
+                if kind == 14 {
+                    // The same can be restored from a repair.
+                    let mut encoder = ReedSolomon.encoder();
+                    encoder.sent(units, content);
+                    units += 1;
+                    let repair = encoder.repair(Wanted::new(1, false)).remove(0);
+                    frames.clear();
+                    let code = CodeId { channel: 1, code: 0 };
+                    Frame::Repair { code, data: &repair.data }.encode(&mut frames);
+                }
+                let packet = peer.seal(path, &frames, now).unwrap();
                 victim.receive(from, &packet, now);
             }
         }

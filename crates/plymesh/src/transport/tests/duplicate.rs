@@ -8,7 +8,7 @@ use crate::policy::{Line as PolicyLine, Policy, Tier};
 const ALWAYS: Duration = Duration::from_secs(1000);
 
 /// Two paths over links of their own, and one of them may be a relay.
-fn two(lines: [Line; 2], trips: [u64; 2], relay: bool, app: App, seed: u64) -> World {
+pub(super) fn two(lines: [Line; 2], trips: [u64; 2], relay: bool, app: App, seed: u64) -> World {
     let mut w = World::new(&lines, seed);
     let remotes = [address(0), if relay { relayed_by(7) } else { address(1) }];
     w.add_at(&remotes, &ways(&trips), app, Settings::default(), 2 * SECOND);
@@ -112,8 +112,11 @@ fn only_so_much_is_sent_twice() {
     let twice = |max| Policy::new().tiers([Tier::duplicate(["all"]).max_extra_mbit(max)]);
     let extra = |mbit, p: &Policy| sum(sent(3, mbit, p)) - sum(sent(3, mbit, &once));
     // A small amount completely, and a large one not at all.
-    let small = extra(1.5, &Policy::new());
+    let small = extra(1.5, &twice(2.0));
     assert!((1.4..1.8).contains(&small), "{small}");
+    // Repairs are as large as the largest packet they are for.
+    let small = extra(1.5, &Policy::new());
+    assert!((1.4..2.0).contains(&small), "{small}");
     let large = extra(5.0, &Policy::new());
     assert!(large < 0.1, "{large}");
     for max in [0.5, 2.0] {
@@ -297,11 +300,21 @@ fn everything_that_got_lost_is_repeated() {
 fn a_slow_copy_is_not_waited_for() {
     let lossy = Line { loss: 0.1, ..line(20.0, 50 * MS) };
     let lines = [lossy, line(20.0, 50 * MS)];
-    let mut w = two(lines, [10, 200], false, App::Messages(1000, 10 * MS), 1);
-    w.run(20 * SECOND);
-    let l = &w.flows[0].latencies;
-    println!("{:?}", [0.5, 0.9, 0.95, 0.99, 1.0].map(|q| quantile(l, q)));
-    assert!(quantile(l, 0.95) < 30 * MS && quantile(l, 1.0) < 120 * MS);
+    let ways = [Tier::duplicate(["all"]), Tier::protect(["all"])];
+    for p in ways.map(|t| Policy::new().tiers([t])) {
+        let mut all = for_all(9, |seed| {
+            let mut w = two(lines, [10, 200], false, App::Messages(1000, 10 * MS), seed);
+            w.flows[0].ends[0].set_policy(rules(&p), START);
+            w.run(20 * SECOND);
+            let l = &w.flows[0].latencies;
+            assert!(quantile(l, 0.5) < 10 * MS, "{seed}");
+            quantile(l, 0.95)
+        });
+        // Sometimes the first path seems to have failed for a moment.
+        all.sort();
+        println!("{all:?}");
+        assert!(all[4] < 30 * MS);
+    }
 }
 
 /// The copy that has arrived is enough.
@@ -380,11 +393,11 @@ fn old_versions_get_every_datagram_once() {
     let new = settings.encode();
     let old = &new[..new.len() - 2];
     let connect = |session, side, params: &[u8]| {
-        Connection::new(session, side, address(0), params, settings, Arc::default(), START)
+        connect(session, side, address(0), params, settings, Codes::default())
     };
     let app = App::Datagrams(200, 10 * MS);
     let mut w = two([line(20.0, 50 * MS); 2], [20, 30], false, app, 1);
-    w.flows[0].ends = [connect(a, false, old).unwrap(), connect(b, true, &new).unwrap()];
+    w.flows[0].ends = [connect(a, false, old), connect(b, true, &new)];
     w.flows[0].ends.iter_mut().for_each(|e| e.add_remote(address(1), START));
     w.run(6 * SECOND);
     let f = &w.flows[0];

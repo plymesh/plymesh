@@ -24,16 +24,19 @@ use super::probe::Prober;
 use crate::nics::Nics;
 use crate::policy::Rules;
 use classes::Load;
+use coding::Coding;
 use paths::{Role, TcpTarget, Turn};
 use traffic::{Carriers, Flow, Selection};
 use trials::Trial;
 
 mod classes;
+mod coding;
 mod copies;
 mod paths;
 mod traffic;
 mod trials;
 
+pub use coding::Codes;
 pub use copies::Protection;
 pub use traffic::{TierChange, Traffic};
 pub use trials::Merit;
@@ -102,10 +105,14 @@ struct Params {
     idle_timeout: Duration,
     /// What it understands beyond the first version, as bits.
     features: u64,
+    /// The names of its codes, see [`Codes`].
+    codes: [Option<u64>; coding::MAX_CODES],
 }
 
 /// Numbered datagrams.
 const NUMBERED: u64 = 1;
+/// The key of the first code, which follows on all others.
+const CODES: u64 = 6;
 
 impl Settings {
     /// To be sent in the handshake: pairs of a key and a number.
@@ -166,7 +173,7 @@ impl Window {
 impl Params {
     fn decode(bytes: &[u8]) -> Result<Self, Violation> {
         let mut r = frame::Reader(bytes);
-        let mut values = [None; 5];
+        let mut values = [None; CODES as usize - 1 + coding::MAX_CODES];
         while !r.0.is_empty() {
             let (key, value) = (r.number()?, r.number()?);
             // Others are from later versions and can be ignored.
@@ -174,13 +181,20 @@ impl Params {
                 *v = Some(value);
             }
         }
-        let [Some(max_data), Some(max_stream_data), Some(max_streams), Some(idle), more] = values
+        let [
+            Some(max_data),
+            Some(max_stream_data),
+            Some(max_streams),
+            Some(idle),
+            more,
+            codes @ ..,
+        ] = values
         else {
             return Err(Violation("missing parameters"));
         };
         let idle_timeout = Duration::from_millis(idle.max(1000));
         let features = more.unwrap_or(0);
-        Ok(Self { max_data, max_stream_data, max_streams, idle_timeout, features })
+        Ok(Self { max_data, max_stream_data, max_streams, idle_timeout, features, codes })
     }
 }
 
@@ -262,6 +276,9 @@ pub struct Stats {
     pub received_packets: u64,
     pub received_bytes: u64,
     pub lost_packets: u64,
+    /// Packets of the peer whose data was restored from its repairs, see
+    /// [`coding`](crate::coding). Some of them arrive later.
+    pub restored_packets: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +419,7 @@ pub struct Connection {
     copied: Vec<(u32, Vec<u8>)>,
     /// Number of the next one, if the peer understands numbers.
     next_datagram: Option<u32>,
+    coding: Coding,
 
     last_received: Time,
     last_activity: Time,
@@ -418,13 +436,15 @@ pub struct Connection {
 
 impl Connection {
     /// `side` must differ between the two ends. `params` are the peer's
-    /// [`Settings::encode`].
+    /// [`Settings::encode`] and [`Codes::encode`].
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         mut session: Session,
         side: bool,
         remote: Remote,
         params: &[u8],
         settings: Settings,
+        codes: Codes,
         rules: Arc<Rules>,
         now: Time,
     ) -> Result<Self, Error> {
@@ -477,6 +497,7 @@ impl Connection {
             datagrams_seen: Seen::default(),
             copied: Vec::new(),
             next_datagram: (params.features & NUMBERED != 0).then_some(0),
+            coding: Coding::new(codes, &params.codes),
             last_received: now,
             last_activity: now,
             last_data: now,
@@ -491,6 +512,11 @@ impl Connection {
 
     pub fn session_id(&self) -> u64 {
         self.session.local_id()
+    }
+
+    #[cfg(test)]
+    pub fn code(&self) -> Option<&str> {
+        self.coding.name()
     }
 
     #[cfg(test)]
@@ -536,6 +562,7 @@ impl Connection {
             congestion_window: self.paths().filter(|p| p.in_use).map(|p| p.congestion_window).sum(),
             lost_packets: self.stats.lost_packets
                 + self.paths.iter().map(|p| p.lost_packets).sum::<u64>(),
+            restored_packets: self.coding.restored,
             ..self.stats
         }
     }
@@ -590,6 +617,7 @@ impl Connection {
             f.ready.clear();
             f.copies.clear();
         }
+        self.coding.forget_waiting();
         self.controls.clear();
         for w in [
             &mut self.opening,
@@ -910,13 +938,20 @@ impl Connection {
     fn on_frames(&mut self, from: Remote, data: &[u8], now: Time) -> Result<Answer, Violation> {
         let mut r = frame::Reader(data);
         let mut answer = Answer::None;
+        let mut restored = Vec::new();
+        let mut in_unit = false;
         while !r.0.is_empty() {
             let frame = Frame::decode(&mut r)?;
             answer = answer.max(match frame {
                 Frame::Ack(_) | Frame::Challenge { .. } | Frame::Answer(_) => Answer::None,
+                Frame::Restored { .. } => Answer::None,
                 Frame::Ping => Answer::Now,
                 _ => Answer::Soon,
             });
+            if in_unit {
+                self.on_data(&frame, now)?;
+                continue;
+            }
             match frame {
                 Frame::Ping => {}
                 Frame::Candidates(data) => self.on_candidates(data, now)?,
@@ -929,10 +964,17 @@ impl Connection {
                     }
                 }
                 Frame::Ack(ack) => self.on_ack(&ack, now)?,
-                Frame::Stream { id, offset, data, fin } => {
-                    self.last_data = now;
-                    self.on_stream_data(id, offset, data, fin)?;
+                Frame::Stream { .. } | Frame::Numbered { .. } => self.on_data(&frame, now)?,
+                Frame::Unit { code, number } => {
+                    in_unit = true;
+                    let new = self.on_unit(code, number, r.0)?;
+                    restored.extend(new.into_iter().map(|n| (code.channel, n)));
                 }
+                Frame::Repair { code, data } => {
+                    let new = self.on_repair(code, data)?;
+                    restored.extend(new.into_iter().map(|n| (code.channel, n)));
+                }
+                Frame::Restored { channel, ranges } => self.on_restored(channel, &ranges, now)?,
                 Frame::Reset { id, code, size } => self.on_stream_reset(id, code, size)?,
                 Frame::Stop { id, code } => {
                     if let Some(s) = self.stream(id)?
@@ -963,14 +1005,35 @@ impl Connection {
                     self.opening.wake();
                 }
                 Frame::Datagram(data) => self.on_datagram(data, now),
-                Frame::Numbered { number, data } => {
-                    if self.datagrams_seen.is_new(number) {
-                        self.on_datagram(data, now);
-                    }
-                }
+            }
+        }
+        for (channel, (number, data)) in restored {
+            // The peer waits for that before it sends anything again.
+            answer = Answer::Now;
+            self.report(channel, number);
+            let mut r = frame::Reader(&data);
+            while !r.0.is_empty() {
+                self.on_data(&Frame::decode(&mut r)?, now)?;
             }
         }
         Ok(answer)
+    }
+
+    /// A frame that can be restored if it gets lost. It does no harm if it arrives twice.
+    fn on_data(&mut self, frame: &Frame<'_>, now: Time) -> Result<(), Violation> {
+        match *frame {
+            Frame::Stream { id, offset, data, fin } => {
+                self.last_data = now;
+                self.on_stream_data(id, offset, data, fin)
+            }
+            Frame::Numbered { number, data } => {
+                if self.datagrams_seen.is_new(number) {
+                    self.on_datagram(data, now);
+                }
+                Ok(())
+            }
+            _ => Err(Violation("a unit contains only data")),
+        }
     }
 
     fn on_datagram(&mut self, data: &[u8], now: Time) {
@@ -1067,11 +1130,11 @@ impl Connection {
             return Err(Violation("acknowledged a packet that was never sent"));
         }
         let outcome = path.on_ack(ack, now);
-        self.process(outcome);
+        self.process(outcome, now);
         Ok(())
     }
 
-    fn process(&mut self, outcome: Outcome) {
+    fn process(&mut self, outcome: Outcome, now: Time) {
         let before = self.buffered;
         for content in outcome.acked {
             match content {
@@ -1096,6 +1159,7 @@ impl Connection {
                     }
                 }
                 Content::Control(_) | Content::Datagram => {}
+                Content::Repair(id) => self.coding.on_repair_acked(id),
                 Content::Ack { path, newest } => {
                     if let Some(r) = self.receiving.get_mut(&path) {
                         r.confirmed(newest);
@@ -1103,7 +1167,17 @@ impl Connection {
                 }
             }
         }
+        for unit in outcome.acked_units {
+            self.coding.on_known(unit);
+        }
         let mut lost = outcome.lost;
+        for content in &lost {
+            if let Content::Repair(id) = content {
+                self.on_repair_lost(*id);
+            }
+        }
+        outcome.lost_units.into_iter().for_each(|u| self.coding.on_lost(u));
+        lost.extend(self.not_restored(now));
         for ((path, number), content) in outcome.lost_copies {
             let path = self.paths.iter_mut().find(|p| p.id == path);
             if !path.is_some_and(|p| p.is_not_copied(number)) {
@@ -1126,7 +1200,7 @@ impl Connection {
                 Content::Control(c) => {
                     self.controls.insert(c);
                 }
-                Content::Ack { .. } | Content::Datagram => {}
+                Content::Ack { .. } | Content::Datagram | Content::Repair(_) => {}
             }
         }
         if self.buffered < before {
@@ -1145,7 +1219,7 @@ impl Connection {
         for i in 0..self.paths.len() {
             if affected(&self.paths[i].remote) {
                 let outcome = self.paths[i].on_interrupted(now);
-                self.process(outcome);
+                self.process(outcome, now);
             }
         }
         self.prober.retry(affected, now);
@@ -1208,7 +1282,7 @@ impl Connection {
             self.cancel_trial(now);
         }
         for class in 0..self.flows.len() {
-            if !self.has_work(class) && self.paths.len() < 2 {
+            if !self.has_work(class) && self.paths.len() < 2 && !self.has_repairs(class) {
                 continue;
             }
             let carriers = self.select(class, lead, now);
@@ -1218,7 +1292,17 @@ impl Connection {
             if let Some(packet) = self.next_copy(class, now) {
                 return Some(packet);
             }
+            // Those of the last packet, unless more follows.
+            self.make_repairs(class, &carriers, now);
+            if let Some(packet) = self.next_repair(class, now) {
+                return Some(packet);
+            }
             if let Some(packet) = self.next_of_class(class, lead, &carriers, now) {
+                return Some(packet);
+            }
+            // The rest cannot be sent now.
+            self.make_repairs(class, &carriers, now);
+            if let Some(packet) = self.next_repair(class, now) {
                 return Some(packet);
             }
         }
@@ -1228,7 +1312,7 @@ impl Connection {
                 continue;
             }
             let role = if i == lead { Role::Control } else { Role::None };
-            if let Some((payload, content)) = self.next_payload(None, i, role, true, now) {
+            if let Some((payload, content)) = self.next_payload(None, i, role, true, false, now) {
                 let packet = self.send_payload(i, &payload, content, false, now)?;
                 return Some((self.paths[i].remote, packet));
             }
@@ -1280,15 +1364,18 @@ impl Connection {
             self.paths[i].resume(now);
         }
         self.copied.clear();
-        let mut next = self.next_payload(Some(class), i, role, !repeats, now);
+        self.coding.take_current();
+        let protects = !repeats && self.protects(class, i, role, carriers);
+        let mut next = self.next_payload(Some(class), i, role, !repeats, protects, now);
         if repeats && next.is_none() {
             // The peer has it already.
-            next = self.next_payload(Some(class), i, role, true, now);
+            next = self.next_payload(Some(class), i, role, true, false, now);
         }
         let (payload, content) = next?;
         let other = carriers.paths.iter().find(|(o, _)| carriers.twice && *o != i);
         let twice = other.filter(|_| role.has_data() && !repeats).map(|(o, _)| self.paths[*o].id);
-        let sent = if twice.is_some() { content.clone() } else { None };
+        let unit = self.coding.take_current();
+        let sent = if twice.is_some() || unit.is_some() { content.clone() } else { None };
         let packet = self.send_payload(i, &payload, content, true, now)?;
         if role != Role::Control {
             self.flows[class].sent_at = Some(now);
@@ -1298,9 +1385,11 @@ impl Connection {
         }
         if role == Role::Probe {
             let lost = self.paths[i].copy_last();
-            self.process(Outcome { lost, ..Outcome::default() });
+            self.process(Outcome { lost, ..Outcome::default() }, now);
         }
-        if let (Some(other), Some(content)) = (twice, sent)
+        if let (Some(unit), Some(content)) = (unit, sent.clone()) {
+            self.on_unit_sent(class, i, unit, &payload, content, now);
+        } else if let (Some(other), Some(content)) = (twice, sent)
             && let Some(number) = self.paths[i].last_number()
         {
             let datagrams = std::mem::take(&mut self.copied);
@@ -1337,7 +1426,9 @@ impl Connection {
                 content.iter().filter_map(class_of).all(|c| self.may_carry(c, &self.paths[i])),
                 "the policy denies this path"
             );
-            let is_data = |c: &Content| matches!(c, Content::Stream { .. } | Content::Datagram);
+            let is_data = |c: &Content| {
+                matches!(c, Content::Stream { .. } | Content::Datagram | Content::Repair(_))
+            };
             if has_data && content.iter().any(is_data) {
                 self.use_slot(i, now);
                 self.last_data = now;
@@ -1368,19 +1459,23 @@ impl Connection {
             self.controls.insert(Control::Ping);
         }
         self.on_path_timers(now);
+        if self.coding.check_at().is_some_and(|at| now >= at) {
+            self.process(Outcome::default(), now);
+        }
     }
 
     // Packets
 
     /// Builds the content of a packet, and what to remember about it if it needs an
     /// acknowledgement. What is repeated only fits without acknowledgements, and a rest
-    /// would be taken by the path that is too slow.
+    /// would be taken by the path that is too slow. If `protects`, the data becomes a unit.
     fn next_payload(
         &mut self,
         class: Option<usize>,
         i: usize,
         role: Role,
         with_acks: bool,
+        protects: bool,
         now: Time,
     ) -> Option<(Vec<u8>, Option<Vec<Content>>)> {
         let mut out = Vec::with_capacity(MAX_PAYLOAD);
@@ -1424,6 +1519,10 @@ impl Connection {
             if role.has_controls() || role == Role::Probe {
                 self.put_controls(&mut out, &mut content, now);
             }
+            let before = out.len();
+            if let Some(class) = class.filter(|_| protects && has_data) {
+                self.start_unit(class, &mut out);
+            }
             if has_data && matches!(role, Role::Lead | Role::Data) {
                 self.put_datagrams(class, &mut out, &mut content);
             }
@@ -1431,6 +1530,7 @@ impl Connection {
                 let only_new = role == Role::Help { only_new: true };
                 self.put_streams(class, only_new, &mut out, &mut content);
             }
+            self.cancel_empty_unit(before, &mut out);
             if content.len() == acks {
                 match ping {
                     true => {
@@ -1456,11 +1556,17 @@ impl Connection {
         now: Time,
     ) -> bool {
         let mut crowded = false;
+        let mut is_first = true;
         let here = self.receiving.iter().filter(|(_, r)| self.ack_path(r) == Some(i));
         let here: Vec<_> = here.map(|(p, _)| *p).collect();
         for path in here {
+            let is_due = self.receiving.get(&path).is_some_and(Receiving::is_unanswered);
+            if is_due && std::mem::take(&mut is_first) {
+                // Before the peer learns what was lost.
+                self.put_reports(out);
+            }
             let Some(r) = self.receiving.get_mut(&path) else { continue };
-            if r.is_unanswered() && out.len() < MAX_PAYLOAD / 2 {
+            if is_due && out.len() < MAX_PAYLOAD / 2 {
                 crowded |= r.is_crowded();
                 if let Some((ranges, newest, delay)) = r.acknowledge(now) {
                     put_ack(out, path, ranges, delay.as_micros() as u64);
@@ -1551,9 +1657,10 @@ impl Connection {
     ) {
         let Some(class) = class.filter(|c| self.has_datagrams(*c)) else { return };
         let twice = self.sends_twice(class);
+        let end = self.end_of_packet();
         let mut is_large = false;
         while let Some(d) = self.datagrams_out.front()
-            && out.len() + 5 + number_len(d.len() as u64) + d.len() <= MAX_PAYLOAD
+            && out.len() + 5 + number_len(d.len() as u64) + d.len() <= end
         {
             self.flows[class].bytes += d.len() as u64;
             is_large |= self.datagram_load.count(d.len() as u64);
@@ -1582,6 +1689,7 @@ impl Connection {
         out: &mut Vec<u8>,
         content: &mut Vec<Content>,
     ) {
+        let end = self.end_of_packet();
         let flow = &mut self.flows[class];
         let mut large = Vec::new();
         for _ in 0..flow.ready.len() {
@@ -1607,7 +1715,7 @@ impl Connection {
             let only_end =
                 next.is_none() && s.send.end == End::Due && buffer.sent() == buffer.end();
             let Some(offset) = next.or(only_end.then_some(buffer.end())) else { continue };
-            let space = MAX_PAYLOAD - out.len();
+            let space = end - out.len();
             let overhead = stream_overhead(id, offset, space);
             if space < overhead + if only_end { 0 } else { MIN_FRAGMENT } {
                 s.queued = true;
@@ -1662,6 +1770,8 @@ impl Connection {
             .chain(spare.iter().filter_map(|p| self.measure_at(p, now)))
             .chain(self.paths.iter().filter_map(|p| p.send_at))
             .chain(self.overtake_at(now))
+            .chain(self.repair_at(now))
+            .chain(self.coding.check_at())
             .chain(probes)
             .chain(tcp)
             .chain([self.last_received + self.idle_timeout])

@@ -13,6 +13,8 @@ mod tests;
 
 pub use congestion::Congestion;
 pub use connection::{
-    Connection, ConnectionError, MAX_DATAGRAM, PathStats, Protection, ReadError, Settings, Stats,
-    TierChange, Traffic, Wakers, WriteError,
+    Codes, Connection, ConnectionError, MAX_DATAGRAM, PathStats, Protection, ReadError, Settings,
+    Stats, TierChange, Traffic, Wakers, WriteError,
 };
+#[cfg(fuzzing)]
+pub use frame::{CodeId, Frame};

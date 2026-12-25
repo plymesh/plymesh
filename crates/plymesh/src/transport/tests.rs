@@ -17,9 +17,12 @@ use plymesh_proto::session::{Session, Signal};
 
 use super::congestion::Congestion;
 use super::connection::*;
-use super::frame::{Ack, Frame};
+use super::frame::{Ack, CodeId, Frame};
+use crate::coding::{Code, ReedSolomon, Wanted};
+use crate::policy::{Policy, Rules, Tier};
 use plymesh_proto::control::{Candidate, Candidates, Transport};
 
+mod coding;
 mod duplicate;
 mod multipath;
 mod policy;
@@ -68,13 +71,32 @@ fn sessions() -> [Session; 2] {
 }
 
 fn pair_at(remote: Remote, settings: [Settings; 2]) -> [Connection; 2] {
+    pair_with_codes(remote, settings, [(); 2].map(|()| Codes::default()))
+}
+
+fn pair_with_codes(remote: Remote, settings: [Settings; 2], codes: [Codes; 2]) -> [Connection; 2] {
     let [a, b] = sessions();
-    let params = settings.map(|s| s.encode());
-    let a =
-        Connection::new(a, false, remote, &params[1], settings[0], Arc::default(), START).unwrap();
-    let b =
-        Connection::new(b, true, remote, &params[0], settings[1], Arc::default(), START).unwrap();
-    [a, b]
+    let params = [0, 1].map(|i| {
+        let mut params = settings[i].encode();
+        codes[i].encode(&mut params);
+        params
+    });
+    let [first, second] = codes;
+    [
+        connect(a, false, remote, &params[1], settings[0], first),
+        connect(b, true, remote, &params[0], settings[1], second),
+    ]
+}
+
+fn connect(
+    session: Session,
+    side: bool,
+    remote: Remote,
+    params: &[u8],
+    settings: Settings,
+    codes: Codes,
+) -> Connection {
+    Connection::new(session, side, remote, params, settings, codes, Arc::default(), START).unwrap()
 }
 
 fn pair_with(settings: [Settings; 2]) -> [Connection; 2] {
@@ -687,6 +709,8 @@ fn finished_means_received() {
 fn datagrams_arrive_but_are_not_repeated() {
     let mut net = Net::new(Link { loss: 20, ..CLEAN }, 1);
     let mut ends = pair();
+    let once = Policy::new().tiers([Tier::fastest(["all"])]);
+    ends[0].set_policy(Arc::new(Rules::new(&once, Arc::default()).unwrap()), START);
     let mut received = 0;
     for n in 0..500_u32 {
         assert_eq!(ends[0].send_datagram(&n.to_be_bytes()), Ok(true));
@@ -727,7 +751,7 @@ fn old_versions_get_datagrams_without_numbers() {
     let new = settings.encode();
     let old = &new[..new.len() - 2];
     let connect = |session, side, params: &[u8]| {
-        Connection::new(session, side, remote(), params, settings, Arc::default(), START).unwrap()
+        connect(session, side, remote(), params, settings, Codes::default())
     };
     let mut sender = connect(a, false, old);
     let mut receiver = connect(b, true, &new);
@@ -856,10 +880,9 @@ impl Hostile {
     fn new(settings: Settings) -> (Self, Connection) {
         let [mut session, victim] = sessions();
         let path = session.open_path().unwrap();
-        let params = Settings::default().encode();
-        let victim =
-            Connection::new(victim, true, remote(), &params, settings, Arc::default(), START)
-                .unwrap();
+        let mut params = Settings::default().encode();
+        Codes::default().encode(&mut params);
+        let victim = connect(victim, true, remote(), &params, settings, Codes::default());
         (Self { session, path }, victim)
     }
 
@@ -938,7 +961,9 @@ fn arbitrary_frames_do_no_harm() {
             };
             let (n, m) = (number(3000), number(5000));
             let data = vec![1; rng.below(200) as usize];
-            let frame = match rng.below(13) {
+            let restored;
+            let id_of = |n| CodeId { channel: n as u8 & 1, code: u8::from(n == 2999) };
+            let frame = match rng.below(17) {
                 0 => Frame::Ping,
                 1 => Frame::Reset { id, code: n, size: m },
                 2 => Frame::Stop { id, code: n },
@@ -948,6 +973,22 @@ fn arbitrary_frames_do_no_harm() {
                 6 => Frame::Datagram(&data),
                 8 => Frame::Numbered { number: n as u32, data: &data },
                 7 => Frame::Ack(Ack { path: 0, delay: n, ranges: vec![0..rng.below(4) + 1] }),
+                // The next frame is alone, so this has no content.
+                9 => Frame::Unit { code: id_of(n), number: m },
+                10 => Frame::Restored { channel: 0, ranges: vec![0..rng.below(3) + 1] },
+                11 | 12 => {
+                    let mut e = ReedSolomon.encoder();
+                    let mut unit = Vec::new();
+                    stream(id, n, &data, false).encode(&mut unit);
+                    // A single one is restored at once.
+                    let others = (m % 6).saturating_sub(3);
+                    (0..others).for_each(|i| e.sent(m + i, &data));
+                    e.sent(m + others, &unit);
+                    let repairs = e.repair(Wanted::new(6, false));
+                    let repair = &repairs[rng.below(repairs.len() as u64) as usize];
+                    restored = repair.data.clone();
+                    Frame::Repair { code: id_of(n), data: &restored }
+                }
                 _ => stream(id, n, &data, rng.below(50) == 0),
             };
             if rng.below(300) == 0 {

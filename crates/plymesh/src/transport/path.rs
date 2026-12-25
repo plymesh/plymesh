@@ -30,6 +30,12 @@ const MEMORY: Duration = Duration::from_secs(5);
 /// Unanswered probes after which the window is no longer trusted.
 const COLLAPSE_AFTER: u32 = 3;
 
+/// How much one packet counts for the share of lost ones.
+const LOSS_WEIGHT: f64 = 1.0 / 256.0;
+/// Shares from which on there are repairs even if there is no other path, and until when.
+const LOSS_BEGINS: f64 = 0.01;
+const LOSS_ENDS: f64 = 0.005;
+
 /// Something reliable in a packet, to be sent again if that got lost.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Control {
@@ -58,6 +64,15 @@ pub enum Content {
         path: u32,
         newest: u64,
     },
+    /// Every repair has a number of its own, on this side only.
+    Repair(u64),
+}
+
+/// The data of a packet that the peer may be able to restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitId {
+    pub channel: u8,
+    pub number: u64,
 }
 
 /// A path and the number of a packet on it.
@@ -75,13 +90,17 @@ struct Sent {
     repeats: bool,
     /// As this packet, if nothing else was in it.
     original: Option<PacketId>,
+    /// All data is in this unit.
+    unit: Option<UnitId>,
+    /// Repairs take care of it.
+    protected: bool,
 }
 
 impl Sent {
     /// Not for control frames, which only the lead sends. It would go on forever.
     fn may_be_repeated(&self, is_wanted: impl Fn(u64) -> bool) -> bool {
         let is_data = |c: &Content| matches!(c, Content::Stream { id, .. } if is_wanted(*id));
-        !self.copied && !self.repeats && self.content.iter().any(is_data)
+        !self.copied && !self.repeats && !self.protected && self.content.iter().any(is_data)
     }
 }
 
@@ -101,14 +120,27 @@ pub struct Outcome {
     pub lost: Vec<Content>,
     /// The same for copies of packets on other paths, which may still arrive.
     pub lost_copies: Vec<(PacketId, Vec<Content>)>,
+    /// `lost` does not contain the data of these.
+    pub lost_units: Vec<UnitId>,
+    pub acked_units: Vec<UnitId>,
 }
 
 impl Outcome {
     fn lose(&mut self, p: &Sent) {
-        match p.original {
-            Some(original) => self.lost_copies.push((original, p.content.clone())),
-            None => self.lost.extend(p.content.iter().cloned()),
+        match (p.original, p.unit) {
+            (Some(original), _) => self.lost_copies.push((original, p.content.clone())),
+            (None, Some(unit)) => {
+                let is_other = |c: &&Content| !matches!(c, Content::Stream { .. });
+                self.lost.extend(p.content.iter().filter(is_other).cloned());
+                self.lost_units.push(unit);
+            }
+            (None, None) => self.lost.extend(p.content.iter().cloned()),
         }
+    }
+
+    fn ack(&mut self, p: Sent) {
+        self.acked.extend(p.content);
+        self.acked_units.extend(p.unit);
     }
 }
 
@@ -153,6 +185,9 @@ pub struct Path {
     /// Packets that ask for an acknowledgement.
     pub sent_packets: u64,
     pub lost_packets: u64,
+    /// Share of the last packets, and whether it is high enough to do something about it.
+    loss: f64,
+    is_lossy: bool,
     pub acked_bytes: u64,
     pub merit: Merit,
     /// The link cannot take packets now.
@@ -201,6 +236,8 @@ impl Path {
             unused_window: false,
             sent_packets: 0,
             lost_packets: 0,
+            loss: 0.0,
+            is_lossy: false,
             acked_bytes: 0,
             merit: Merit::default(),
             blocked: false,
@@ -246,6 +283,16 @@ impl Path {
     /// How long packets probably take to the peer.
     pub fn delay(&self) -> Duration {
         self.rtt.get() / 2
+    }
+
+    fn count_loss(&mut self, lost: f64) {
+        self.loss += (lost - self.loss) * LOSS_WEIGHT;
+        self.is_lossy = self.loss > if self.is_lossy { LOSS_ENDS } else { LOSS_BEGINS };
+    }
+
+    /// Whether so much was lost lately that repairs are worth their traffic.
+    pub fn is_lossy(&self) -> bool {
+        self.is_lossy
     }
 
     /// Bytes per second that the path can take, as far as is known.
@@ -326,6 +373,8 @@ impl Path {
                 copy_arrives: None,
                 repeats: false,
                 original: None,
+                unit: None,
+                protected: false,
             },
         );
     }
@@ -342,11 +391,12 @@ impl Path {
             while let Some((&number, _)) = self.sent.range(r.clone()).next_back() {
                 let Some(p) = self.sent.remove(&number) else { break };
                 let packet = p.packet;
+                self.count_loss(0.0);
                 bytes += packet.size;
                 if number == newest {
                     sample = Some(now.saturating_sub(packet.at));
                 }
-                out.acked.extend(p.content);
+                out.ack(p);
                 let recovered = self.event.as_ref().is_none_or(|e| packet.at > e.start);
                 let grow = recovered && window_used;
                 self.congestion.on_packet_acked(&packet, grow, self.rtt.get(), now);
@@ -384,20 +434,22 @@ impl Path {
         for r in &ack.ranges {
             while let Some((&number, _)) = self.missing.range(r.clone()).next_back() {
                 let Some(p) = self.missing.remove(&number) else { break };
-                out.acked.extend(p.content);
+                let packet = p.packet;
+                out.ack(p);
                 self.lost_packets -= 1;
-                self.congestion.on_late_packet(&p.packet);
+                self.loss = (self.loss - LOSS_WEIGHT).max(0.0);
+                self.congestion.on_late_packet(&packet);
                 if let Some(e) = &mut self.event {
                     e.missing -= 1;
                 }
-                if self.interrupted_at.is_some_and(|at| p.packet.at <= at) {
+                if self.interrupted_at.is_some_and(|at| packet.at <= at) {
                     // Only the acknowledgement was late.
                     continue;
                 }
                 let distance = self.newest_acked.unwrap_or_default().saturating_sub(number);
                 self.packet_threshold =
                     self.packet_threshold.max(distance + 1).min(MAX_PACKET_THRESHOLD);
-                let late = now.saturating_sub(p.packet.at + self.rtt.loss_delay());
+                let late = now.saturating_sub(packet.at + self.rtt.loss_delay());
                 self.tolerance = self.tolerance.max(late).min(self.rtt.get());
             }
         }
@@ -425,6 +477,7 @@ impl Path {
             let (number, p) = first.remove_entry();
             self.in_flight -= p.packet.size;
             self.lost_packets += 1;
+            self.count_loss(1.0);
             // Repeating it is faster than waiting for the copy on a slow path.
             let is_late = p.copy_arrives.is_some_and(|at| at > now + self.rtt.get() / 2);
             if !p.copied || is_late {
@@ -512,6 +565,20 @@ impl Path {
 
     pub fn last_number(&self) -> Option<u64> {
         self.sent.last_key_value().map(|(number, _)| *number)
+    }
+
+    /// The data of the newest packet is this unit.
+    pub fn last_is_unit(&mut self, unit: UnitId) {
+        if let Some(mut p) = self.sent.last_entry() {
+            p.get_mut().unit = Some(unit);
+        }
+    }
+
+    /// Whether repairs that were sent can replace this packet. Otherwise another path may do it.
+    pub fn protect(&mut self, number: u64, protected: bool) {
+        if let Some(p) = self.sent.get_mut(&number) {
+            p.protected = protected;
+        }
     }
 
     /// The newest packet is a copy of this one.
@@ -627,6 +694,8 @@ impl Path {
             rtt: self.rtt.clone(),
             sent_packets: self.sent_packets,
             lost_packets: self.lost_packets + newly_lost,
+            loss: self.loss,
+            is_lossy: self.is_lossy,
             acked_bytes: self.acked_bytes,
             measured_at: self.measured_at,
             blocked: self.blocked,

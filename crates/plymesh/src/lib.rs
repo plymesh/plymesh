@@ -6,6 +6,7 @@
 #![allow(clippy::single_range_in_vec_init)]
 
 mod addr;
+pub mod coding;
 mod driver;
 mod endpoint;
 mod engine;

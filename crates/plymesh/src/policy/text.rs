@@ -71,6 +71,7 @@ enum ModeText {
     Overflow,
     Aggregate,
     Duplicate,
+    Protect,
 }
 
 #[derive(Deserialize, Default, PartialEq, Eq)]
@@ -110,7 +111,7 @@ impl Policy {
     ///
     ///     [[traffic.bulk]]
     ///     use = ["wired"]
-    ///     mode = "fastest"         # or "overflow", "aggregate", "duplicate"
+    ///     mode = "fastest"         # or "overflow", "aggregate", "duplicate", "protect"
     ///
     ///     [[traffic.bulk]]
     ///     from_mbit = 50
@@ -147,7 +148,9 @@ impl Policy {
         for (class, tiers) in traffic {
             let class = class.into_inner();
             for (i, t) in tiers.iter().enumerate() {
-                if t.max_extra_mbit.is_some() && !matches!(t.mode, ModeText::Duplicate) {
+                if t.max_extra_mbit.is_some()
+                    && !matches!(t.mode, ModeText::Duplicate | ModeText::Protect)
+                {
                     let place = format!("tier {} of {class:?}", i + 1);
                     let text = "sends nothing twice, so it needs no \"max_extra_mbit\"";
                     return Err(InvalidPolicy(format!("{place} {text}")));
@@ -200,6 +203,7 @@ impl TierText {
             ModeText::Overflow => Mode::Overflow,
             ModeText::Aggregate => Mode::Aggregate,
             ModeText::Duplicate => Mode::Duplicate,
+            ModeText::Protect => Mode::Protect,
         };
         let mut tier = Tier::new(mode, self.lines).from_mbit(self.from_mbit);
         tier.waits = self.fallback == Fallback::Wait;

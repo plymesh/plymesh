@@ -858,7 +858,7 @@ mod tests {
 
     use super::*;
     use crate::engine::Options;
-    use crate::transport::Settings;
+    use crate::transport::{Codes, Settings};
 
     const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -871,6 +871,7 @@ mod tests {
             proxy: None,
             relay_only: false,
             settings: Settings::default(),
+            codes: Codes::default(),
         };
         let engine = Engine::new(options, Duration::ZERO).unwrap();
         let sockets = vec![bind((udp, 0).into()).unwrap()];

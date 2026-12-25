@@ -48,8 +48,10 @@ pub const ALL: &str = "all";
 ///     ]);
 /// ```
 ///
-/// Without a policy, small amounts are sent on two paths if there are two, which may include
-/// a relay, so that they arrive even if one of them fails. This costs at most about 2 Mbit/s.
+/// Without a policy, small amounts are protected: a second path, which may be a relay, carries
+/// repairs, so that the data arrives even if one of them fails. If there is only one path, that
+/// is only done while packets get lost. This costs at most about 2 Mbit/s, see
+/// [`Tier::protect`].
 /// For large amounts, all direct paths are used at the same time if there is more to send than
 /// one can take, and a relay if there is no direct path.
 ///
@@ -268,6 +270,16 @@ pub enum Mode {
     Aggregate,
     /// The same data on two paths.
     Duplicate,
+    /// Repairs in addition to the data, from which the peer can restore what gets lost. On a
+    /// second path if there is one, so nothing is lost if one of them fails.
+    Protect,
+}
+
+impl Mode {
+    /// Whether two paths together carry everything, so that one of them may fail.
+    pub(crate) fn needs_two(self) -> bool {
+        matches!(self, Self::Duplicate | Self::Protect)
+    }
 }
 
 /// What to do from a certain data rate on.
@@ -309,8 +321,19 @@ impl Tier {
         Self::new(Mode::Duplicate, lines)
     }
 
-    /// How many megabits per second [`duplicate`](Self::duplicate) may add for each
-    /// connection, 2 by default. What exceeds this is sent once.
+    /// Like [`duplicate`](Self::duplicate), but the second path carries repairs instead of the
+    /// same data, see [`coding`](crate::coding). This needs as much bandwidth, but if several
+    /// packets are sent at once, more of them can be lost, on both paths.
+    ///
+    /// If there is only one path, it adds repairs if more than 1 % of the packets get lost. If
+    /// the peer has none of the codes, everything is sent twice instead.
+    pub fn protect<S: Into<String>>(lines: impl IntoIterator<Item = S>) -> Self {
+        Self::new(Mode::Protect, lines)
+    }
+
+    /// How many megabits per second [`protect`](Self::protect) and
+    /// [`duplicate`](Self::duplicate) may add for each connection, 2 by default. What exceeds
+    /// this is sent once, without repairs.
     pub fn max_extra_mbit(mut self, max: f64) -> Self {
         self.max_extra_mbit = max;
         self
@@ -353,7 +376,7 @@ pub struct Rule {
     pub lines: Vec<usize>,
     pub mode: Mode,
     pub waits: bool,
-    /// Bytes per second that may be sent twice.
+    /// Bytes per second that may be sent twice, or as repairs.
     pub extra: f64,
 }
 
@@ -426,7 +449,7 @@ impl Rules {
         let has = |traffic: &[(String, _)], class: &str| traffic.iter().any(|(n, _)| n == class);
         if !has(&traffic, ALL) {
             if !has(&traffic, INTERACTIVE) {
-                traffic.push((INTERACTIVE.into(), vec![Tier::duplicate(["all"])]));
+                traffic.push((INTERACTIVE.into(), vec![Tier::protect(["all"])]));
             }
             if !has(&traffic, BULK) {
                 traffic.push((BULK.into(), vec![Tier::aggregate(["direct"])]));

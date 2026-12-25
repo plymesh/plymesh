@@ -154,7 +154,7 @@ fn with_proxy() -> Result<plymesh::Builder, plymesh::InvalidAddr> {
 
 ## 多个网络接口
 
-电脑同时接着有线网和 Wi-Fi 时，节点在每个物理接口上各找一条路径。数据少时在两条路径上各发一份，数据多时把它分到几条路径上，见[同时使用几条路径](#同时使用几条路径)。某个接口断开后，立即改用其余的，已打开的流不受影响。
+电脑同时接着有线网和 Wi-Fi 时，节点在每个物理接口上各找一条路径。数据少时用第二条路径防止丢失，数据多时把它分到几条路径上，见[同时使用几条路径](#同时使用几条路径)。某个接口断开后，立即改用其余的，已打开的流不受影响。
 
 ```rust
 fn show(connection: &plymesh::Connection) {
@@ -182,14 +182,16 @@ fn show(connection: &plymesh::Connection) {
 
 | 类别 | 哪些流 | 怎么发 |
 |---|---|---|
-| `interactive` | 数据少的，例如远程桌面、SSH | 优先发送，并在两条路径上各发一份 |
+| `interactive` | 数据少的，例如远程桌面、SSH | 优先发送，并在第二条路径上发送校验数据，用来恢复丢失的包 |
 | `bulk` | 等待发送的数据达到 64 KiB，或速率达到 2 Mbit/s | 一条直连路径装不下时，同时使用其他直连路径。没有直连时，同时使用经过同一中继的几条 |
 
-- 两份走不同的路径，因此其中一条突然中断时，数据仍然准时到达，没有停顿。节点会选择共用部分最少的两条：先选不同的网络接口，其次是一条直连、一条经过中继。
-- **双发会增加流量。**每个连接在每个方向上最多多用约 2 Mbit/s，其中可能包括中继和手机热点的流量。只有一条路径时不会增加。不需要时按下文设置策略关闭。
+- 校验数据与原数据一样多，走不同的路径，因此其中一条突然中断时，数据仍然准时到达，没有停顿。节点会选择共用部分最少的两条：先选不同的网络接口，其次是一条直连、一条经过中继。
+- 一次发出几个包时（例如远程桌面的一帧画面），两条路径上丢失的包合计不超过一半就能恢复，不必等待重传。因此同样的流量下，比把数据发两份更可靠。
+- 只有一条路径时，丢包超过 1% 才发送校验数据。
+- **这会增加流量。**每个连接在每个方向上最多多用约 2 Mbit/s，其中可能包括中继和手机热点的流量。只有一条路径、又很少丢包时不会增加。不需要时按下文设置策略关闭。
 - 流的数据变少约 2.5 秒后，重新归为 `interactive`。一个连接的所有数据报合起来算一个流。
 - 大流量只有在没有直连时才经过中继。
-- 没有直连时，节点会同时保持经过两个中继的路径（双方都连接了两个以上时），小流量在两边各发一份，因此其中一个中继停止时不丢数据，大流量在约半秒内转到另一个。
+- 没有直连时，节点会同时保持经过两个中继的路径（双方都连接了两个以上时），小流量同时用到两边，因此其中一个中继停止时不丢数据，大流量在约半秒内转到另一个。
 - 几条路径共用同一条宽带时，相加没有好处，节点在传输 10 秒后开始检查，发现后只用其中一条。
 
 需要自己决定数据走哪里时，设置 `Policy`。它由线路和档位组成：线路是满足条件的一组路径，档位决定从多高的速率起使用哪些线路。
@@ -219,9 +221,10 @@ fn apply(endpoint: &Endpoint, hk: NodeId) -> Result<(), InvalidPolicy> {
 | `Tier::fastest` | 只用其中延迟最低的一条路径 |
 | `Tier::overflow` | 先用写在前面的线路，装不下的部分才用后面的 |
 | `Tier::aggregate` | 数据多时同时使用，各自能传多少就传多少 |
-| `Tier::duplicate` | 同样的数据走两条路径。多出的流量有上限，用 `max_extra_mbit` 修改 |
+| `Tier::protect` | 一条路径发送数据，另一条发送校验数据。多出的流量有上限，用 `max_extra_mbit` 修改 |
+| `Tier::duplicate` | 同样的数据走两条路径，上限同上。对方没有共同的[编码](#使用其他编码)时，`protect` 也这样做 |
 
-- `Policy::tiers` 用于全部数据，不区分类别，因此上面的例子也关闭了双发。
+- `Policy::tiers` 用于全部数据，不区分类别，因此上面的例子也不会发送校验数据。
 - 内置三条线路：`direct`、`relay`、`all`。
 - 所选线路都不通时，改用其他可用的路径。不希望这样时加上 `.or_wait()`，数据会等到线路恢复。
 - `Policy::deny(["relay"])` 绝不让应用数据经过这些线路。与中继的连接仍然保留，用于找到对方和打洞。
@@ -236,7 +239,7 @@ fn apply(endpoint: &Endpoint, hk: NodeId) -> Result<(), InvalidPolicy> {
 - **策略只管自己发出的数据。**想控制下载走哪里，要在对方设置。
 - **档位的起点必须低于前一档能达到的速率。**有线只有 30 Mbit/s 时，永远到不了 50，后面的线路就不会加入。`Connection::traffic()` 中的 `is_full` 会提示这种情况，此时应改用 `overflow`。
 
-`Connection::traffic()` 返回每个类别当前的档位、每条线路的速率、最近一次切换的原因，以及双发时能防哪些故障（`protection`）。
+`Connection::traffic()` 返回每个类别当前的档位、每条线路的速率、最近一次切换的原因，以及用两条路径保护时能防哪些故障（`protection`）。
 
 ### 分别设置每个类别
 
@@ -248,7 +251,7 @@ use plymesh::{Connection, Line, Policy, SendStream, Tier};
 fn policy() -> Policy {
     Policy::new()
         .line("mobile", Line::direct().interface("en5"))
-        // 不双发。
+        // 不发送校验数据。
         .traffic("interactive", [Tier::fastest(["all"])])
         // 备份先走直连，装满才用中继，绝不使用手机。
         .traffic("backup", [Tier::overflow(["direct", "relay"]).or_wait()])
@@ -263,7 +266,7 @@ async fn back_up(connection: &Connection) -> Result<SendStream, plymesh::Connect
 ```
 
 - 依次发送：先是 `interactive`，再是自己起名的类别（按设置的顺序），最后是 `bulk`。前面的类别数据太多时，后面的要等待。
-- 指定类别后不再自动判断。持续超过 2 Mbit/s 的视频需要双发时，可以用 `set_class("interactive")` 指定，并调高 `max_extra_mbit`。
+- 指定类别后不再自动判断。持续超过 2 Mbit/s 的视频需要保护时，可以用 `set_class("interactive")` 指定，并调高 `max_extra_mbit`。
 - 数据报用 `Connection::set_datagram_class` 指定。
 - 策略中没有的类别不起作用，仍自动判断。
 
@@ -289,7 +292,7 @@ peer_network = "100.64.0.0/10"
 
 [[traffic.bulk]]
 use = ["wired"]
-mode = "fastest"            # 或 "overflow"、"aggregate"、"duplicate"
+mode = "fastest"            # 或 "overflow"、"aggregate"、"duplicate"、"protect"
 
 [[traffic.bulk]]
 from_mbit = 50
@@ -298,12 +301,32 @@ mode = "aggregate"
 
 [[traffic.interactive]]
 use = ["wired", "hk"]
-mode = "duplicate"
+mode = "protect"
 max_extra_mbit = 2
 fallback = "wait"           # 都不通时等待。默认 "any"，改用其他路径
 ```
 
 不想使用某些线路时，在最前面写 `deny = ["hk"]`。写错时整个拒绝，并指出位置。
+
+### 使用其他编码
+
+`protect` 默认使用 Reed-Solomon 编码。可以换成自己的，只需实现 `plymesh::coding::Code`：由原始数据生成校验，再由校验恢复丢失的部分。选择路径、控制流量和重传仍由连接负责。
+
+```rust
+use plymesh::coding::Code;
+use plymesh::{Builder, Endpoint};
+
+fn builder(code: impl Code) -> Builder {
+    Endpoint::builder().code(code)
+}
+```
+
+- 对方也有同名的编码时才会使用，否则仍用 Reed-Solomon。最多添加三种，先添加的优先。
+- 恢复不出来的数据照常重传，因此编码有缺陷时只会变慢；恢复出错误的内容则会断开连接。
+- 启用功能 `testing` 后，用 `plymesh::coding::testing::check` 检查：模拟丢包、乱序和恶意数据，确认结果正确、耗时合理，并报告恢复了多少。
+- 这个接口还可能修改。
+
+`Connection::stats()` 中的 `restored_packets` 是本节点恢复的包数。
 
 ## 限制谁能连接
 

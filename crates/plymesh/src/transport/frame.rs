@@ -62,6 +62,44 @@ pub enum Frame<'a> {
         padding: usize,
     },
     Answer(u64),
+    /// What follows in this packet is a unit with this number, which the peer may be able to
+    /// restore if the packet gets lost.
+    Unit {
+        code: CodeId,
+        number: u64,
+    },
+    /// Helps to restore units of the same channel.
+    Repair {
+        code: CodeId,
+        data: &'a [u8],
+    },
+    /// Units that did not arrive, but were restored.
+    Restored {
+        channel: u8,
+        /// Newest first.
+        ranges: Vec<Range<u64>>,
+    },
+}
+
+/// Units with the same channel are numbered together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeId {
+    pub channel: u8,
+    /// Place in the list of the receiver.
+    pub code: u8,
+}
+
+/// Channels of one direction.
+pub const MAX_CHANNELS: u8 = 16;
+
+impl CodeId {
+    fn encode(self) -> u8 {
+        self.code << 4 | self.channel
+    }
+
+    fn decode(byte: u8) -> Self {
+        Self { channel: byte & 0xf, code: byte >> 4 }
+    }
 }
 
 /// Packets received on one path of the peer.
@@ -89,6 +127,9 @@ mod kind {
     pub const CHALLENGE: u8 = 12;
     pub const ANSWER: u8 = 13;
     pub const NUMBERED: u8 = 14;
+    pub const UNIT: u8 = 15;
+    pub const REPAIR: u8 = 16;
+    pub const RESTORED: u8 = 17;
 }
 
 pub fn put_number(out: &mut Vec<u8>, n: u64) {
@@ -159,11 +200,27 @@ pub fn put_stream_header(out: &mut Vec<u8>, id: u64, offset: u64, len: usize, fi
 
 /// Encodes the newest of the received `ranges`, which must not be empty.
 pub fn put_ack(out: &mut Vec<u8>, path: u32, ranges: &RangeSet, delay: u64) {
+    if ranges.len() > 0 {
+        out.push(kind::ACK);
+        put_number(out, path.into());
+        put_number(out, delay);
+        put_ranges(out, ranges);
+    }
+}
+
+/// The same for units that were restored.
+pub fn put_restored(out: &mut Vec<u8>, channel: u8, ranges: &RangeSet) {
+    if ranges.len() > 0 {
+        out.extend_from_slice(&[kind::RESTORED, channel]);
+        put_ranges(out, ranges);
+    }
+}
+
+fn put_ranges(out: &mut Vec<u8>, ranges: &RangeSet) {
     let mut newest = ranges.iter().rev().take(MAX_ACK_RANGES);
     let Some(first) = newest.next() else { return };
-    out.push(kind::ACK);
     let count = ranges.len().min(MAX_ACK_RANGES) as u64 - 1;
-    for n in [path.into(), delay, first.end - 1, first.end - 1 - first.start, count] {
+    for n in [first.end - 1, first.end - 1 - first.start, count] {
         put_number(out, n);
     }
     let mut above = first.start;
@@ -177,21 +234,25 @@ pub fn put_ack(out: &mut Vec<u8>, path: u32, ranges: &RangeSet, delay: u64) {
 
 impl Ack {
     fn decode(r: &mut Reader<'_>) -> Result<Self, Violation> {
-        const BAD: Violation = Violation("impossible acknowledgement");
-        let (path, delay, newest) = (r.number()?, r.number()?, r.number()?);
-        let (len, count) = (r.number()?, r.number()?);
-        if count >= MAX_ACK_RANGES as u64 {
-            return Err(Violation("too many ranges"));
-        }
-        let mut ranges = vec![newest.checked_sub(len).ok_or(BAD)?..newest + 1];
-        for _ in 0..count {
-            let above = ranges.last().map_or(0, |r| r.start);
-            let end = above.checked_sub(r.number()? + 1).ok_or(BAD)?;
-            let start = end.checked_sub(r.number()? + 1).ok_or(BAD)?;
-            ranges.push(start..end);
-        }
-        Ok(Self { path, delay, ranges })
+        let (path, delay) = (r.number()?, r.number()?);
+        Ok(Self { path, delay, ranges: decode_ranges(r)? })
     }
+}
+
+fn decode_ranges(r: &mut Reader<'_>) -> Result<Vec<Range<u64>>, Violation> {
+    const BAD: Violation = Violation("impossible acknowledgement");
+    let (newest, len, count) = (r.number()?, r.number()?, r.number()?);
+    if count >= MAX_ACK_RANGES as u64 {
+        return Err(Violation("too many ranges"));
+    }
+    let mut ranges = vec![newest.checked_sub(len).ok_or(BAD)?..newest + 1];
+    for _ in 0..count {
+        let above = ranges.last().map_or(0, |r| r.start);
+        let end = above.checked_sub(r.number()? + 1).ok_or(BAD)?;
+        let start = end.checked_sub(r.number()? + 1).ok_or(BAD)?;
+        ranges.push(start..end);
+    }
+    Ok(ranges)
 }
 
 impl<'a> Frame<'a> {
@@ -240,6 +301,20 @@ impl<'a> Frame<'a> {
                 out.push(kind::ANSWER);
                 out.extend_from_slice(&token.to_be_bytes());
             }
+            Frame::Unit { code, number } => {
+                out.extend_from_slice(&[kind::UNIT, code.encode()]);
+                put_number(out, *number);
+            }
+            Frame::Repair { code, data } => {
+                out.extend_from_slice(&[kind::REPAIR, code.encode()]);
+                put_number(out, data.len() as u64);
+                out.extend_from_slice(data);
+            }
+            Frame::Restored { channel, ranges } => {
+                let mut set = RangeSet::default();
+                ranges.iter().for_each(|r| set.insert(r.clone()));
+                put_restored(out, *channel, &set);
+            }
         }
     }
 
@@ -268,6 +343,9 @@ impl<'a> Frame<'a> {
             kind::CANDIDATES => Frame::Candidates(r.sized()?),
             kind::CHALLENGE => Frame::Challenge { token: r.token()?, padding: r.sized()?.len() },
             kind::ANSWER => Frame::Answer(r.token()?),
+            kind::UNIT => Frame::Unit { code: CodeId::decode(r.byte()?), number: r.number()? },
+            kind::REPAIR => Frame::Repair { code: CodeId::decode(r.byte()?), data: r.sized()? },
+            kind::RESTORED => Frame::Restored { channel: r.byte()?, ranges: decode_ranges(r)? },
             _ => return Err(Violation("unknown frame")),
         })
     }
@@ -293,6 +371,9 @@ mod tests {
             Frame::Challenge { token: u64::MAX, padding: 0 },
             Frame::Challenge { token: 1, padding: 700 },
             Frame::Answer(0x0102_0304_0506_0708),
+            Frame::Unit { code: CodeId { channel: 15, code: 3 }, number: 70_000 },
+            Frame::Repair { code: CodeId { channel: 2, code: 0 }, data: &[7; 300] },
+            Frame::Restored { channel: 4, ranges: vec![9..12, 5..8, 0..1] },
         ];
         for n in big {
             frames.push(Frame::Reset { id: n, code: n, size: n });

@@ -10,7 +10,7 @@ use plymesh_proto::session::{Event, PathId, Session};
 
 use super::*;
 use crate::nics::Nic;
-use crate::transport::{ConnectionError, ReadError, WriteError};
+use crate::transport::{Codes, ConnectionError, ReadError, WriteError};
 
 const MS: Duration = Duration::from_millis(1);
 const SECOND: Duration = Duration::from_secs(1);
@@ -430,6 +430,7 @@ fn options(key: Arc<SecretKey>, relays: Vec<(RelayAddr, Vec<Access>)>) -> Option
         proxy: None,
         relay_only: false,
         settings: Settings::default(),
+        codes: Codes::default(),
     }
 }
 

@@ -10,6 +10,8 @@ publish.workspace = true
 workspace = true
 
 [features]
+# A check for codes in `coding::testing`.
+testing = []
 # Policies in configuration files.
 toml = ["dep:serde", "dep:toml"]
 

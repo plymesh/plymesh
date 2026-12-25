@@ -12,6 +12,7 @@ use plymesh_proto::identity::{NodeId, SecretKey};
 use tokio::time::timeout;
 
 use crate::addr::{Access, NodeAddr, RelayAddr};
+use crate::coding::Code;
 use crate::driver::{Driver, Shared, bind, bind_default, listen};
 use crate::engine::{ConnectError, ConnectionId, Engine, Filter, Options, PathInfo, Route};
 use crate::lookup::Lookup;
@@ -19,7 +20,7 @@ use crate::policy::{InvalidPolicy, Policy};
 use crate::proxy::Proxy;
 use crate::stream::{RecvStream, SendStream};
 use crate::transport::{
-    Connection as State, ConnectionError, MAX_DATAGRAM, ReadError, Settings, Stats, Traffic,
+    Codes, Connection as State, ConnectionError, MAX_DATAGRAM, ReadError, Settings, Stats, Traffic,
     WriteError,
 };
 
@@ -42,6 +43,7 @@ pub struct Builder {
     lookup: Option<Arc<dyn Lookup>>,
     filter: Filter,
     settings: Settings,
+    codes: Vec<Arc<dyn Code>>,
     policy: Policy,
 }
 
@@ -137,6 +139,14 @@ impl Builder {
         self
     }
 
+    /// Adds a way to restore lost packets, see [`coding`](crate::coding). At most three can be
+    /// added. Each node uses the first one of its own that the other node has, too, and
+    /// otherwise [`ReedSolomon`](crate::coding::ReedSolomon).
+    pub fn code(mut self, code: impl Code) -> Self {
+        self.codes.push(Arc::new(code));
+        self
+    }
+
     /// Which paths the data takes. By default see [`Policy::new`].
     pub fn policy(mut self, policy: Policy) -> Self {
         self.policy = policy;
@@ -159,6 +169,10 @@ impl Builder {
             let text = "at most one address for each version of IP is possible";
             return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
         }
+        let Some(codes) = Codes::new(self.codes) else {
+            let text = "at most three codes can be added";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+        };
         let sockets = match self.bind.as_slice() {
             [] => bind_default()?,
             addrs => addrs.iter().map(|a| bind(*a)).collect::<io::Result<_>>()?,
@@ -173,6 +187,7 @@ impl Builder {
             proxy: self.proxy,
             relay_only: self.relay_only,
             settings: self.settings,
+            codes,
         };
         let start = Instant::now();
         let mut engine = Engine::new(options, Duration::ZERO)
@@ -223,6 +238,7 @@ impl Endpoint {
             lookup: None,
             filter: Arc::new(|_, _| true),
             settings: Settings::default(),
+            codes: Vec::new(),
             policy: Policy::default(),
         }
     }

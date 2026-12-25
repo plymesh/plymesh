@@ -13,7 +13,7 @@ use plymesh_proto::{MAX_PACKET, Time};
 use super::super::frame::{Frame, put_stream_header};
 use super::super::path::{Content, PacketId};
 use super::{Connection, End};
-use crate::policy::{Mode, Relays};
+use crate::policy::Relays;
 
 /// After this time the peer has noticed that something is missing, or it has it.
 const MAX_AGE: Duration = Duration::from_millis(100);
@@ -105,6 +105,15 @@ impl Allowance {
         self.bytes = (self.bytes + time * rate).min(self.max());
     }
 
+    pub fn take(&mut self, bytes: f64) {
+        self.bytes -= bytes;
+    }
+
+    /// Returns what was not needed after all.
+    pub fn give(&mut self, bytes: f64) {
+        self.bytes += bytes;
+    }
+
     /// Whether a stream with this data rate may send a packet twice. Those with more stop
     /// first.
     pub fn is_enough(&self, rate: f64) -> bool {
@@ -120,9 +129,10 @@ impl Connection {
         Protection::of((a, self.socket_of(a)), (b, self.socket_of(b)), relays)
     }
 
-    /// Whether a class wants everything on two paths, and there are several.
+    /// Whether a class wants everything on two paths, and there are several. A unit is
+    /// protected in another way.
     pub(super) fn sends_twice(&self, class: usize) -> bool {
-        self.paths.len() > 1 && self.rule(class).mode == Mode::Duplicate
+        self.paths.len() > 1 && self.rule(class).mode.needs_two() && !self.coding.is_unit()
     }
 
     /// Lets another path send the same.
@@ -147,7 +157,7 @@ impl Connection {
                     parts.push(Part::Stream { id: *id, range: range.clone(), fin: *fin });
                 }
                 Content::Stream { .. } | Content::Control(_) => is_complete = false,
-                Content::Datagram | Content::Ack { .. } => {}
+                Content::Datagram | Content::Ack { .. } | Content::Repair(_) => {}
             }
         }
         for (number, data) in datagrams {
@@ -159,7 +169,7 @@ impl Connection {
         if parts.is_empty() {
             return;
         }
-        flow.extra.bytes -= size as f64;
+        flow.extra.take(size as f64);
         if flow.copies.len() == MAX_COPIES {
             flow.copies.pop_front();
         }
@@ -190,7 +200,7 @@ impl Connection {
                 self.put_part(part, &mut out, &mut content);
             }
             if content.is_empty() {
-                self.flows[class].extra.bytes += c.size as f64;
+                self.flows[class].extra.give(c.size as f64);
                 continue;
             }
             if i != 0 {
@@ -215,7 +225,7 @@ impl Connection {
     }
 
     /// Whether a path can take a packet with data now. Otherwise remembers when.
-    fn may_send(&mut self, class: usize, i: usize, now: Time) -> bool {
+    pub(super) fn may_send(&mut self, class: usize, i: usize, now: Time) -> bool {
         self.paths[i].wanted = true;
         if self.paths[i].blocked || !self.has_room(class, i, now) {
             return false;

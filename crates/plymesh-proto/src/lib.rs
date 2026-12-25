@@ -50,6 +50,13 @@ mod wire;
 pub use error::Error;
 pub use packet::{Forwarded, GroupTag, MAX_DATAGRAM, MAX_PACKET, RelayAddress, RelayTag, Relayed};
 
+/// Stands for the name of an extension, so that both sides can tell which ones the other has.
+/// This is the start of its SHA-256, with 62 bits.
+pub fn hash_of_name(name: &str) -> u64 {
+    let [a, b, c, d, e, f, g, h, ..] = handshake::sha256(name.as_bytes());
+    u64::from_be_bytes([a, b, c, d, e, f, g, h]) >> 2
+}
+
 /// Monotonic time since an arbitrary origin chosen by the caller.
 pub type Time = std::time::Duration;
 

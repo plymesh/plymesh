@@ -272,7 +272,7 @@ impl Engine {
             while let Some(way) = d.next_way(now) {
                 match way {
                     Way::To(remote) => {
-                        let config = config(&self.key, &key.1, &self.settings);
+                        let config = config(&self.key, &key.1, &self.settings, &self.codes);
                         match config.and_then(|c| Attempt::connect(c, key.0, now)) {
                             Ok(attempt) => d.tries.push(Try { way, remote, attempt }),
                             Err(_) => d.due.push((now + GRACE, way)),
@@ -310,7 +310,7 @@ impl Engine {
     pub(super) fn on_dial_connected(&mut self, key: &Key, remote: Remote, now: Time) -> bool {
         let Some(d) = self.peers.get_mut(key).and_then(|p| p.dial.as_mut()) else { return false };
         let Some(way) = remote.addr().map(Way::Tcp) else { return false };
-        let config = config(&self.key, &key.1, &self.settings);
+        let config = config(&self.key, &key.1, &self.settings, &self.codes);
         let Ok(attempt) = config.and_then(|c| Attempt::connect(c, key.0, now)) else {
             return false;
         };
