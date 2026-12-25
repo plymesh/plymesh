@@ -3,6 +3,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -19,6 +20,9 @@ const MAX_PEERS: usize = 256;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Data {
+    /// The local addresses of the last time. Others know them.
+    #[serde(default)]
+    local: Vec<SocketAddr>,
     #[serde(default)]
     peers: Vec<SavedPeer>,
     #[serde(default)]
@@ -184,6 +188,21 @@ impl State {
         write(&self.directory.join(STATE_FILE), &serde_json::to_vec_pretty(&new)?)?;
         *data = new;
         Ok(out)
+    }
+
+    /// Where the client could be reached the last time.
+    pub fn local(&self) -> Vec<SocketAddr> {
+        self.read(|d| d.local.clone())
+    }
+
+    pub fn set_local(&self, local: &[SocketAddr]) -> io::Result<()> {
+        if self.local() == local {
+            return Ok(());
+        }
+        self.change(|d| {
+            d.local = local.to_vec();
+            Ok(())
+        })
     }
 
     pub fn peers(&self) -> Vec<SavedPeer> {

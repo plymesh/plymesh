@@ -30,5 +30,13 @@ if hits=$(grep -E "$forbidden" <<<"$tree"); then
   fail=1
 fi
 
+# Rule 4: applications on the local interface must not pull in the network code.
+tree=$(cargo tree -p plymesh-local -e normal,build --all-features --target all --prefix none)
+if hits=$(grep -E '^plymesh(-proto)? ' <<<"$tree"); then
+  echo "error: plymesh-local must not depend on:" >&2
+  sort -u <<<"$hits" >&2
+  fail=1
+fi
+
 [[ $fail -eq 0 ]] && echo "layer check passed"
 exit "$fail"

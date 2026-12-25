@@ -21,6 +21,8 @@ use crate::{lock, wire};
 const RETRY: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(60)];
 /// Datagrams that wait for an application. More are dropped.
 const MAX_WAITING: usize = 256;
+/// For reaching a relay.
+const ONLINE: Duration = Duration::from_secs(5);
 /// For a header.
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -148,6 +150,11 @@ impl Peers {
     /// How others can reach this node at the moment.
     pub fn address(&self) -> NodeAddr {
         self.endpoint.addr()
+    }
+
+    /// Waits for a relay, but not for long.
+    pub async fn online(&self) {
+        let _ = timeout(ONLINE, self.endpoint.online()).await;
     }
 
     /// The current connection to a node.

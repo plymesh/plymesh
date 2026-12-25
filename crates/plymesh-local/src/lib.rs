@@ -426,6 +426,9 @@ pub struct Stream {
     ending: Arc<Ending>,
 }
 
+#[cfg(unix)]
+const UNIX_BUFFER: usize = 128 * 1024;
+
 #[derive(Debug)]
 enum Inner {
     Tcp(TcpStream),
@@ -455,6 +458,12 @@ impl From<TcpStream> for Stream {
 #[cfg(unix)]
 impl From<UnixStream> for Stream {
     fn from(stream: UnixStream) -> Self {
+        // macOS has only 8 KiB otherwise. If this fails, it is just slower.
+        let socket = socket2::SockRef::from(&stream);
+        if socket.send_buffer_size().is_ok_and(|size| size < UNIX_BUFFER) {
+            let _ = socket.set_send_buffer_size(UNIX_BUFFER);
+            let _ = socket.set_recv_buffer_size(UNIX_BUFFER);
+        }
         Self::new(Inner::Unix(stream))
     }
 }

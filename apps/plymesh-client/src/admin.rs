@@ -76,7 +76,11 @@ impl Reply {
     }
 }
 
-pub fn run(sessions: &Sessions, command: Command) -> Reply {
+pub async fn run(sessions: &Sessions, command: Command) -> Reply {
+    if matches!(command, Command::Address) {
+        // Without its relays, the address would be of little use.
+        sessions.peers.online().await;
+    }
     execute(sessions, command).unwrap_or_else(|e| Reply::error(e.to_string()))
 }
 

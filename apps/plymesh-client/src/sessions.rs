@@ -178,7 +178,7 @@ impl Sessions {
         let Ok(Ok(Some(line))) = first else { return };
         if let Some(request) = admin::Request::parse(&line) {
             let reply = match is_same(&request.own, &self.own) {
-                true => admin::run(&self, request.command),
+                true => admin::run(&self, request.command).await,
                 false => admin::Reply::error("this is not permitted"),
             };
             let _ = write_line(&mut writer, &reply).await;

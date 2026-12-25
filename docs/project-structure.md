@@ -19,18 +19,20 @@
 |---|---|---|
 | `crates/plymesh-proto` | 协议格式、握手和会话加密 | 开发中 |
 | `crates/plymesh` | 核心 P2P 库，对外入口 | 开发中 |
+| `crates/plymesh-local` | 应用使用本机 `plymesh-client` 的接口，不依赖 `plymesh` | 开发中 |
 | `crates/plymesh-netstack` | 用户态网络栈、子网路由 | 未创建 |
 | `crates/plymesh-ffi` | 其他语言的绑定 | 未创建 |
 | `apps/plymesh-relay` | 自建中继服务端 | 开发中 |
-| `apps/plymesh-vpn` | 开箱即用的组网客户端 | 未创建 |
+| `apps/plymesh-client` | 开箱即用的客户端：一台机器上的应用共用的节点、端口转发和文件传输。以后的组网功能也在这里 | 开发中 |
 
 ## 依赖规则
 
 1. `apps/` 可以依赖 `crates/`，反过来不行。
 2. `plymesh` 不能依赖虚拟网卡、`plymesh-netstack` 或 `plymesh-ffi`，必须能在普通权限的进程里运行。
 3. `plymesh-proto` 位于最底层，不依赖其他 Plymesh 模块。
+4. `plymesh-local` 不依赖其他 Plymesh 模块，使用它的应用因此不包含网络和加密代码。
 
-前两条由 `scripts/check-layers.sh` 在 CI 中检查（需要 `jq`）。第 2 条按已知包名检查，引入新的虚拟网卡库时要同步更新脚本。
+除第 3 条外由 `scripts/check-layers.sh` 在 CI 中检查（需要 `jq`）。第 2 条按已知包名检查，引入新的虚拟网卡库时要同步更新脚本。
 
 ## 命名
 

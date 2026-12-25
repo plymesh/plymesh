@@ -474,6 +474,36 @@ async fn services_are_reachable_through_a_local_port() {
     ask(addr, b"").await.unwrap_err();
 }
 
+/// Without a relay, others only have the address of the last time.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_find_each_other_after_a_restart() {
+    let (mut a, mut b) = pair(Local::Usual).await;
+    let port = |address: &str| address.rsplit_once(':').unwrap().1.to_owned();
+    let before = port(&b.address());
+    tokio::join!(a.client.take().unwrap().stop(), b.client.take().unwrap().stop());
+    tokio::join!(a.start(), b.start());
+    assert_eq!(port(&b.address()), before);
+    let wait = async {
+        while a.ask(Command::Status).await.peers[0].route.is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(PATIENCE, wait).await.unwrap();
+
+    // Someone else has taken the port.
+    b.client.take().unwrap().stop().await;
+    let local: std::net::SocketAddr = ([0, 0, 0, 0], before.parse().unwrap()).into();
+    let _other = std::net::UdpSocket::bind(local);
+    b.start().await;
+    timeout(PATIENCE, async {
+        while a.ask(Command::Status).await.peers[0].route.is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn receive(c: &Computer, dir: &Path) -> mpsc::UnboundedReceiver<std::io::Result<Received>> {
     let (sender, files) = mpsc::unbounded_channel();
     let show = move |f| drop(sender.send(f));

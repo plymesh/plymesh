@@ -17,6 +17,8 @@ pub struct Config {
     relay: Vec<Relay>,
     /// All data goes through relays, so that others do not learn the address of this node.
     relay_only: bool,
+    /// For UDP. Otherwise, it is the one of the last time, as long as nobody else has it.
+    pub port: Option<u16>,
     /// Where to accept direct connections over TCP.
     listen_tcp: Vec<SocketAddr>,
     /// For reaching relays. `env` takes it from the environment.
@@ -27,7 +29,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let (relay, listen_tcp) = (Vec::new(), Vec::new());
-        Self { relay, relay_only: false, listen_tcp, proxy: None, log: "info".into() }
+        Self { relay, relay_only: false, port: None, listen_tcp, proxy: None, log: "info".into() }
     }
 }
 

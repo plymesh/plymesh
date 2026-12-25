@@ -2,12 +2,12 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use plymesh::{Endpoint, NodeAddr};
+use plymesh::{Endpoint, NodeAddr, NodeId};
 use plymesh_local::{ENTRY_FILE, Entry, Stream};
 use tokio::net::TcpListener;
 #[cfg(unix)]
@@ -81,6 +81,41 @@ impl Listener {
     }
 }
 
+/// Uses the same ports as the last time if possible, because other nodes may know nothing else
+/// about this one.
+fn start_endpoint(
+    state: &State,
+    config: &Config,
+    filter: impl Fn(&NodeId) -> bool + Clone + Send + Sync + 'static,
+) -> io::Result<Endpoint> {
+    let start = |local: &[SocketAddr]| {
+        let filter = filter.clone();
+        let builder = config
+            .builder(state.directory())?
+            .key(state.key()?)
+            .protocol(PROTOCOL)
+            .filter(move |node, _| filter(node));
+        local.iter().fold(builder, |b, addr| b.bind(*addr)).start()
+    };
+    if let Some(port) = config.port {
+        let both = [(Ipv4Addr::UNSPECIFIED, port).into(), (Ipv6Addr::UNSPECIFIED, port).into()];
+        // The system may not have IPv6.
+        return start(&both)
+            .or_else(|_| start(&both[..1]))
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot use the UDP port {port}: {e}")));
+    }
+    let last = state.local();
+    let endpoint = match start(&last) {
+        Err(error) if !last.is_empty() => {
+            info!(%error, "using another port than the last time");
+            start(&[])?
+        }
+        result => result?,
+    };
+    state.set_local(endpoint.local_addrs())?;
+    Ok(endpoint)
+}
+
 /// A node, which applications of this computer can use. Dropping it is like a crash.
 pub struct Client {
     state: Arc<State>,
@@ -95,12 +130,7 @@ impl Client {
         let state = Arc::new(State::open(directory)?);
         let known = Arc::new(RwLock::new(HashSet::new()));
         let filter = known.clone();
-        let endpoint = config
-            .builder(directory)?
-            .key(state.key()?)
-            .protocol(PROTOCOL)
-            .filter(move |node, _| is_known(&filter, node))
-            .start()?;
+        let endpoint = start_endpoint(&state, config, move |node| is_known(&filter, node))?;
         let node = endpoint.node_id();
         info!(%node, "started");
 
