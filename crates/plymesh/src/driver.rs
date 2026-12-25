@@ -932,6 +932,23 @@ mod tests {
         driver
     }
 
+    /// Run it on two computers at the same time, with `LOCAL` and `TO` as the addresses with
+    /// ports of this and the other one. Neither of them accepts connections.
+    #[tokio::test]
+    #[ignore = "needs two computers"]
+    async fn computers_connect_to_each_other_at_the_same_time() {
+        let addr = |name| std::env::var(name).unwrap().parse::<SocketAddr>().unwrap();
+        let (local, to) = (addr("LOCAL"), addr("TO"));
+        let started = Instant::now();
+        let mut stream = timeout(PUNCH_TIME, punch(local, to)).await.unwrap();
+        println!("after {:?}", started.elapsed());
+        assert_eq!((stream.local_addr().unwrap(), stream.peer_addr().unwrap()), (local, to));
+        stream.write_all(b"hello").await.unwrap();
+        let mut answer = [0; 5];
+        stream.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"hello");
+    }
+
     /// Interfaces that can be used on every computer, and the real default one, if any.
     fn fake_interfaces() -> Vec<Interface> {
         let real = interfaces().unwrap().into_iter();

@@ -223,12 +223,12 @@ async fn other_programs_can_pass_on_connections() {
     let mut relay = Relay::start(&dir, &format!("{more}{unix}"));
     let text = b"PROXY TCP4 192.0.2.7 192.0.2.1 40000 443\r\n";
     let binary = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c\xc0\0\x02\x08\xc0\0\x02\x01\x9c\x40\x01\xbb";
-    let mut ways = vec![
+    let ways = [
         (Allowed::Tcp, Way::Front(relay.fronts[0], text)),
         (Allowed::Tls, Way::Front(relay.fronts[0], binary)),
+        #[cfg(unix)]
+        (Allowed::Tcp, Way::Unix(dir.0.join("front.sock"), binary)),
     ];
-    #[cfg(unix)]
-    ways.push((Allowed::Tcp, Way::Unix(dir.0.join("front.sock"), binary)));
     let addr = relay.fronts[0];
     for (allowed, way) in ways {
         let network = Network::with(&relay, allowed, way).await;
