@@ -51,6 +51,7 @@ impl Settings {
         let of_group = match group {
             Group::Access => token.and_then(|t| self.tokens.get(t).copied().flatten()),
             Group::Network(id) => self.networks.get(id).and_then(|n| n.node_rate),
+            Group::Named(_) => None,
         };
         match (of_node, of_group) {
             (None, Some(rate)) => Limit { rate, is_shared: false },

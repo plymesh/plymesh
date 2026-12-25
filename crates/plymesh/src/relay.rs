@@ -55,6 +55,10 @@ const LOOKUP_AGAIN: Duration = Duration::from_secs(1);
 const MAX_LOOKUP_PAUSE: Duration = Duration::from_secs(60);
 /// After the relay refused one registration, for example because it was full.
 const REGISTER_AGAIN: Duration = Duration::from_secs(30);
+/// Before trying a credential again that has expired, which only helps if that was a mistake.
+const EXPIRED_AGAIN: Duration = Duration::from_secs(600);
+/// The relay may have to ask someone else before it answers.
+const MAX_CREDENTIAL_RESEND: Duration = Duration::from_secs(2);
 /// The relay forgets nodes it does not hear from for a minute.
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// While waiting for the answer.
@@ -124,6 +128,24 @@ struct Registration {
     due: Option<Time>,
     address: Option<RelayAddress>,
     refused: Option<Refusal>,
+    /// How often the request was sent.
+    tries: u32,
+}
+
+impl Registration {
+    fn new(access: Access) -> Self {
+        Self { access, request: 0, due: None, address: None, refused: None, tries: 0 }
+    }
+
+    /// The relay remembers its answer to a request, so each needs its own number.
+    fn restart(&mut self, next_request: &mut u32, due: Time) {
+        *next_request += 1;
+        (self.request, self.due, self.tries) = (*next_request, Some(due), 0);
+    }
+
+    fn is_expired(&self) -> bool {
+        self.refused == Some(Refusal::CredentialExpired)
+    }
 }
 
 /// A way to the relay over UDP that is not in use, because the session uses another network
@@ -166,6 +188,8 @@ struct Online {
     extras: Vec<Extra>,
     /// The relay supports that.
     knows_ways: bool,
+    /// The same for credentials.
+    knows_credentials: bool,
     /// The session has moved to another way, and the relay did not confirm it yet.
     moving: bool,
     /// A TCP connection that is no longer in use. The relay closes it when everything it
@@ -290,20 +314,13 @@ impl Relay {
         proxied: usize,
         now: Time,
     ) -> Result<Self, Error> {
-        let registrations = access.into_iter().map(|access| Registration {
-            access,
-            request: 0,
-            due: None,
-            address: None,
-            refused: None,
-        });
         Ok(Self {
             node,
             config: Config::new(key, Purpose::Relay, control::RELAY_PROTOCOL)?
                 .with_params(&[feature::LIMITS])?,
             nics,
             scouts: true,
-            registrations: registrations.collect(),
+            registrations: access.into_iter().map(Registration::new).collect(),
             state: State::Waiting { until: now },
             attempts: Vec::new(),
             wanted: Vec::new(),
@@ -368,6 +385,39 @@ impl Relay {
             return None;
         }
         self.registrations.iter().find_map(|r| r.refused)
+    }
+
+    /// Whether the relay wants a new credential.
+    pub fn is_expired(&self) -> bool {
+        self.registrations.iter().any(Registration::is_expired)
+    }
+
+    /// Replaces the reasons why this node may use the relay. The addresses stay if possible.
+    pub fn set_access(&mut self, access: Vec<Access>, now: Time) {
+        let mut old = std::mem::take(&mut self.registrations);
+        let mut take = |fits: &dyn Fn(&Registration) -> bool| {
+            old.iter().position(fits).map(|i| old.swap_remove(i))
+        };
+        let same: Vec<_> = access.iter().map(|a| take(&|r| r.access == *a)).collect();
+        for (access, same) in access.into_iter().zip(same) {
+            let kind = std::mem::discriminant(&access);
+            self.registrations.push(same.unwrap_or_else(|| {
+                let mut r = take(&|r| std::mem::discriminant(&r.access) == kind)
+                    .unwrap_or_else(|| Registration::new(access.clone()));
+                (r.access, r.refused) = (access, None);
+                r.restart(&mut self.next_request, now);
+                r
+            }));
+        }
+        let own: Vec<_> = self.registrations.iter().filter_map(|r| r.address).collect();
+        match &mut self.state {
+            State::Online(o) => {
+                o.lookups.retain(|_, l| own.contains(&l.from));
+                self.on_registrations_changed(now);
+            }
+            State::Waiting { until } if *until != Time::MAX => *until = now,
+            _ => {}
+        }
     }
 
     pub fn has_address(&self, address: RelayAddress) -> bool {
@@ -585,7 +635,11 @@ impl Relay {
         self.retry_at(now + backoff);
     }
 
-    fn retry_at(&mut self, until: Time) {
+    fn retry_at(&mut self, mut until: Time) {
+        if !self.registrations.is_empty() && self.registrations.iter().all(Registration::is_expired)
+        {
+            until = until.saturating_add(EXPIRED_AGAIN);
+        }
         let attempts = std::mem::take(&mut self.attempts).into_iter().map(|(r, _)| r);
         self.unused.extend(attempts.filter(|r| matches!(r, Remote::Stream { .. })));
         if let State::Online(o) = std::mem::replace(&mut self.state, State::Waiting { until }) {
@@ -598,14 +652,15 @@ impl Relay {
     }
 
     fn on_connected(&mut self, remote: Remote, e: Established, now: Time) {
-        let (mut session, knows_ways) = (e.session, e.params.contains(&feature::WAYS));
+        let mut session = e.session;
+        let knows = |feature| e.params.contains(&feature);
         let Ok(path) = session.open_path() else { return self.fail(now) };
         self.attempts.retain(|(r, _)| *r != remote);
         let others = std::mem::take(&mut self.attempts).into_iter().map(|(r, _)| r);
         self.unused.extend(others.filter(|r| matches!(r, Remote::Stream { .. })));
         for r in &mut self.registrations {
-            self.next_request += 1;
-            (r.request, r.due, r.refused) = (self.next_request, Some(now), None);
+            r.restart(&mut self.next_request, now);
+            r.refused = None;
         }
         self.without_udp = !remote.is_udp();
         let next_ping = if remote.is_udp() { now } else { now + self.udp_pause };
@@ -624,7 +679,8 @@ impl Relay {
             addr,
             others: others.collect(),
             extras: Vec::new(),
-            knows_ways,
+            knows_ways: knows(feature::WAYS),
+            knows_credentials: knows(feature::CREDENTIALS),
             moving: false,
             leaving: None,
             since: now,
@@ -814,19 +870,19 @@ impl Relay {
             FromRelay::Refused { request, reason } => {
                 o.lookups.remove(&request);
                 if let Some(r) = self.registrations.iter_mut().find(|r| r.request == request) {
-                    // The relay remembers its answer to this request.
-                    self.next_request += 1;
-                    r.request = self.next_request;
-                    (r.refused, r.due) = (Some(reason), Some(now + REGISTER_AGAIN));
+                    r.restart(&mut self.next_request, now + REGISTER_AGAIN);
+                    r.refused = Some(reason);
+                    if r.is_expired() {
+                        r.due = None;
+                    }
                     self.changes.push_back(Change::Refused);
                 }
             }
             FromRelay::Removed { address, reason } => {
                 o.lookups.retain(|_, l| l.from != address);
                 for r in self.registrations.iter_mut().filter(|r| r.address == Some(address)) {
-                    self.next_request += 1;
-                    (r.request, r.address) = (self.next_request, None);
-                    (r.refused, r.due) = (Some(reason), Some(now));
+                    r.restart(&mut self.next_request, now);
+                    (r.address, r.refused) = (None, Some(reason));
                     self.changes.push_back(Change::Refused);
                 }
                 self.on_registrations_changed(now);
@@ -992,6 +1048,7 @@ impl Relay {
         let mut messages = Vec::new();
         for r in self.registrations.iter_mut().filter(|r| r.due.is_some_and(|at| now >= at)) {
             r.due = Some(now + RESEND);
+            r.tries += 1;
             let request = r.request;
             match &r.access {
                 Access::Listed => {
@@ -1003,6 +1060,16 @@ impl Relay {
                 }
                 Access::Certificate(c) => {
                     messages.extend(split(request, Document::Certificate, c).unwrap_or_default());
+                }
+                Access::Credential(c) if o.knows_credentials => {
+                    let pause = RESEND * (1 << (r.tries - 1).min(4));
+                    r.due = Some(now + pause.min(MAX_CREDENTIAL_RESEND));
+                    let parts = split(request, Document::Credential, c.as_bytes());
+                    messages.extend(parts.unwrap_or_default());
+                }
+                Access::Credential(_) => {
+                    (r.refused, r.due) = (Some(Refusal::NotAllowed), None);
+                    self.changes.push_back(Change::Refused);
                 }
             }
         }

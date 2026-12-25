@@ -1,5 +1,7 @@
 //! The logic of the relay with simulated nodes, including hostile ones.
 
+#[path = "core/callback.rs"]
+mod callback;
 mod common;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -37,6 +39,7 @@ fn settings() -> Settings {
         node_rate: 0,
         total_rate: 0,
         sessions: 100,
+        callback: None,
         peers: Vec::new(),
         mesh: None,
         controller: None,

@@ -43,7 +43,7 @@ pub const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 /// strangers cannot keep others out.
 const MAX_UNREGISTERED: usize = 512;
 const MAX_REGISTRATIONS_PER_NODE: usize = 16;
-/// Parts of a certificate, the only thing strangers may upload.
+/// Parts of a certificate or a credential, the only things strangers may upload.
 const MAX_CERTIFICATE_PARTS: u8 = 8;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// At most one address check per session in this time.
@@ -51,6 +51,7 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Answers kept for repeated requests.
 const MAX_ANSWERS: usize = 8;
 
+mod callback;
 mod controller;
 mod link;
 mod mesh;
@@ -59,6 +60,10 @@ mod routes;
 mod searches;
 mod ways;
 
+use callback::Callback;
+pub use callback::{
+    Answer, CallbackSettings, Event as AccessEvent, Question, Unavailable, VALID, is_group_name,
+};
 pub use controller::{Controller, ControllerSettings, LinkState, MeshLink, MeshRelay};
 use mesh::Mesh;
 pub use mesh::{MeshSettings, Transit};
@@ -91,6 +96,8 @@ pub struct Settings {
     /// Limits for all nodes admitted by the three settings above.
     pub access: GroupLimits,
     pub networks: HashMap<NetworkId, GroupLimits>,
+    /// If a service decides about nodes that come with a credential.
+    pub callback: Option<CallbackSettings>,
     /// Bytes per second that each node may send, or zero for no limit.
     pub node_rate: u64,
     /// Bytes per second that the relay passes on, or zero for no limit.
@@ -179,6 +186,8 @@ pub struct Usage {
 }
 
 struct GroupState {
+    /// If a service has made it up.
+    name: Option<String>,
     limits: GroupLimits,
     bucket: Bucket,
     usage: Usage,
@@ -189,14 +198,39 @@ struct GroupState {
     signed: Vec<u8>,
 }
 
+impl GroupState {
+    fn new(limits: GroupLimits, name: Option<String>, now: Time) -> Self {
+        Self {
+            name,
+            limits,
+            bucket: Bucket::bytes(limits.rate, now),
+            usage: Usage::default(),
+            members: HashSet::new(),
+            revoked: None,
+            signed: Vec::new(),
+        }
+    }
+}
+
+/// Why a node may be in a group, and until when.
+enum Proof {
+    /// The configuration allows it.
+    Settings,
+    /// Serial number and expiry.
+    Certificate(u64, UnixTime),
+    /// A service has approved it for the group with this name.
+    Approved(Option<String>),
+}
+
 /// One node in one group.
 struct Registration {
     client: u64,
     node: NodeId,
     group: Group,
-    /// Serial number and expiry of the certificate.
-    certificate: Option<(u64, UnixTime)>,
+    proof: Proof,
     limit: Limit,
+    /// Bytes that were passed on.
+    sent: u64,
 }
 
 /// A new network address that a node seems to have.
@@ -252,6 +286,7 @@ pub struct Core {
     misdirected: u64,
     groups: HashMap<Group, GroupState>,
     quotas: Quotas,
+    callback: Callback,
     tag: RelayTag,
     /// Ordered, so that tests can be repeated.
     peers: BTreeMap<RelayTag, Peer>,
@@ -276,8 +311,10 @@ impl Core {
         limits: Limits,
         now: Time,
     ) -> Result<Self, Error> {
-        let config = Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL)?
-            .with_params(&[feature::WAYS])?;
+        let credentials = settings.callback.as_ref().map(|_| feature::CREDENTIALS);
+        let features: Vec<_> = [feature::WAYS].into_iter().chain(credentials).collect();
+        let config =
+            Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL)?.with_params(&features)?;
         let mut secret = [0; 32];
         fill(&mut secret)?;
         let own = key.node_id();
@@ -294,22 +331,14 @@ impl Core {
             Decision::Accept(Standing::Idle)
         });
         let networks = settings.networks.iter().map(|(id, l)| (Group::Network(*id), *l));
-        let groups = networks.chain([(Group::Access, settings.access)]).map(|(group, limits)| {
-            let bucket = Bucket::bytes(limits.rate, now);
-            let state = GroupState {
-                limits,
-                bucket,
-                usage: Usage::default(),
-                members: HashSet::new(),
-                revoked: None,
-                signed: Vec::new(),
-            };
-            (group, state)
-        });
+        let groups = networks
+            .chain([(Group::Access, settings.access)])
+            .map(|(group, limits)| (group, GroupState::new(limits, None, now)));
         let mut core = Self {
             key,
             groups: groups.collect(),
             quotas: Quotas::new(settings.total_rate, now),
+            callback: Callback::default(),
             mesh: Mesh::new(settings.controller.as_ref(), now),
             settings,
             listener: Listener::new(config, limits, accept)?,
@@ -376,6 +405,11 @@ impl Core {
         all.map(|(group, g)| (*group, g.limits, g.members.len(), g.usage)).collect()
     }
 
+    /// The name that a service has given to a group.
+    pub fn name_of(&self, group: &Group) -> Option<&str> {
+        self.groups.get(group)?.name.as_deref()
+    }
+
     /// Packets for other nodes that came from strangers, or were for someone who is not there.
     pub fn misdirected(&self) -> u64 {
         self.misdirected
@@ -408,7 +442,7 @@ impl Core {
             self.misdirected += 1;
             return;
         };
-        let Some(source) = self.registrations.get(&source) else { return };
+        let Some(source) = self.registrations.get_mut(&source) else { return };
         let Some(group) = self.groups.get_mut(&source.group) else { return };
         let peer = match &end {
             End::Node(_) => None,
@@ -428,6 +462,7 @@ impl Core {
             return group.usage.over_limit[reached as usize].add(len);
         }
         group.usage.forwarded.add(len);
+        source.sent += len as u64;
         if let Some(sent) = sent {
             sent.add(len);
         }
@@ -553,7 +588,7 @@ impl Core {
                     let answer = match is_known || s.public {
                         true => {
                             let limit = s.limit_of(&c.node, &Group::Access, token.as_ref());
-                            self.register(id, request, (Group::Access, limit), None, now)
+                            self.register(id, request, (Group::Access, limit), Proof::Settings, now)
                         }
                         false => refused(request, Refusal::NotAllowed),
                     };
@@ -579,7 +614,7 @@ impl Core {
                 }
                 let Some(c) = self.clients.get_mut(&id) else { return };
                 if document == Document::RevocationList && c.registered.is_empty()
-                    || document == Document::Certificate && count > MAX_CERTIFICATE_PARTS
+                    || document != Document::RevocationList && count > MAX_CERTIFICATE_PARTS
                 {
                     let answer = refused(request, Refusal::NotAllowed);
                     return self.answer(id, request, answer, now);
@@ -593,6 +628,10 @@ impl Core {
                 let answer = match document {
                     Document::Certificate => self.on_certificate(id, request, &signed, now, unix),
                     Document::RevocationList => self.on_revocation(id, request, signed, now),
+                    Document::Credential => match self.on_credential(id, request, signed, now) {
+                        Some(answer) => answer,
+                        None => return,
+                    },
                 };
                 self.answer(id, request, answer, now);
             }
@@ -614,7 +653,7 @@ impl Core {
         };
         match Member::verify(certificate, &network, &c.node, group.revoked.as_ref(), unix) {
             Ok(m) => {
-                let certificate = Some((m.serial, m.expires()));
+                let certificate = Proof::Certificate(m.serial, m.expires());
                 let group = Group::Network(network);
                 let limit = self.settings.limit_of(&c.node, &group, None);
                 self.register(id, request, (group, limit), certificate, now)
@@ -664,7 +703,7 @@ impl Core {
             .iter()
             .filter(|a| {
                 self.registrations.get(a).is_some_and(|r| {
-                    r.certificate.is_some_and(|(serial, _)| list.covers(&r.node, serial))
+                    matches!(r.proof, Proof::Certificate(serial, _) if list.covers(&r.node, serial))
                 })
             })
             .copied()
@@ -682,7 +721,7 @@ impl Core {
         id: u64,
         request: u32,
         (group, limit): (Group, Limit),
-        certificate: Option<(u64, UnixTime)>,
+        proof: Proof,
         now: Time,
     ) -> FromRelay {
         let busy = refused(request, Refusal::Busy);
@@ -723,7 +762,8 @@ impl Core {
         let observed = observed(&c.remote);
         let shown = c.knows_limits.then_some(limit);
         self.quotas.set(node, group, limit, now);
-        let new = Registration { client: id, node, group, certificate, limit };
+        let sent = self.registrations.get(&address).map_or(0, |r| r.sent);
+        let new = Registration { client: id, node, group, proof, limit, sent };
         self.registrations.insert(address, new);
         let mut revocations = 0;
         if let Some(g) = self.groups.get_mut(&group) {
@@ -739,6 +779,9 @@ impl Core {
         self.detach_address(client, address);
         let Some(r) = self.registrations.remove(&address) else { return };
         info!(node = %r.node, group = %r.group, ?reason, "unregistered");
+        if let Proof::Approved(name) = r.proof {
+            self.callback.on_leave(r.node, name, r.sent);
+        }
         if let Some(g) = self.groups.get_mut(&r.group) {
             g.members.remove(&address);
         }
@@ -902,7 +945,7 @@ impl Core {
         let expired = self
             .registrations
             .iter()
-            .filter(|(_, r)| r.certificate.is_some_and(|(_, expires)| unix >= expires));
+            .filter(|(_, r)| matches!(r.proof, Proof::Certificate(_, end) if unix >= end));
         for address in expired.map(|(a, _)| *a).collect::<Vec<_>>() {
             self.unregister(address, Some(Refusal::NotValidNow), now);
         }
@@ -918,6 +961,7 @@ impl Core {
             self.detach_silent(id, now);
         }
         self.sweep_searches(now);
+        self.sweep_callback(now, unix);
         let registered: HashSet<_> = self.registrations.values().map(|r| r.node).collect();
         self.quotas.sweep(|node| registered.contains(node), now);
     }

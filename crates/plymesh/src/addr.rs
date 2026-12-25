@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
 
-use plymesh_proto::control::MAX_TOKEN;
+use plymesh_proto::control::{MAX_CREDENTIAL, MAX_TOKEN};
 use plymesh_proto::identity::NodeId;
 
 /// A relay. The text form is `<node ID>@<host>:<port>`, with further addresses
@@ -153,6 +153,10 @@ pub enum Access {
     /// A certificate from the administrator of a network that the relay serves. The
     /// relay connects this node only with others of that network.
     Certificate(Vec<u8>),
+    /// Something that a service of the relay's operator understands, for example a token from
+    /// a login. There can be one for each relay. It can expire, see
+    /// [`credential_expired`](crate::Endpoint::credential_expired).
+    Credential(String),
 }
 
 impl fmt::Debug for Access {
@@ -161,16 +165,24 @@ impl fmt::Debug for Access {
             Access::Listed => "Listed",
             Access::Token(_) => "Token(..)",
             Access::Certificate(_) => "Certificate(..)",
+            Access::Credential(_) => "Credential(..)",
         })
     }
 }
 
 impl Access {
-    pub(crate) fn is_valid(&self) -> bool {
+    pub(crate) fn are_valid(all: &[Self]) -> bool {
+        // The service decides about the node, so two answers would contradict each other.
+        let credentials = all.iter().filter(|a| matches!(a, Access::Credential(_))).count();
+        credentials <= 1 && all.iter().all(Self::is_valid)
+    }
+
+    fn is_valid(&self) -> bool {
         match self {
             Access::Listed => true,
             Access::Token(t) => t.len() <= MAX_TOKEN,
             Access::Certificate(c) => !c.is_empty() && c.len() <= 9000,
+            Access::Credential(c) => !c.is_empty() && c.len() <= MAX_CREDENTIAL,
         }
     }
 }

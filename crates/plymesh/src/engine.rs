@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
@@ -362,7 +363,7 @@ impl Engine {
             home.used = true;
             return Ok(*i);
         }
-        if !access.iter().all(Access::is_valid) {
+        if !Access::are_valid(&access) {
             return Err(Error::TooLarge);
         }
         let proxied = if self.proxy.is_some() { addr.hosts.len() } else { 0 };
@@ -395,6 +396,28 @@ impl Engine {
         let mut own = self.relays.values().filter(|h| h.own);
         let first = own.next()?.relay.refusal()?;
         own.all(|h| h.relay.refusal().is_some()).then_some(first)
+    }
+
+    /// A relay that wants a new credential.
+    pub fn expired(&self) -> Option<RelayAddr> {
+        let mut own = self.relays.values().filter(|h| h.own);
+        own.find(|h| h.relay.is_expired()).map(|h| h.addr.clone())
+    }
+
+    pub fn set_access(&mut self, relay: &NodeId, access: Vec<Access>, now: Time) -> io::Result<()> {
+        if access.is_empty() || !Access::are_valid(&access) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no access, one too long, or several credentials",
+            ));
+        }
+        let mut own = self.relays.values_mut().filter(|h| h.own && h.addr.node == *relay);
+        let home = own.find(|h| !h.relay.is_closed());
+        let home = home.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "the endpoint does not have this relay")
+        })?;
+        home.relay.set_access(access, now);
+        Ok(())
     }
 
     /// Calls the waker when a relay is connected, disconnected or refuses access.

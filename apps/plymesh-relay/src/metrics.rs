@@ -1,6 +1,6 @@
 //! Tells monitoring programs how much the relay is used, in the text format of Prometheus.
 //!
-//! Neither nodes nor their addresses are mentioned, only networks.
+//! Neither nodes nor their addresses are mentioned, only networks and groups.
 
 use std::fmt::{Display, Write};
 use std::sync::Arc;
@@ -39,8 +39,10 @@ impl Page {
     }
 
     fn value(&mut self, name: &str, labels: &[(&str, &dyn Display)], value: impl Display) {
-        // Nothing in here needs to be escaped.
-        let labels: Vec<_> = labels.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
+        // Names from a service can have any characters except for control characters.
+        let escape = |v: &dyn Display| v.to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        let labels: Vec<_> =
+            labels.iter().map(|(k, v)| format!("{k}=\"{}\"", escape(*v))).collect();
         let labels = if labels.is_empty() { String::new() } else { labels.join(",") };
         let (open, close) = if labels.is_empty() { ("", "") } else { ("{", "}") };
         let _ = writeln!(self.0, "plymesh_relay_{name}{open}{labels}{close} {value}");
@@ -79,8 +81,13 @@ pub fn render(core: &Core, transport: &Transport, now: Time) -> String {
         p.value("congested_packets_total", &[("transport", name)], count);
     }
 
-    let mut groups = core.usage();
-    groups.sort_by_key(|(group, ..)| group.to_string());
+    let name = |group| match core.name_of(&group) {
+        Some(name) => format!("callback/{name}"),
+        None => group.to_string(),
+    };
+    let groups = core.usage().into_iter().map(|(g, limits, n, usage)| (name(g), limits, n, usage));
+    let mut groups: Vec<_> = groups.collect();
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
     p.describe("nodes", "gauge", "Registered nodes.");
     for (group, _, nodes, _) in &groups {
         p.value("nodes", &[("group", group)], nodes);

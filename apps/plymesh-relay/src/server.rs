@@ -17,10 +17,11 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet, spawn_blocking};
 use tokio::time::{interval, sleep, sleep_until, timeout};
 use tracing::{debug, error, info, warn};
 
+use crate::callback::{Answers, Asker};
 use crate::config::{Config, default_listen};
 use crate::core::{Core, Target, Task, UnixTime};
 use crate::metrics::{self, Transport};
@@ -74,6 +75,11 @@ pub struct Server {
     opener: Opener,
     /// One for each connection, which may live a little longer.
     streams: JoinSet<()>,
+    /// The service that decides about nodes.
+    asker: Option<Asker>,
+    answers: Option<Answers>,
+    /// Writes to the disk without blocking everything else.
+    saving: Option<JoinHandle<()>>,
     input: mpsc::Sender<Input>,
     inputs: mpsc::Receiver<Input>,
     metrics: Option<TcpListener>,
@@ -128,7 +134,7 @@ fn listen_for_metrics(addr: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::from_std(listener)
 }
 
-fn unix_time() -> UnixTime {
+pub(crate) fn unix_time() -> UnixTime {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
@@ -144,6 +150,7 @@ impl Server {
             && settings.nodes.is_empty()
             && settings.tokens.is_empty()
             && settings.networks.is_empty()
+            && settings.callback.is_none()
         {
             warn!("the configuration allows no node to use this relay");
         }
@@ -151,6 +158,9 @@ impl Server {
         let mut core =
             Core::new(key, settings, Limits::default(), Time::ZERO).map_err(io::Error::other)?;
         state.restore(&mut core)?;
+
+        let asker = config.callback.as_ref().map(|c| Asker::new(c, node)).transpose()?;
+        let (asker, answers) = asker.unzip();
 
         let named = |a: &SocketAddr, e: io::Error| {
             let hint = match e.kind() {
@@ -195,6 +205,9 @@ impl Server {
             next_connection: 0,
             opener: Opener::new(config.tls.as_ref())?,
             streams: JoinSet::new(),
+            asker,
+            answers,
+            saving: None,
             input,
             inputs,
             metrics: metrics.transpose()?,
@@ -226,6 +239,7 @@ impl Server {
         if let Some(listener) = self.metrics.take() {
             accepting.spawn(metrics::serve(listener, questions));
         }
+        let mut answers = self.answers.take();
         let mut cleanup = interval(Duration::from_secs(1));
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
@@ -248,7 +262,13 @@ impl Server {
                     let transport = Transport { connections, congested: self.congested };
                     let _ = question.send(metrics::render(&self.core, &transport, self.now()));
                 }
-                _ = cleanup.tick() => self.close_unused(),
+                Some((id, answer)) = next(&mut answers) => {
+                    self.core.on_answer(id, answer, self.now(), unix_time());
+                }
+                _ = cleanup.tick() => {
+                    self.close_unused();
+                    self.save_approvals();
+                }
                 () = sleep_until(wakeup) => {}
             }
         }
@@ -259,6 +279,13 @@ impl Server {
         self.connections.clear();
         // Nobody listens any more, and no connection should wait for that.
         self.inputs.close();
+        if let Some(saving) = self.saving.take() {
+            let _ = saving.await;
+        }
+        self.save_approvals();
+        if let Some(saving) = self.saving.take() {
+            let _ = saving.await;
+        }
         let finish = async { while self.streams.join_next().await.is_some() {} };
         let _ = timeout(LINGER, finish).await;
     }
@@ -398,8 +425,27 @@ impl Server {
         }
     }
 
+    /// Not more often than the disk can write them.
+    fn save_approvals(&mut self) {
+        if self.saving.as_ref().is_some_and(|s| !s.is_finished()) {
+            return;
+        }
+        let Some(approvals) = self.core.take_approvals() else { return };
+        let state = self.state.clone();
+        self.saving = Some(spawn_blocking(move || {
+            if let Err(error) = state.save_approvals(&approvals) {
+                error!(%error, "could not save the approved nodes");
+            }
+        }));
+    }
+
     fn send_all(&mut self) {
         let now = self.now();
+        while let Some(question) = self.core.next_question() {
+            if let Some(asker) = &self.asker {
+                asker.ask(question, unix_time());
+            }
+        }
         self.send_packets(now);
         let mut has_tasks = false;
         while let Some(task) = self.core.next_task() {
@@ -442,6 +488,13 @@ impl Server {
                 error!(network = %list.network, %error, "could not save the revocation list");
             }
         }
+    }
+}
+
+async fn next<T>(channel: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match channel {
+        Some(c) => c.recv().await,
+        None => std::future::pending().await,
     }
 }
 

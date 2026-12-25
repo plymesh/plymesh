@@ -94,6 +94,7 @@ pub fn settings(networks: &[&NetworkKey]) -> Settings {
         node_rate: 0,
         total_rate: 0,
         sessions: 100,
+        callback: None,
         peers: Vec::new(),
         mesh: None,
         controller: None,

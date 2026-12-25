@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "examples/*"]
+# Not in Rust.
+exclude = ["examples/access-oidc"]
 
 [workspace.package]
 version = "0.0.0"
@@ -17,7 +19,9 @@ plymesh = { path = "crates/plymesh", version = "0.0.0" }
 plymesh-proto = { path = "crates/plymesh-proto", version = "0.0.0" }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = "1.55"
 tokio-rustls = { version = "0.26.6", default-features = false }

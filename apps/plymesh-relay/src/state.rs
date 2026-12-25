@@ -1,4 +1,5 @@
-//! Files the relay keeps: its key and the newest revocation lists, and the plan of its mesh.
+//! Files the relay keeps: its key, the newest revocation lists, the plan of its mesh, and which
+//! nodes a service has approved.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -13,7 +14,9 @@ use crate::core::{Core, NewRevocationList};
 const KEY_FILE: &str = "relay.key";
 const LISTS_DIR: &str = "revocations";
 const PLAN_FILE: &str = "mesh";
+const APPROVALS_FILE: &str = "approvals";
 
+#[derive(Clone)]
 pub struct StateDir(PathBuf);
 
 fn invalid(path: &Path, e: impl std::fmt::Display) -> io::Error {
@@ -77,6 +80,10 @@ impl StateDir {
         write(&self.0.join(PLAN_FILE), plan)
     }
 
+    pub fn save_approvals(&self, approvals: &str) -> io::Result<()> {
+        write(&self.0.join(APPROVALS_FILE), approvals.as_bytes())
+    }
+
     /// Loads the saved revocation lists. A damaged one is an error, because ignoring
     /// it would admit revoked nodes.
     pub fn restore(&self, core: &mut Core) -> io::Result<()> {
@@ -95,6 +102,18 @@ impl StateDir {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
+        }
+        if core.settings().callback.is_some() {
+            match fs::read(self.0.join(APPROVALS_FILE)) {
+                Ok(saved) => {
+                    let ignored = core.restore_approvals(&String::from_utf8_lossy(&saved));
+                    if ignored > 0 {
+                        warn!(ignored, "some of the saved approvals are damaged");
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }

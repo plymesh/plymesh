@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::{fmt, fs, io};
 
+use aws_lc_rs::hmac;
 use plymesh_proto::control::MAX_TOKEN;
 use plymesh_proto::identity::NodeId;
 use plymesh_proto::membership::NetworkId;
@@ -13,9 +15,10 @@ use plymesh_proto::mesh::{MAX_HOSTS, MAX_RELAYS};
 use serde::Deserialize;
 use toml::Value;
 
+use crate::callback::Url;
 use crate::core::{
-    ControllerSettings, Group, GroupLimits, MeshLink, MeshRelay, MeshSettings, PeerSettings,
-    Settings, hash_token,
+    CallbackSettings, ControllerSettings, Group, GroupLimits, MeshLink, MeshRelay, MeshSettings,
+    PeerSettings, Settings, hash_token,
 };
 
 /// Where metrics are served by default. Only programs on the same computer can get them.
@@ -68,6 +71,68 @@ struct Access {
     tokens: Value,
     max_nodes: usize,
     rate_mbit: u64,
+    callback: Option<AccessCallback>,
+}
+
+/// A service that decides about nodes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessCallback {
+    url: String,
+    /// Text, but the error for something else would contain the value.
+    secret: Value,
+    #[serde(default = "default_timeout")]
+    timeout_ms: u64,
+    #[serde(default = "default_grace")]
+    grace_hours: u64,
+    #[serde(default = "default_max_groups")]
+    max_groups: usize,
+    /// These are for each group.
+    #[serde(default = "default_max_nodes")]
+    max_nodes: usize,
+    #[serde(default)]
+    rate_mbit: u64,
+}
+
+fn default_timeout() -> u64 {
+    3000
+}
+
+fn default_grace() -> u64 {
+    24
+}
+
+fn default_max_groups() -> usize {
+    100
+}
+
+/// In milliseconds. Nodes that are not registered are disconnected after 10 seconds.
+const TIMEOUTS: std::ops::RangeInclusive<u64> = 100..=5000;
+const MAX_GRACE_HOURS: u64 = 30 * 24;
+const MIN_SECRET: usize = 32;
+
+impl AccessCallback {
+    fn read(self) -> Result<(Callback, CallbackSettings), String> {
+        let url = Url::parse(&self.url).map_err(|e| format!("url: {e}"))?;
+        let secret = self.secret.as_str().filter(|s| s.len() >= MIN_SECRET);
+        let Some(secret) = secret else {
+            return Err(format!("secret must be text with at least {MIN_SECRET} bytes"));
+        };
+        let secret = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        if !TIMEOUTS.contains(&self.timeout_ms) {
+            let (min, max) = (TIMEOUTS.start(), TIMEOUTS.end());
+            return Err(format!("timeout_ms can be {min} to {max}"));
+        }
+        if self.grace_hours > MAX_GRACE_HOURS {
+            return Err(format!("grace_hours can be at most {MAX_GRACE_HOURS}"));
+        }
+        let timeout = Duration::from_millis(self.timeout_ms);
+        let limits =
+            GroupLimits { nodes: self.max_nodes, rate: rate(self.rate_mbit), node_rate: None };
+        let grace = self.grace_hours * 3600;
+        let settings = CallbackSettings { grace, max_groups: self.max_groups, limits };
+        Ok((Callback { url, secret, timeout }, settings))
+    }
 }
 
 impl Default for Access {
@@ -78,6 +143,7 @@ impl Default for Access {
             tokens: Value::Array(Vec::new()),
             max_nodes: default_max_nodes(),
             rate_mbit: 0,
+            callback: None,
         }
     }
 }
@@ -301,6 +367,15 @@ impl Default for Log {
     }
 }
 
+/// How to reach the service that decides about nodes.
+#[derive(Debug, Clone)]
+pub struct Callback {
+    pub url: Url,
+    /// What signs the requests.
+    pub secret: hmac::Key,
+    pub timeout: Duration,
+}
+
 #[derive(Debug)]
 pub struct Config {
     /// `None` listens on the default port, with IPv6 only if the system has it.
@@ -309,6 +384,8 @@ pub struct Config {
     /// `None` generates a certificate, which is good enough for nodes.
     pub tls: Option<Tls>,
     pub settings: Settings,
+    /// Together with the one in `settings`.
+    pub callback: Option<Callback>,
     /// Where to serve metrics, if at all.
     pub metrics: Option<SocketAddr>,
     pub log: Log,
@@ -462,6 +539,9 @@ impl Config {
             }
             None => None,
         };
+        let callback = file.access.callback.map(AccessCallback::read).transpose();
+        let callback = callback.map_err(|e| Invalid(format!("access.callback: {e}")))?;
+        let (callback, callback_settings) = callback.unzip();
         Ok(Self {
             listen: file.listen,
             state_dir: file.state_dir,
@@ -476,6 +556,7 @@ impl Config {
                     node_rate: None,
                 },
                 networks,
+                callback: callback_settings,
                 node_rate: rate(file.limits.node_rate_mbit),
                 total_rate: rate(file.limits.total_rate_mbit),
                 sessions: file.limits.max_nodes,
@@ -483,6 +564,7 @@ impl Config {
                 mesh,
                 controller,
             },
+            callback,
             metrics: file.metrics.map(|m| m.listen),
             log: file.log,
         })
@@ -751,6 +833,52 @@ mod tests {
             let e = Config::parse(&format!("state_dir = 'x'\n{text}")).unwrap_err().to_string();
             assert!(e.contains(expected), "{text}: {e}");
         }
+    }
+
+    #[test]
+    fn reads_a_callback() {
+        let read = |more: &str| {
+            Config::parse(&format!(
+                "state_dir = 'x'\n[access]\nrate_mbit = 1\n[access.callback]\n{more}"
+            ))
+        };
+        let secret = "0123456789abcdef0123456789abcdef";
+        let usual = read(&format!("url = 'https://a.example'\nsecret = '{secret}'")).unwrap();
+        let limits = GroupLimits { nodes: 256, rate: 0, node_rate: None };
+        let expected = CallbackSettings { grace: 24 * 3600, max_groups: 100, limits };
+        assert_eq!(usual.settings.callback, Some(expected));
+        let callback = usual.callback.unwrap();
+        assert_eq!(callback.timeout, Duration::from_secs(3));
+        assert!(!format!("{callback:?}").contains(secret));
+
+        let all = read(&format!(
+            "url = 'http://localhost:9/x'
+            secret = '{secret}'
+            timeout_ms = 5000
+            grace_hours = 0
+            max_groups = 1
+            max_nodes = 2
+            rate_mbit = 8"
+        ));
+        let all = all.unwrap();
+        let limits = GroupLimits { nodes: 2, rate: 1_000_000, node_rate: None };
+        let expected = CallbackSettings { grace: 0, max_groups: 1, limits };
+        assert_eq!(all.settings.callback, Some(expected));
+        assert_eq!(all.callback.unwrap().url, Url::parse("http://localhost:9/x").unwrap());
+
+        for (url, secret, more, problem) in [
+            ("http://a.example", secret, "", "url: only a service on the same computer"),
+            ("https://a.example", "0123456789", "", "secret must be text"),
+            ("https://a.example", secret, "timeout_ms = 9000", "timeout_ms can be 100 to 5000"),
+            ("https://a.example", secret, "grace_hours = 9999", "grace_hours can be at most 720"),
+        ] {
+            let text = format!("url = '{url}'\nsecret = '{secret}'\n{more}");
+            let error = read(&text).unwrap_err().to_string();
+            assert!(error.starts_with("access.callback: "), "{error}");
+            assert!(error.contains(problem) && !error.contains(secret), "{error}");
+        }
+        let error = read("url = 'https://a.example'\nsecret = 1234567890").unwrap_err();
+        assert!(!error.to_string().contains("1234567890"), "{error}");
     }
 
     #[test]

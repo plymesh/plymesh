@@ -1,7 +1,7 @@
-# plymesh-relay 示例配置。默认不允许任何节点使用，至少启用 [access] 或 [[network]] 之一。
+# plymesh-relay 示例配置。默认不允许任何节点使用，至少启用 [access]、[access.callback] 或 [[network]] 之一。
 # 修改后需要重启。
 
-# 保存中继私钥和吊销名单的目录。相对路径以本文件所在目录为准。
+# 保存中继私钥、吊销名单等的目录。相对路径以本文件所在目录为准。
 state_dir = "/var/lib/plymesh-relay"
 
 # UDP、TCP 和 WebSocket 使用同一端口。每种 IP 版本最多一个地址。
@@ -24,6 +24,21 @@ listen = ["0.0.0.0:443", "[::]:443"]
 # 同时在线的节点数。
 # max_nodes = 256
 # 所有节点合计的转发速率，单位 Mbit/s，0 表示不限。
+# rate_mbit = 0
+
+# 由你自己的服务决定谁可以使用。节点出示凭证，中继询问这个地址。
+# secret 用于签名，双方相同，至少 32 字节，可以用 `plymesh-relay token` 生成。
+# 地址必须是 https，只有同一台机器上的服务可以用 http。
+# [access.callback]
+# url = "https://auth.example.com/plymesh"
+# secret = "…"
+# 最多等多久，单位毫秒，不超过 5000。
+# timeout_ms = 3000
+# 服务中断时，已批准的节点还能用多久，单位小时。0 表示到期就断开。
+# grace_hours = 24
+# 服务最多能分多少组，以及每组的节点数和合计速率。
+# max_groups = 100
+# max_nodes = 256
 # rate_mbit = 0
 
 # 允许持有该网络成员证明的节点。可以有多个，网络之间互相隔离。

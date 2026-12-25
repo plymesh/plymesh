@@ -58,6 +58,23 @@ fn config_with_tokens(dir: &Path, listen: SocketAddr, tokens: &str, more: &str) 
     path.to_str().unwrap().to_owned()
 }
 
+/// The usual text form of a certificate or key.
+pub fn pem(name: &str, bytes: &[u8]) -> String {
+    let digits = base64(bytes);
+    format!("-----BEGIN {name}-----\n{digits}\n-----END {name}-----\n")
+}
+
+fn base64(bytes: &[u8]) -> String {
+    let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bits: Vec<_> = bytes.iter().flat_map(|b| (0..8).rev().map(move |i| b >> i & 1)).collect();
+    let six = |c: &[u8]| (0..6).fold(0, |n, i| n << 1 | c.get(i).copied().unwrap_or(0));
+    let mut out: String = bits.chunks(6).map(|c| digits[six(c) as usize] as char).collect();
+    while !out.len().is_multiple_of(4) {
+        out.push('=');
+    }
+    out
+}
+
 /// A relay in a thread of its own.
 pub struct Relay {
     pub addr: SocketAddr,

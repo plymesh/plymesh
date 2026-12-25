@@ -79,8 +79,61 @@ docker compose run --rm relay token       # 生成访问令牌
 | 白名单 | `[access] nodes` | 节点固定且不多 |
 | 网络 | `[[network]]` | 多组互相隔离的用户。每组的管理员自行接纳和吊销成员，不需要改动中继 |
 | 公开 | `[access] public = true` | 任何人都能使用，注意流量费用 |
+| 自己的服务 | `[access.callback]` | 已有账号系统，或按用户收费、分组、限速。见下一节 |
 
-前两种和公开方式接入的节点可以互相访问；每个网络只能在内部互通。
+令牌、白名单和公开方式接入的节点可以互相访问；每个网络只能在内部互通。
+
+### 由自己的服务决定
+
+节点出示**凭证**，例如登录后得到的令牌，中继询问你的 HTTP 服务是否允许。凭证的格式由你决定，中继不解读。节点一侧见[使用 SDK](../sdk/getting-started.md#会过期的凭证)。
+
+```toml
+[access.callback]
+url = "https://auth.example.com/plymesh"
+secret = "…"                                  # 用于签名，至少 32 字节，用 plymesh-relay token 生成
+```
+
+中继用 `POST` 发送 JSON：
+
+```json
+{
+  "version": 1,
+  "event": "join",
+  "relay": "pm1…",
+  "node": "pm1…",
+  "credential": "…",
+  "address": "203.0.113.5:40112"
+}
+```
+
+| 事件 | 何时 | 内容 |
+|---|---|---|
+| `join` | 节点出示凭证 | 带 `credential` 和 `address`，即中继看到的节点地址 |
+| `renew` | 有效期过去三分之二 | 带 `group`，没有凭证，请按 `node` 判断 |
+| `leave` | 节点离开 | 带 `group`、`bytes`，即转发的字节数。只是通知，不看回答；可能丢失，中继停止时不发送 |
+
+服务用状态 200 回答，除 `allow` 外都可以省略：
+
+```json
+{ "allow": true, "group": "customer-42", "rate_mbit": 20, "valid_seconds": 600 }
+```
+
+| 字段 | 含义 |
+|---|---|
+| `group` | 只有名称相同的节点能互相访问，最多 64 字节。省略时与凭令牌接入的节点同组 |
+| `rate_mbit` | 该节点的发送速率，0 表示不限。省略时同 `[limits] node_rate_mbit` |
+| `valid_seconds` | 多久之内不再询问，10 秒到 30 天，默认 600。撤销权限最多延迟这么久 |
+
+不允许时回答 `{ "allow": false }`。加上 `"reason": "expired"` 时，节点得知需要重新登录，而不是一直用同一凭证重试。
+
+- **检查签名**：请求头 `Plymesh-Signature` 是 `HMAC-SHA256(secret, 时间戳 || 内容)` 的十六进制，时间戳在 `Plymesh-Timestamp` 中，单位为秒。请拒绝签名错误或时间相差超过一分钟的请求，否则任何人都能冒充中继。
+- `node` 已经过验证，不能伪造。最好让凭证只对一个 `NodeId` 有效，这样被抄走也没有用。
+- **服务中断时**（没有回应、证书错误，或状态不是 200），已批准的节点继续使用，包括断线重连和中继重启之后，最多到有效期后 `grace_hours`（默认 24 小时）；从未批准的节点稍后重试。这段时间无法撤销权限。设为 0 则到期就断开。
+- `timeout_ms` 默认 3000。服务的证书必须由系统信任的机构签发；使用自己的机构时，把它加入系统的证书，或用环境变量 `SSL_CERT_FILE` 指定。
+- `max_groups`、`max_nodes`、`rate_mbit` 限制组的数量，以及每组的节点数和合计速率。这些组目前不能与其他中继互通。
+- 节点太多时，中继对同一来源每秒最多询问 20 次、同时最多等待 16 个，所有来源合计 64 个，超出的节点稍后重试；同一节点的凭证被拒绝后，10 秒内不再询问。
+
+[`examples/access-oidc`](../../examples/access-oidc/service.py) 是一个完整的服务，用 Python 编写，接受 OpenID Connect 登录，可用于 Google、Microsoft、Keycloak 等。
 
 ## 连接几个中继
 
@@ -190,6 +243,7 @@ controller = "pm1…@gz.example.com:443"
 | 与另一个中继之间，每个方向 | `[[peer]] rate_mbit`，网状中是 `[[controller.link]] rate_mbit` | 不限 |
 | 在网状中为其他中继转发 | `[[controller.relay]] transit_mbit` | 不限 |
 | 每个节点 | `[limits] node_rate_mbit` | 100 |
+| 自己的服务指定的每个组合计 | `[access.callback] rate_mbit` | 不限 |
 | 某个网络中的每个节点 | `[[network]] node_rate_mbit` | 同上一项 |
 | 用某个令牌接入的每个节点 | `tokens = [{ token = "…", rate_mbit = 4 }]` | 同 `[limits] node_rate_mbit` |
 | 指定的节点 | `nodes = [{ id = "pm1…", rate_mbit = 50 }]` | 同 `[limits] node_rate_mbit` |
@@ -261,7 +315,7 @@ curl http://127.0.0.1:9750/metrics
 | `misdirected_packets_total` | 来自未注册者，或发往不在线节点的包。少量是正常的 |
 | `stream_connections` | TCP 和 WebSocket 连接数 |
 
-- 组 `access` 是凭令牌、白名单或公开方式接入的节点，其他组用网络 ID 表示。指标中没有节点的 `NodeId` 和地址。
+- 组 `access` 是凭令牌、白名单或公开方式接入的节点，`callback/` 开头的是自己的服务指定的组，其他组用网络 ID 表示。指标中没有节点的 `NodeId` 和地址。
 - 当前用了多少配额：`sum(rate(plymesh_relay_forwarded_bytes_total[1m])) / plymesh_relay_limit_bytes_per_second`。
 - 没有密码，也不加密。把 `listen` 改为其他地址时，请用防火墙只允许监控服务器访问。
 - 使用 Docker 时，`compose.yaml` 采用主机网络，因此在主机上访问同一地址即可。
@@ -273,6 +327,7 @@ curl http://127.0.0.1:9750/metrics
 - `relay.key`：中继私钥。请备份并保密；丢失后 `NodeId` 会改变，所有节点都要更新配置。Unix 上只有所有者能读取；**Windows 上由目录权限决定，请自行限制**。
 - `revocations/`：各网络最新的吊销名单。不要删除，否则已吊销的成员在有人再次上传名单之前可以重新接入。
 - `mesh`：调度器最后一次的安排，见[组成网状](#组成网状)。删除后，重启时需要调度器在线。
+- `approvals`：自己的服务已批准的节点，见[由自己的服务决定](#由自己的服务决定)。没有凭证。删除后，服务中断时它们无法重新接入。
 
 ## 限制
 
@@ -286,4 +341,4 @@ curl http://127.0.0.1:9750/metrics
 
 ## 日志
 
-默认只记录节点的 `NodeId`、所属网络、注册和移除，不含网络地址；`debug` 级别还会记录网络地址。任何级别都不记录令牌、私钥和转发的内容。`[log] json = true` 输出 JSON，每行一条。
+默认只记录节点的 `NodeId`、所属网络、注册和移除，不含网络地址；`debug` 级别还会记录网络地址。任何级别都不记录令牌、凭证、私钥和转发的内容。`[log] json = true` 输出 JSON，每行一条。

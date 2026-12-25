@@ -33,6 +33,9 @@ pub enum Group {
     /// Admitted by token or by being listed.
     Access,
     Network(NetworkId),
+    /// Made up by the service that decides about access to a relay. Not shared with other
+    /// relays.
+    Named([u8; 32]),
 }
 
 impl Group {
@@ -41,6 +44,7 @@ impl Group {
         match self {
             Group::Access => &[],
             Group::Network(id) => id.as_bytes(),
+            Group::Named(id) => id,
         }
     }
 
@@ -49,6 +53,7 @@ impl Group {
         GroupTag(match self {
             Group::Access => 0,
             Group::Network(id) => u64::from_be_bytes(start(id.as_bytes())),
+            Group::Named(id) => u64::from_be_bytes(start(id)),
         })
     }
 
@@ -56,13 +61,16 @@ impl Group {
         match self {
             Group::Access => w.u8(0),
             Group::Network(id) => w.u8(1).fixed(id.as_bytes()),
+            Group::Named(id) => w.u8(2).fixed(id),
         }
     }
 
     fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
-        match read_flag(r)? {
-            false => Ok(Group::Access),
-            true => Ok(Group::Network(NetworkId::from_bytes(r.array()?))),
+        match r.u8()? {
+            0 => Ok(Group::Access),
+            1 => Ok(Group::Network(NetworkId::from_bytes(r.array()?))),
+            2 => Ok(Group::Named(r.array()?)),
+            _ => Err(Error::Decode("bad group")),
         }
     }
 }
@@ -72,6 +80,10 @@ impl fmt::Display for Group {
         match self {
             Group::Access => f.write_str("access"),
             Group::Network(id) => id.fmt(f),
+            Group::Named(id) => {
+                f.write_str("named-")?;
+                id[..4].iter().try_for_each(|b| write!(f, "{b:02x}"))
+            }
         }
     }
 }

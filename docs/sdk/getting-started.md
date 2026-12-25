@@ -112,6 +112,7 @@ endpoint.close().await;
 | `Listed` | 公开的中继，或本节点在其白名单中 |
 | `Token(…)` | 中继管理员发放的令牌 |
 | `Certificate(…)` | 网络管理员签发的成员证明，只能与同一网络的节点互通 |
+| `Credential(…)` | 中继管理员自己的服务认识的凭证，例如登录后得到的令牌 |
 
 对同一个中继可以多次调用 `relay`，同时使用几种方式；也可以配置多个中继。
 
@@ -122,6 +123,28 @@ endpoint.close().await;
 - 必须经过 HTTP 代理才能上网时，见下一节。
 
 中继拒绝时，`online()` 返回 `RelayRefused`，同时继续在后台重试。
+
+### 会过期的凭证
+
+凭证过期时，中继会告诉节点。请在后台等待，取得新凭证后替换：
+
+```rust
+use plymesh::{Access, Endpoint};
+
+# async fn log_in(node: plymesh::NodeId) -> String { String::new() }
+async fn keep_access(endpoint: Endpoint) -> std::io::Result<()> {
+    while let Some(relay) = endpoint.credential_expired().await {
+        let credential = log_in(endpoint.node_id()).await;    // 由你的程序实现
+        endpoint.set_access(&relay.node, vec![Access::Credential(credential)])?;
+    }
+    Ok(())
+}
+```
+
+- 首次登录也可以这样写：先用旧的凭证启动，由中继判断是否过期。
+- 对同一个中继只能有一个凭证。
+- 替换期间，已有的连接不中断。成员证明到期前，同样用 `set_access` 换成新的。
+- 中继如何判断凭证，见[由自己的服务决定](../app/relay.md#由自己的服务决定)。
 
 ### HTTP 代理
 

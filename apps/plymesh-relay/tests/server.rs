@@ -22,7 +22,7 @@ use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
-use server::{ANY_PORT, Relay, TempDir, config, free_port};
+use server::{ANY_PORT, Relay, TempDir, config, free_port, pem};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -507,10 +507,6 @@ fn browsers_get_an_answer() {
 fn the_certificate_can_be_replaced() {
     let dir = TempDir::new();
     let made = rcgen::generate_simple_self_signed(vec!["relay.test".into()]).unwrap();
-    let pem = |name: &str, bytes: &[u8]| {
-        let digits = base64(bytes);
-        format!("-----BEGIN {name}-----\n{digits}\n-----END {name}-----\n")
-    };
     fs::write(dir.0.join("cert.pem"), pem("CERTIFICATE", made.cert.der())).unwrap();
     fs::write(dir.0.join("key.pem"), pem("PRIVATE KEY", &made.signing_key.serialize_der()))
         .unwrap();
@@ -519,17 +515,6 @@ fn the_certificate_can_be_replaced() {
     s.write_all(b"\r\n\r\n").unwrap();
     let _ = s.read(&mut [0; 1]).unwrap();
     assert_eq!(s.conn.peer_certificates().unwrap(), [made.cert.der().clone()]);
-}
-
-fn base64(bytes: &[u8]) -> String {
-    let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bits: Vec<_> = bytes.iter().flat_map(|b| (0..8).rev().map(move |i| b >> i & 1)).collect();
-    let six = |c: &[u8]| (0..6).fold(0, |n, i| n << 1 | c.get(i).copied().unwrap_or(0));
-    let mut out: String = bits.chunks(6).map(|c| digits[six(c) as usize] as char).collect();
-    while !out.len().is_multiple_of(4) {
-        out.push('=');
-    }
-    out
 }
 
 /// They cost processor time before the node has shown who it is.

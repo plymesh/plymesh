@@ -284,6 +284,36 @@ impl Endpoint {
         .await
     }
 
+    /// Waits until a relay wants a new [`Access::Credential`], because the service of its
+    /// operator says that the old one has expired. Returns `None` once the endpoint is closed.
+    ///
+    /// Give it a new one with [`set_access`](Self::set_access) before waiting again. The relay
+    /// is hardly ever tried before that, if there is no other access to it.
+    pub async fn credential_expired(&self) -> Option<RelayAddr> {
+        poll_fn(|cx| {
+            let mut e = self.0.shared.lock();
+            if e.is_closed() {
+                return Poll::Ready(None);
+            }
+            if let Some(relay) = e.expired() {
+                return Poll::Ready(Some(relay));
+            }
+            e.watch_relays(cx.waker());
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Replaces everything that lets this node use one of its relays, for example to renew a
+    /// certificate or a credential. Connections through the relay continue if it accepts the
+    /// new one for the same network or group.
+    ///
+    /// Fails if the relay is not one of those that [`Builder::relay`] was called with, or if
+    /// `access` is empty, too long or has several credentials.
+    pub fn set_access(&self, relay: &NodeId, access: Vec<Access>) -> io::Result<()> {
+        self.0.shared.with(|e, now| e.set_access(relay, access, now))
+    }
+
     /// Connects to a node. There is one connection for each node and protocol: if it
     /// already exists, the result refers to the same one.
     pub async fn connect(

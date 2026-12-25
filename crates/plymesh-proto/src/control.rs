@@ -20,6 +20,8 @@ use crate::{Error, MAX_PACKET, RelayAddress};
 pub const RELAY_PROTOCOL: &[u8] = b"plymesh-relay/0";
 /// Longest access token.
 pub const MAX_TOKEN: usize = 256;
+/// Longest [`Document::Credential`].
+pub const MAX_CREDENTIAL: usize = 8192;
 /// Most candidates in one message.
 pub const MAX_CANDIDATES: usize = 32;
 /// Data in every part of an upload except the last.
@@ -34,6 +36,8 @@ pub mod feature {
     pub const LIMITS: u8 = 1;
     /// Nodes can [`Attach`](super::ToRelay::Attach) further ways to a relay.
     pub const WAYS: u8 = 2;
+    /// The relay can ask a service about a [`Credential`](super::Document::Credential).
+    pub const CREDENTIALS: u8 = 3;
 }
 
 /// Most ways to a relay in addition to the usual one.
@@ -80,6 +84,10 @@ pub enum Document {
     /// The sender's certificate, which registers it in that network.
     Certificate = 1,
     RevocationList = 2,
+    /// A secret that the service of the operator understands, such as a login token. It asks
+    /// for permission like [`ToRelay::Register`]. Only for relays with
+    /// [`feature::CREDENTIALS`].
+    Credential = 3,
 }
 
 /// Why a node believes it may use a relay.
@@ -178,6 +186,8 @@ pub enum Refusal {
     /// The certificate has expired or is not valid yet. The clock may be wrong.
     NotValidNow,
     Revoked,
+    /// The credential has expired. The node needs a new one.
+    CredentialExpired,
     Other(u8),
 }
 
@@ -299,6 +309,7 @@ impl ToRelay {
                 let document = match document {
                     1 => Document::Certificate,
                     2 => Document::RevocationList,
+                    3 => Document::Credential,
                     _ => return Ok(None),
                 };
                 ToRelay::Upload { request, document, index, count, data: data.to_vec() }
@@ -470,6 +481,7 @@ impl Refusal {
             Refusal::NotRegistered => 3,
             Refusal::NotValidNow => 4,
             Refusal::Revoked => 5,
+            Refusal::CredentialExpired => 6,
             Refusal::Other(code) => code,
         }
     }
@@ -481,6 +493,7 @@ impl Refusal {
             3 => Refusal::NotRegistered,
             4 => Refusal::NotValidNow,
             5 => Refusal::Revoked,
+            6 => Refusal::CredentialExpired,
             _ => Refusal::Other(code),
         }
     }
@@ -617,6 +630,7 @@ mod tests {
             FromRelay::Refused { request: 3, reason: Refusal::Other(200) },
             FromRelay::Accepted { request: 4 },
             FromRelay::Removed { address, reason: Refusal::Revoked },
+            FromRelay::Removed { address, reason: Refusal::CredentialExpired },
             FromRelay::Ping { nonce: 3, padding: 0 },
             FromRelay::Pong { nonce: 4, observed },
             FromRelay::Challenge { way: 1, token: 6 },
@@ -639,7 +653,7 @@ mod tests {
     fn documents_survive_loss_and_reordering() {
         for len in [1, PART_SIZE, PART_SIZE + 1, 5 * PART_SIZE, MAX_PARTS * PART_SIZE] {
             let data: Vec<u8> = (0..len).map(|n| (n / 7) as u8).collect();
-            let parts = split(1, Document::Certificate, &data).unwrap();
+            let parts = split(1, Document::Credential, &data).unwrap();
             let mut assembler = Assembler::new(parts.len() as u8);
             let mut done = None;
             // Each part arrives twice, the first time in reverse and without the first.
