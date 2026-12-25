@@ -684,6 +684,12 @@ async fn a_little_data_takes_two_ways() {
         }
     }
     stopping.unwrap().await.unwrap();
+    // Nothing is sent again, but the last ones may take longer on a busy computer.
+    while arrived.len() < 200
+        && let Ok(d) = timeout(Duration::from_secs(2), ba.read_datagram()).await
+    {
+        arrived.push(u32::from_be_bytes(d.unwrap().try_into().unwrap()));
+    }
     arrived.sort_unstable();
     assert_eq!(arrived, Vec::from_iter(0..200));
 }
@@ -725,6 +731,12 @@ async fn one_of_two_relays_can_stop() {
         }
     }
     stopping.unwrap().await.unwrap();
+    // Nothing is sent again, but the last ones may take longer on a busy computer.
+    while arrived.len() < 200
+        && let Ok(d) = timeout(Duration::from_secs(2), ba.read_datagram()).await
+    {
+        arrived.push(u32::from_be_bytes(d.unwrap().try_into().unwrap()));
+    }
     arrived.sort_unstable();
     assert_eq!(arrived, Vec::from_iter(0..200));
     transfer(&ab, &ba, 3_000_000).await;
