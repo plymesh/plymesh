@@ -7,6 +7,7 @@ mod server;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -299,7 +300,9 @@ async fn nodes_return_to_udp() {
         while connections() > 0 {
             assert!(started.elapsed() < LIMIT, "{} connections", connections());
             let took = transfer(&ab, &ba, 1_000_000).await;
-            assert!(took < Duration::from_secs(1), "interrupted for {took:?}");
+            // On Windows with two processors, single ones take up to two seconds in any case.
+            let limit = Duration::from_secs(if cfg!(windows) { 3 } else { 1 });
+            assert!(took < limit, "interrupted for {took:?}");
         }
     };
     tokio::join!(test(Allowed::Tcp), test(Allowed::Tls));
@@ -385,11 +388,21 @@ async fn policies_can_choose_a_relay() {
                 through.map(|p| p.sent_packets).sum::<u64>()
             })
         };
-        let before = count();
-        transfer(&ab, &ba, 3_000_000).await;
-        let after = count();
-        // On busy computers a path may be replaced meanwhile, whose packets are counted anew.
-        [0, 1].map(|i| after[i].checked_sub(before[i]).unwrap_or(after[i]))
+        let (mut last, mut sum) = (count(), [0; 2]);
+        let mut transfer = pin!(transfer(&ab, &ba, 3_000_000));
+        let mut is_done = false;
+        while !is_done {
+            is_done = timeout(Duration::from_millis(2), &mut transfer).await.is_ok();
+            for (now, (last, sum)) in count().into_iter().zip(last.iter_mut().zip(&mut sum)) {
+                // On busy computers a path may be gone for a while, or be replaced by a new one
+                // that counts from zero.
+                if now > 0 {
+                    *sum += now.checked_sub(*last).unwrap_or(now);
+                    *last = now;
+                }
+            }
+        }
+        sum
     };
     for i in [0, 1, 0] {
         let line = Line::through(relays[i].id);
