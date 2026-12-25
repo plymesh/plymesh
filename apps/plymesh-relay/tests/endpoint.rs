@@ -302,7 +302,8 @@ async fn policies_can_choose_a_relay() {
         let before = count();
         transfer(&ab, &ba, 3_000_000).await;
         let after = count();
-        [after[0] - before[0], after[1] - before[1]]
+        // On busy computers a path may be replaced meanwhile, whose packets are counted anew.
+        [0, 1].map(|i| after[i].checked_sub(before[i]).unwrap_or(after[i]))
     };
     for i in [0, 1, 0] {
         let line = Line::through(relays[i].id);
