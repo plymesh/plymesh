@@ -465,6 +465,10 @@ async fn the_own_relay_helps_to_reach_nodes_at_others() {
         let b = Endpoint::builder().protocol(PROTOCOL).relay(relay_addr(relay), access);
         b.key(key).relay_only().start().unwrap()
     };
+    // Until the relays are connected, the own one would say that the node is not there. With
+    // nothing but an ID, nodes keep asking.
+    let (c, d) = (node(&first), node(&second));
+    timeout(LIMIT, c.connect(d.node_id(), PROTOCOL)).await.unwrap().unwrap();
     let (a, b) = (node(&first), node(&second));
     timeout(LIMIT, b.online()).await.unwrap().unwrap();
     let ab = timeout(LIMIT, a.connect(b.addr(), PROTOCOL)).await.unwrap().unwrap();
