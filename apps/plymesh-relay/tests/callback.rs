@@ -232,7 +232,7 @@ async fn a_service_decides_who_meets_whom() {
     until("the service hears about it", || service.count("leave") > 0).await;
     let left = service.with(|s| s.requests.last().unwrap().clone());
     assert_eq!((field(&left, "node"), field(&left, "group")), (Some(&*node), Some("red")));
-    assert!(field(&left, "bytes").unwrap().parse::<u64>().unwrap() > 1000, "{left}");
+    assert!(field(&left, "sent_bytes").unwrap().parse::<u64>().unwrap() > 1000, "{left}");
 }
 
 async fn metrics(addr: std::net::SocketAddr) -> String {
@@ -285,7 +285,7 @@ async fn services_need_a_trusted_certificate() {
         .with_single_cert(vec![made.cert.into()], key)
         .unwrap();
     let service = Service::start(Some(TlsAcceptor::from(Arc::new(tls)))).await;
-    service.with(|s| s.answers.insert("a".into(), r#"{"allow":true}"#.into()));
+    service.with(|s| s.answers.insert("a".into(), r#"{"allow":true,"group":"red"}"#.into()));
     let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let other = pem("CERTIFICATE", other.cert.der());
     for (trusted, works) in [(own, true), (other, false)] {

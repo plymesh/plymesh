@@ -581,14 +581,7 @@ async fn strangers_are_refused() {
 
 fn certificate(network: &NetworkKey, key: &SecretKey) -> Access {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let member = Member {
-        node: key.node_id(),
-        serial: 1,
-        not_before: now - 60,
-        not_after: now + 3600,
-        addresses: vec![],
-        subnets: vec![],
-    };
+    let member = Member::new(key.node_id(), 1, now - 60, now + 3600);
     Access::Certificate(network.admit(&member).unwrap())
 }
 

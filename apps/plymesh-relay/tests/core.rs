@@ -195,7 +195,7 @@ fn network() -> NetworkKey {
 
 fn list(network: &NetworkKey, sequence: u64, revoked: &[(NodeId, u64)]) -> Vec<u8> {
     let revoked = BTreeMap::from_iter(revoked.iter().copied());
-    network.revoke(&RevocationList { sequence, revoked }).unwrap()
+    network.revoke(&RevocationList::new(sequence, revoked)).unwrap()
 }
 
 impl Net {

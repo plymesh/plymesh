@@ -1,6 +1,6 @@
 //! A service decides who may use the relay.
 
-use plymesh_relay::core::{AccessEvent, Answer, CallbackSettings, Question, Unavailable};
+use plymesh_relay::core::{AccessEvent, Answer, CallbackSettings, Question, Stay, Unavailable};
 
 use super::*;
 
@@ -13,8 +13,7 @@ fn with_callback() -> Settings {
 }
 
 fn allow(group: &str) -> Result<Answer, Unavailable> {
-    let group = (!group.is_empty()).then(|| group.to_owned());
-    Ok(Answer::Allow { group, rate: None, valid: VALID })
+    Ok(Answer::Allow { group: group.into(), rate: None, valid: VALID })
 }
 
 fn refuse(expired: bool) -> Result<Answer, Unavailable> {
@@ -95,13 +94,13 @@ fn groups_are_separate() {
     let a = net.result(nodes[0], request).unwrap();
     let b = net.enter(nodes[1], allow("red")).unwrap();
     let c = net.enter(nodes[2], allow("blue")).unwrap();
-    let d = net.enter(nodes[3], allow("")).unwrap();
+    let d = net.enter(nodes[3], allow("green")).unwrap();
     let e = net.token(nodes[4]);
 
     let all: Vec<_> = nodes.into_iter().zip([a, b, c, d, e]).collect();
     for (i, from) in all.iter().enumerate() {
         for (j, to) in all.iter().enumerate().filter(|(j, _)| *j != i) {
-            let together = [i, j].iter().all(|x| *x < 2) || [i, j].iter().all(|x| *x > 2);
+            let together = i < 2 && j < 2;
             assert_eq!(net.passes(*from, *to), together, "{i} to {j}");
         }
     }
@@ -126,7 +125,7 @@ fn refusals_say_whether_a_new_credential_helps() {
     let key = net.node(a).key.clone();
     net.wait(11 * SECOND);
     let a = net.connect_as(key, udp(1));
-    assert!(net.enter(a, allow("")).is_ok());
+    assert!(net.enter(a, allow("red")).is_ok());
     assert_eq!(net.relay.take_approvals().unwrap().lines().count(), 1);
 }
 
@@ -147,19 +146,34 @@ fn only_a_relay_with_a_service_takes_credentials() {
 #[test]
 fn approvals_are_renewed_without_a_credential() {
     let mut net = Net::new(with_callback());
-    let a = net.connect(udp(1));
+    let (a, b) = (net.connect(udp(1)), net.connect(udp(2)));
     let at_a = net.enter(a, allow("red")).unwrap();
+    let since = net.unix();
+    let at_b = net.token(b);
     net.stay(Duration::from_secs(VALID * 2 / 3 - 5));
+    // Another credential does not change when it came. The group is new to the other one.
+    assert!(!net.passes((a, at_a), (b, at_b)));
     assert_eq!(net.questions(), []);
     net.stay(10 * SECOND);
     let q = net.question();
-    assert_eq!(q.event, AccessEvent::Renew { group: Some("red".into()) });
+    let stay = |sent| Stay { group: "red".into(), since, sent };
+    assert_eq!(q.event, AccessEvent::Renew(stay(0)));
     // Only one at the same time.
     net.stay(10 * SECOND);
     assert_eq!(net.questions(), []);
     net.reply(&q, allow("red"));
+    assert_eq!(net.enter(a, allow("red")), Ok(at_a));
+    let c = net.connect(udp(3));
+    let at_c = net.enter(c, allow("red")).unwrap();
+    assert!(net.passes((a, at_a), (c, at_c)));
+    let sent = MAX_PACKET as u64;
+    net.nodes.pop();
     net.stay(Duration::from_secs(VALID * 2 / 3 + 5));
-    let q = net.question();
+    let all = net.questions();
+    let q = all.iter().find(|q| matches!(q.event, AccessEvent::Renew(_))).unwrap().clone();
+    let AccessEvent::Renew(told) = &q.event else { panic!("{q:?}") };
+    assert!(told.sent > sent && *told == stay(told.sent), "{told:?}");
+    let told = told.clone();
     assert_eq!(net.node(a).closed, None);
 
     // Now the permission is taken away.
@@ -168,8 +182,8 @@ fn approvals_are_renewed_without_a_credential() {
     let gone = FromRelay::Removed { address: at_a, reason: Refusal::NotAllowed };
     assert!(net.node(a).messages.contains(&gone));
     let q = net.question();
-    assert_eq!(q.event, AccessEvent::Leave { group: Some("red".into()), bytes: 0 });
-    assert_eq!(net.relay.take_approvals().unwrap(), "");
+    assert_eq!(q.event, AccessEvent::Leave(told));
+    assert_eq!(net.relay.take_approvals().unwrap().lines().count(), 1);
 }
 
 #[test]
@@ -180,7 +194,7 @@ fn a_renewal_can_change_the_group_and_the_rate() {
     net.stay(Duration::from_secs(VALID * 2 / 3 + 5));
     let questions = net.questions();
     assert_eq!(questions.len(), 2);
-    let slow = Answer::Allow { group: Some("red".into()), rate: Some(1), valid: VALID };
+    let slow = Answer::Allow { group: "red".into(), rate: Some(1), valid: VALID };
     net.reply(&questions[0], Ok(slow));
     net.reply(&questions[1], allow("red"));
     let (slow, fast) = match questions[0].node == net.node(a).node() {
@@ -201,8 +215,8 @@ fn a_renewal_can_change_the_group_and_the_rate() {
     assert!(!net.passes(fast, slow));
     let questions = net.questions();
     let [q] = &questions[..] else { panic!("{questions:?}") };
-    let AccessEvent::Leave { group: Some(group), bytes } = &q.event else { panic!("{q:?}") };
-    assert!(group == "red" && *bytes > MAX_PACKET as u64 * passed as u64, "{bytes}");
+    let AccessEvent::Leave(stay) = &q.event else { panic!("{q:?}") };
+    assert!(stay.group == "red" && stay.sent > MAX_PACKET as u64 * passed as u64, "{stay:?}");
 }
 
 #[test]
@@ -216,7 +230,7 @@ fn approved_nodes_stay_while_the_service_is_away() {
         for _ in 0..time / 10 {
             net.stay(10 * SECOND);
             for q in net.questions() {
-                asked += usize::from(!matches!(q.event, AccessEvent::Leave { .. }));
+                asked += usize::from(!matches!(q.event, AccessEvent::Leave(_)));
                 net.reply(&q, Err(Unavailable));
             }
         }
@@ -255,7 +269,7 @@ fn without_grace_an_approval_ends_in_time() {
     settings.callback.as_mut().unwrap().grace = 0;
     let mut net = Net::new(settings);
     let a = net.connect(udp(1));
-    let at_a = net.enter(a, allow("")).unwrap();
+    let at_a = net.enter(a, allow("red")).unwrap();
     net.stay(Duration::from_secs(VALID - 10));
     let q = net.question();
     net.reply(&q, Err(Unavailable));
@@ -346,7 +360,9 @@ fn groups_are_limited_and_disappear() {
 fn damaged_approvals_are_ignored() {
     let mut net = Net::new(with_callback());
     let node = key().node_id();
-    let saved = format!("{node}\t{}\t5\tred\n{node}\n{node}\tx\t-\t\nx\t1\t-\t\n\u{fffd}\n", NOW);
-    assert_eq!(net.relay.restore_approvals(&saved), 4);
+    let saved = format!(
+        "{node}\t{NOW}\t5\tred\n{node}\n{node}\tx\t-\tred\nx\t1\t-\tred\n{node}\t{NOW}\t-\t\n\u{fffd}\n"
+    );
+    assert_eq!(net.relay.restore_approvals(&saved), 5);
     assert_eq!(net.relay.take_approvals(), None);
 }

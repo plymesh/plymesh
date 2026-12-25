@@ -169,10 +169,8 @@ impl Builder {
             let text = "at most one address for each version of IP is possible";
             return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
         }
-        let Some(codes) = Codes::new(self.codes) else {
-            let text = "at most three codes can be added";
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
-        };
+        let codes = Codes::new(self.codes)
+            .map_err(|text| io::Error::new(io::ErrorKind::InvalidInput, text))?;
         let sockets = match self.bind.as_slice() {
             [] => bind_default()?,
             addrs => addrs.iter().map(|a| bind(*a)).collect::<io::Result<_>>()?,

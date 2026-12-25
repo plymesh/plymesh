@@ -29,9 +29,25 @@ pub const PART_SIZE: usize = MAX_PAYLOAD - 8;
 /// Most parts of an upload, enough for the longest revocation list.
 pub const MAX_PARTS: usize = 48;
 
-/// What nodes and relays tell each other in the parameters of the handshake, where each byte
-/// is something that the sender supports. Unknown ones are ignored.
+/// What nodes and relays tell each other in the [`params`](crate::params) of the handshake.
+/// Each byte is something that the sender supports. Unknown ones are ignored.
 pub mod feature {
+    use crate::params;
+
+    const KEY: u16 = 1;
+
+    /// For [`Config::with_params`](crate::handshake::Config::with_params).
+    pub fn encode(features: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        params::put(&mut out, KEY, features);
+        out
+    }
+
+    /// Whether the sender of the parameters supports something.
+    pub fn is_in(params: &[u8], feature: u8) -> bool {
+        params::get(params, KEY).is_some_and(|all| all.contains(&feature))
+    }
+
     /// A node understands [`Limit`](super::Limit)s.
     pub const LIMITS: u8 = 1;
     /// Nodes can [`Attach`](super::ToRelay::Attach) further ways to a relay.

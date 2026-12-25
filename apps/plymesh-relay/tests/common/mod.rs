@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use plymesh_proto::attempt::Attempt;
 use plymesh_proto::control::{
-    Access, Document, FromRelay, RELAY_PROTOCOL, Refusal, ToRelay, split,
+    Access, Document, FromRelay, RELAY_PROTOCOL, Refusal, ToRelay, feature, split,
 };
 use plymesh_proto::handshake::{Config, Purpose};
 use plymesh_proto::identity::{NodeId, SecretKey};
@@ -22,14 +22,9 @@ pub fn key() -> Arc<SecretKey> {
 
 /// Valid from an hour before to an hour after [`NOW`].
 pub fn member(node: NodeId, serial: u64) -> Member {
-    Member {
-        node,
-        serial,
-        not_before: NOW - 3600,
-        not_after: NOW + 3600,
-        addresses: vec!["10.1.0.1".parse().unwrap()],
-        subnets: vec![],
-    }
+    let mut member = Member::new(node, serial, NOW - 3600, NOW + 3600);
+    member.addresses.push("10.1.0.1".parse().unwrap());
+    member
 }
 
 pub fn certificate(network: &NetworkKey, node: NodeId) -> Vec<u8> {
@@ -55,7 +50,7 @@ impl Client {
 
     pub fn with_features(key: Arc<SecretKey>, relay: NodeId, features: &[u8], now: Time) -> Self {
         let config = Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL).unwrap();
-        let config = config.with_params(features).unwrap();
+        let config = config.with_params(&feature::encode(features)).unwrap();
         Self {
             key,
             attempt: Attempt::connect(config, relay, now).unwrap(),

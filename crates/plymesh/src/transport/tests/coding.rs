@@ -5,7 +5,7 @@ use super::multipath::*;
 use super::policy::*;
 use super::*;
 use crate::coding::{
-    Code, Decoder, Encoder, Invalid, Limits, MAX_UNIT, ReedSolomon, Repair, Wanted,
+    Code, Context, Decoder, Encoder, Invalid, MAX_UNIT, ReedSolomon, Repair, Wanted,
 };
 use crate::policy::{Policy, Tier};
 use std::ops::Range;
@@ -151,10 +151,10 @@ impl Code for Useless {
     fn name(&self) -> &str {
         self.0
     }
-    fn encoder(&self) -> Box<dyn Encoder> {
+    fn encoder(&self, _: &Context) -> Box<dyn Encoder> {
         Box::new(Nothing(0))
     }
-    fn decoder(&self, _: Limits) -> Box<dyn Decoder> {
+    fn decoder(&self, _: &Context) -> Box<dyn Decoder> {
         Box::new(Nothing(0))
     }
 }
@@ -218,9 +218,50 @@ fn the_first_common_code_is_used() {
     assert_eq!(code(&[], &[]), ["rs", "rs"]);
     assert_eq!(code(&["a"], &["b"]), ["rs", "rs"]);
     assert_eq!(code(&["a", "b", "c"], &["c", "b"]), ["b", "c"]);
-    assert_eq!(code(&["a", "a", "b", "b", "c"], &["b"]), ["b", "b"]);
-    let four = ["a", "b", "c", "d"].map(|n| Arc::new(Useless(n)) as Arc<dyn Code>);
-    assert!(Codes::new(four).is_none());
+    assert_eq!(code(&["a", "b", "c"], &["b"]), ["b", "b"]);
+    for bad in [&["a", "b", "c", "d"][..], &["a", "b", "a"], &["rs"]] {
+        let codes = bad.iter().map(|n| Arc::new(Useless(n)) as Arc<dyn Code>);
+        assert!(Codes::new(codes).is_err(), "{bad:?}");
+    }
+}
+
+/// Restores more than was asked for, or something larger than a unit.
+struct Greedy(usize, usize);
+
+impl Code for Greedy {
+    fn name(&self) -> &str {
+        "greedy"
+    }
+    fn encoder(&self, _: &Context) -> Box<dyn Encoder> {
+        Box::new(Nothing(0))
+    }
+    fn decoder(&self, _: &Context) -> Box<dyn Decoder> {
+        Box::new(Self(self.0, self.1))
+    }
+}
+
+impl Decoder for Greedy {
+    fn unit(&mut self, _: u64, _: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        Vec::new()
+    }
+    fn repair(&mut self, _: &[u8]) -> Result<Vec<(u64, Vec<u8>)>, Invalid> {
+        // Consists of frames without data, for one stream.
+        let data = encode(&[stream(0, 0, &vec![0; self.1 - 5], false)]);
+        assert_eq!(data.len(), self.1);
+        Ok((0..self.0 as u64).map(|n| (n, data.clone())).collect())
+    }
+}
+
+#[test]
+fn a_decoder_cannot_return_too_much() {
+    for (count, len, is_allowed) in
+        [(128, MAX_UNIT, true), (129, 100, false), (1, MAX_UNIT + 1, false)]
+    {
+        let codes = Codes::new([Arc::new(Greedy(count, len)) as Arc<dyn Code>]).unwrap();
+        let (mut peer, mut victim) = Hostile::with_codes(Settings::default(), codes);
+        peer.frames(&mut victim, &[Frame::Repair { code: code(0), data: b"any" }]);
+        assert_eq!(victim.error().is_none(), is_allowed, "{count} of {len}");
+    }
 }
 
 /// All kinds of traffic at the same time, with little memory for the connection.
@@ -265,7 +306,7 @@ fn code(channel: u8) -> CodeId {
 
 /// Repairs for units with this content.
 fn repairs(units: &[Vec<u8>]) -> Vec<Repair> {
-    let mut e = ReedSolomon.encoder();
+    let mut e = ReedSolomon.encoder(&Context::default());
     units.iter().zip(0..).for_each(|(u, n)| e.sent(n, u));
     e.repair(Wanted::new(units.len(), false))
 }

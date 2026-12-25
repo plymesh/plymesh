@@ -60,11 +60,22 @@ pub struct Question {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Event {
     /// A node wants to use the relay.
-    Join { credential: String, address: Option<SocketAddr> },
+    Join {
+        credential: String,
+        address: Option<SocketAddr>,
+    },
     /// The approval ends soon.
-    Renew { group: Option<String> },
-    /// It has left after sending so much data.
-    Leave { group: Option<String>, bytes: u64 },
+    Renew(Stay),
+    Leave(Stay),
+}
+
+/// How a node has used the relay without leaving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stay {
+    pub group: String,
+    pub since: UnixTime,
+    /// Bytes of the node that were passed on.
+    pub sent: u64,
 }
 
 /// Without the credential, which must not get into the log.
@@ -72,8 +83,8 @@ impl fmt::Debug for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Event::Join { address, .. } => write!(f, "Join from {address:?}"),
-            Event::Renew { group } => write!(f, "Renew in {group:?}"),
-            Event::Leave { group, bytes } => write!(f, "Leave {group:?} after {bytes} bytes"),
+            Event::Renew(stay) => write!(f, "Renew {stay:?}"),
+            Event::Leave(stay) => write!(f, "Leave {stay:?}"),
         }
     }
 }
@@ -81,9 +92,8 @@ impl fmt::Debug for Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Allow {
-        /// Only nodes with the same can reach each other. Without one, those that came with a
-        /// token are in the same group.
-        group: Option<String>,
+        /// Only nodes with the same can reach each other.
+        group: String,
         /// Bytes per second that the node may send, or zero for no limit.
         rate: Option<u64>,
         /// Seconds.
@@ -104,8 +114,7 @@ pub fn is_group_name(name: &str) -> bool {
 }
 
 /// What a name becomes, so that all groups are handled in the same way.
-fn group_of(name: Option<&str>) -> Group {
-    let Some(name) = name else { return Group::Access };
+fn group_of(name: &str) -> Group {
     let text = [b"plymesh-callback-group-v1", name.as_bytes()].concat();
     let hash = digest(&SHA256, &text);
     Group::Named(hash.as_ref().try_into().expect("SHA-256 is 32 bytes"))
@@ -113,7 +122,7 @@ fn group_of(name: Option<&str>) -> Group {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Approval {
-    group: Option<String>,
+    group: String,
     rate: Option<u64>,
     renew_at: UnixTime,
     expires: UnixTime,
@@ -155,9 +164,9 @@ impl Callback {
         id
     }
 
-    pub fn on_leave(&mut self, node: NodeId, group: Option<String>, bytes: u64) {
+    pub fn on_leave(&mut self, node: NodeId, stay: Stay) {
         if self.questions.len() < MAX_QUESTIONS {
-            self.ask(node, Event::Leave { group, bytes });
+            self.ask(node, Event::Leave(stay));
         }
     }
 
@@ -179,7 +188,7 @@ impl Core {
         }
         let lines = self.callback.approvals.iter().map(|(node, a)| {
             let rate = a.rate.map_or("-".into(), |r| r.to_string());
-            format!("{node}\t{}\t{rate}\t{}\n", a.expires, a.group.as_deref().unwrap_or(""))
+            format!("{node}\t{}\t{rate}\t{}\n", a.expires, a.group)
         });
         Some(lines.collect())
     }
@@ -194,10 +203,7 @@ impl Core {
                 let [node, expires, rate, group] = fields.as_slice() else { return None };
                 let expires = expires.parse().ok()?;
                 let rate = if *rate == "-" { None } else { Some(rate.parse().ok()?) };
-                let group = (!group.is_empty()).then(|| group.to_string());
-                if !group.as_deref().is_none_or(is_group_name) {
-                    return None;
-                }
+                let group = Some(*group).filter(|g| is_group_name(g))?.to_owned();
                 let node = node.parse::<NodeId>().ok()?;
                 Some((node, Approval { group, rate, renew_at: expires, expires }))
             };
@@ -299,7 +305,7 @@ impl Core {
             },
         };
         match (answer, asked.join) {
-            (Ok(approval), join) => self.admit(node, &approval, join, now),
+            (Ok(approval), join) => self.admit(node, &approval, join, now, unix),
             (Err(reason), join) => {
                 self.revoke(&node, reason, now);
                 let Some(j) = join else { return };
@@ -318,8 +324,15 @@ impl Core {
     }
 
     /// Registers a node that waits, or changes the registration it has.
-    fn admit(&mut self, node: NodeId, approval: &Approval, join: Option<Join>, now: Time) {
-        let group = group_of(approval.group.as_deref());
+    fn admit(
+        &mut self,
+        node: NodeId,
+        approval: &Approval,
+        join: Option<Join>,
+        now: Time,
+        unix: UnixTime,
+    ) {
+        let group = group_of(&approval.group);
         // The node may be in another group now, which it notices by losing its address.
         for address in self.approved(&node).filter(|(_, g)| *g != group).map(|(a, _)| a) {
             self.unregister(address, Some(Refusal::NotRegistered), now);
@@ -341,9 +354,16 @@ impl Core {
         if self.clients.get(&join.client).is_none_or(|c| c.node != node) {
             return;
         }
-        let answer = match self.make_group(group, approval.group.as_deref(), now) {
+        let answer = match self.make_group(group, &approval.group, now) {
             true => {
-                let proof = Proof::Approved(approval.group.clone());
+                // It may only show another credential.
+                let mut own = self.registrations.values().filter(|r| r.client == join.client);
+                let since = own.find_map(|r| match r.proof {
+                    Proof::Approved { since, .. } if r.group == group => Some(since),
+                    _ => None,
+                });
+                let (name, since) = (approval.group.clone(), since.unwrap_or(unix));
+                let proof = Proof::Approved { group: name, since };
                 self.register(join.client, join.request, (group, limit), proof, now)
             }
             false => refused(join.request, Refusal::Busy),
@@ -352,7 +372,7 @@ impl Core {
     }
 
     /// Returns whether the group exists now.
-    fn make_group(&mut self, group: Group, name: Option<&str>, now: Time) -> bool {
+    fn make_group(&mut self, group: Group, name: &str, now: Time) -> bool {
         let Some(settings) = &self.settings.callback else { return false };
         if self.groups.contains_key(&group) {
             return true;
@@ -362,8 +382,8 @@ impl Core {
             warn!(group = name, "too many groups");
             return false;
         }
-        let name = name.map(str::to_owned);
-        self.groups.insert(group, GroupState::new(settings.limits, name, now));
+        let state = GroupState::new(settings.limits, Some(name.to_owned()), now);
+        self.groups.insert(group, state);
         true
     }
 
@@ -375,7 +395,7 @@ impl Core {
         let id = self.clients.iter().filter(|(_, c)| c.node == *node);
         let all = id.flat_map(|(_, c)| &c.registered).filter_map(|a| {
             let r = self.registrations.get(a)?;
-            matches!(r.proof, Proof::Approved(_)).then_some((*a, r.group))
+            matches!(r.proof, Proof::Approved { .. }).then_some((*a, r.group))
         });
         all.collect::<Vec<_>>().into_iter()
     }
@@ -395,21 +415,19 @@ impl Core {
         for node in ended.map(|(node, _)| *node).collect::<Vec<_>>() {
             self.revoke(&node, Refusal::Busy, now);
         }
-        let connected = self.registrations.values().filter_map(|r| match r.proof {
-            Proof::Approved(_) => Some(r.node),
-            _ => None,
-        });
-        let mut due: Vec<_> = connected
-            .filter(|node| {
+        let mut due: Vec<_> = self
+            .registrations
+            .values()
+            .filter_map(|r| Some((r.node, r.stay()?)))
+            .filter(|(node, _)| {
                 let approval = self.callback.approvals.get(node);
                 approval.is_some_and(|a| unix >= a.renew_at) && !self.callback.is_asked(node)
             })
             .collect();
-        due.sort();
+        due.sort_by_key(|(node, _)| *node);
         let running = self.callback.asked.values().filter(|a| a.join.is_none()).count();
-        for node in due.into_iter().take(MAX_RENEWALS.saturating_sub(running)) {
-            let group = self.callback.approvals.get(&node).and_then(|a| a.group.clone());
-            let id = self.callback.ask(node, Event::Renew { group });
+        for (node, stay) in due.into_iter().take(MAX_RENEWALS.saturating_sub(running)) {
+            let id = self.callback.ask(node, Event::Renew(stay));
             self.callback.asked.insert(id, Asked { node, join: None });
         }
         self.callback.refused.retain(|_, (until, ..)| now < *until);

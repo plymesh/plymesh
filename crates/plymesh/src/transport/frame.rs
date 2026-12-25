@@ -2,6 +2,9 @@
 //!
 //! A packet holds any number of frames, one after the other. Numbers are encoded in
 //! 1, 2, 4 or 8 bytes, whose length is given by the first two bits, as in QUIC.
+//!
+//! Unknown kinds below 64 are an error, because nobody knows where they end. The others can be
+//! ignored.
 
 use std::ops::Range;
 
@@ -79,6 +82,11 @@ pub enum Frame<'a> {
         /// Newest first.
         ranges: Vec<Range<u64>>,
     },
+    /// Not from this version, but its length is known, so that the rest can be read.
+    Unknown {
+        kind: u8,
+        data: &'a [u8],
+    },
 }
 
 /// Units with the same channel are numbered together.
@@ -130,6 +138,8 @@ mod kind {
     pub const UNIT: u8 = 15;
     pub const REPAIR: u8 = 16;
     pub const RESTORED: u8 = 17;
+    /// From here on, all kinds have a length and then data.
+    pub const SIZED: u8 = 64;
 }
 
 pub fn put_number(out: &mut Vec<u8>, n: u64) {
@@ -315,6 +325,10 @@ impl<'a> Frame<'a> {
                 ranges.iter().for_each(|r| set.insert(r.clone()));
                 put_restored(out, *channel, &set);
             }
+            Frame::Unknown { kind, data } => {
+                put(*kind, &[data.len() as u64]);
+                out.extend_from_slice(data);
+            }
         }
     }
 
@@ -346,6 +360,7 @@ impl<'a> Frame<'a> {
             kind::UNIT => Frame::Unit { code: CodeId::decode(r.byte()?), number: r.number()? },
             kind::REPAIR => Frame::Repair { code: CodeId::decode(r.byte()?), data: r.sized()? },
             kind::RESTORED => Frame::Restored { channel: r.byte()?, ranges: decode_ranges(r)? },
+            kind @ kind::SIZED.. => Frame::Unknown { kind, data: r.sized()? },
             _ => return Err(Violation("unknown frame")),
         })
     }
@@ -374,6 +389,8 @@ mod tests {
             Frame::Unit { code: CodeId { channel: 15, code: 3 }, number: 70_000 },
             Frame::Repair { code: CodeId { channel: 2, code: 0 }, data: &[7; 300] },
             Frame::Restored { channel: 4, ranges: vec![9..12, 5..8, 0..1] },
+            Frame::Unknown { kind: 64, data: b"later" },
+            Frame::Unknown { kind: 255, data: b"" },
         ];
         for n in big {
             frames.push(Frame::Reset { id: n, code: n, size: n });

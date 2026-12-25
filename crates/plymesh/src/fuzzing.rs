@@ -14,7 +14,7 @@ use plymesh_proto::listener::{Limits, Listener};
 use plymesh_proto::session::Session;
 
 use crate::addr::{NodeAddr, RelayAddr};
-use crate::coding::{Code, ReedSolomon, Wanted};
+use crate::coding::{Code, Context, ReedSolomon, Wanted};
 use crate::nics::{Nic, Nics};
 use crate::proxy::Proxy;
 use crate::transport::{CodeId, Codes, Connection, Frame, Settings};
@@ -112,7 +112,7 @@ pub fn connection(data: &[u8]) {
                 let mut frames = content.to_vec();
                 if kind == 14 {
                     // The same can be restored from a repair.
-                    let mut encoder = ReedSolomon.encoder();
+                    let mut encoder = ReedSolomon.encoder(&Context::default());
                     encoder.sent(units, content);
                     units += 1;
                     let repair = encoder.repair(Wanted::new(1, false)).remove(0);

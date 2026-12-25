@@ -359,7 +359,7 @@ fn identity_and_revocations_survive_a_restart() {
     let at_a = a.join(&cert(&key_a)).unwrap();
     b.join(&cert(&key_b)).unwrap();
     let revoked = [(key_b.node_id(), 1)].into();
-    let list = network.revoke(&RevocationList { sequence: 1, revoked }).unwrap();
+    let list = network.revoke(&RevocationList::new(1, revoked)).unwrap();
     let request = a.client.upload(Document::RevocationList, &list, a.now());
     a.run("revoking", |c| c.answer(request).is_some());
 

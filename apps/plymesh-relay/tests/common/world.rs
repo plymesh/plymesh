@@ -434,7 +434,7 @@ pub fn network() -> NetworkKey {
 
 pub fn list(network: &NetworkKey, sequence: u64, revoked: &[NodeId]) -> Vec<u8> {
     let revoked = revoked.iter().map(|n| (*n, 1)).collect();
-    network.revoke(&RevocationList { sequence, revoked }).unwrap()
+    network.revoke(&RevocationList::new(sequence, revoked)).unwrap()
 }
 
 /// A node and its address.

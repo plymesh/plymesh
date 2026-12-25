@@ -62,7 +62,8 @@ mod ways;
 
 use callback::Callback;
 pub use callback::{
-    Answer, CallbackSettings, Event as AccessEvent, Question, Unavailable, VALID, is_group_name,
+    Answer, CallbackSettings, Event as AccessEvent, Question, Stay, Unavailable, VALID,
+    is_group_name,
 };
 pub use controller::{Controller, ControllerSettings, LinkState, MeshLink, MeshRelay};
 use mesh::Mesh;
@@ -219,7 +220,7 @@ enum Proof {
     /// Serial number and expiry.
     Certificate(u64, UnixTime),
     /// A service has approved it for the group with this name.
-    Approved(Option<String>),
+    Approved { group: String, since: UnixTime },
 }
 
 /// One node in one group.
@@ -231,6 +232,18 @@ struct Registration {
     limit: Limit,
     /// Bytes that were passed on.
     sent: u64,
+}
+
+impl Registration {
+    /// For the service that approved it.
+    fn stay(&self) -> Option<Stay> {
+        match &self.proof {
+            Proof::Approved { group, since } => {
+                Some(Stay { group: group.clone(), since: *since, sent: self.sent })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A new network address that a node seems to have.
@@ -313,8 +326,8 @@ impl Core {
     ) -> Result<Self, Error> {
         let credentials = settings.callback.as_ref().map(|_| feature::CREDENTIALS);
         let features: Vec<_> = [feature::WAYS].into_iter().chain(credentials).collect();
-        let config =
-            Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL)?.with_params(&features)?;
+        let config = Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL)?
+            .with_params(&feature::encode(&features))?;
         let mut secret = [0; 32];
         fill(&mut secret)?;
         let own = key.node_id();
@@ -510,7 +523,7 @@ impl Core {
             self.remove(oldest, Some(close::BUSY), now);
         }
         let id = session.local_id();
-        let knows_limits = established.params.contains(&feature::LIMITS);
+        let knows_limits = feature::is_in(&established.params, feature::LIMITS);
         debug!(%node, %remote, "connected");
         let client = Client {
             session,
@@ -779,8 +792,8 @@ impl Core {
         self.detach_address(client, address);
         let Some(r) = self.registrations.remove(&address) else { return };
         info!(node = %r.node, group = %r.group, ?reason, "unregistered");
-        if let Proof::Approved(name) = r.proof {
-            self.callback.on_leave(r.node, name, r.sent);
+        if let Some(stay) = r.stay() {
+            self.callback.on_leave(r.node, stay);
         }
         if let Some(g) = self.groups.get_mut(&r.group) {
             g.members.remove(&address);

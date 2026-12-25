@@ -8,6 +8,8 @@
 //! Certificates expire. To remove a member earlier, the administrator signs a
 //! [`RevocationList`], which any member may pass on.
 //!
+//! Both can end with [`params`] that later versions add.
+//!
 //! Times are seconds since the Unix epoch.
 
 use std::collections::BTreeMap;
@@ -16,9 +18,9 @@ use std::net::IpAddr;
 
 use zeroize::Zeroizing;
 
-use crate::Error;
 use crate::identity::{KeyPair, MLDSA_PK, MLDSA_SIG, NodeId, PublicKeys, Signatures, key_id};
 use crate::wire::{Reader, Writer};
+use crate::{Error, params};
 
 /// Difference between the clocks of two nodes that is tolerated, in seconds.
 pub const CLOCK_SKEW: u64 = 5 * 60;
@@ -194,6 +196,7 @@ fn to_bits(addr: IpAddr) -> (u128, u32) {
 
 /// What a certificate says about a member.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Member {
     pub node: NodeId,
     /// Must be higher for each new certificate of the same node. Revocation covers
@@ -228,6 +231,12 @@ fn read_count(r: &mut Reader<'_>, max: usize) -> Result<usize, Error> {
 }
 
 impl Member {
+    /// Without any addresses.
+    pub fn new(node: NodeId, serial: u64, not_before: u64, not_after: u64) -> Self {
+        let (addresses, subnets) = (Vec::new(), Vec::new());
+        Self { node, serial, not_before, not_after, addresses, subnets }
+    }
+
     fn encode(&self) -> Result<Vec<u8>, Error> {
         if self.addresses.len() > MAX_ADDRESSES || self.subnets.len() > MAX_SUBNETS {
             return Err(Error::TooLarge);
@@ -260,7 +269,7 @@ impl Member {
         let n = read_count(&mut r, MAX_SUBNETS)?;
         let subnets =
             (0..n).map(|_| Subnet::new(read_ip(&mut r)?, r.u8()?)).collect::<Result<_, Error>>()?;
-        r.finish()?;
+        params::check(r.rest())?;
         Ok(Self { node, serial, not_before, not_after, addresses, subnets })
     }
 
@@ -304,6 +313,7 @@ impl Member {
 
 /// Nodes whose certificates must no longer be accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct RevocationList {
     /// Increases with every list. Only a list with a higher number replaces another.
     pub sequence: u64,
@@ -312,6 +322,10 @@ pub struct RevocationList {
 }
 
 impl RevocationList {
+    pub fn new(sequence: u64, revoked: BTreeMap<NodeId, u64>) -> Self {
+        Self { sequence, revoked }
+    }
+
     pub fn covers(&self, node: &NodeId, serial: u64) -> bool {
         self.revoked.get(node).is_some_and(|last| serial <= *last)
     }
@@ -344,7 +358,7 @@ impl RevocationList {
             }
             revoked.insert(id, r.u64()?);
         }
-        r.finish()?;
+        params::check(r.rest())?;
         Ok(Self { sequence, revoked })
     }
 }
@@ -354,10 +368,10 @@ pub(crate) fn fuzz_bodies(data: &[u8]) {
     if let Ok(m) = Member::decode(data)
         && let Ok(encoded) = m.encode()
     {
-        assert_eq!(encoded, data);
+        assert!(data.starts_with(&encoded));
     }
     if let Ok(list) = RevocationList::decode(data) {
-        assert_eq!(list.encode().unwrap(), data);
+        assert!(data.starts_with(&list.encode().unwrap()));
     }
 }
 
@@ -396,6 +410,28 @@ mod tests {
         assert_eq!(restored.id(), key.id());
         assert_eq!(key.id().to_string().parse::<NetworkId>(), Ok(key.id()));
         assert!(key.id().to_string().parse::<NodeId>().is_err());
+    }
+
+    /// Later versions can say more, without old ones refusing everything.
+    #[test]
+    fn additions_are_ignored_unless_they_are_required() {
+        let key = NetworkKey::generate().unwrap();
+        let with = |mut body: Vec<u8>, last: u16| {
+            params::put(&mut body, 1, b"name=alice");
+            params::put(&mut body, last, b"more");
+            body
+        };
+        let list = RevocationList::new(7, [(node(3), 1)].into());
+        for (last, is_known) in
+            [(2, true), (params::PRIVATE, true), (params::REQUIRED, false), (u16::MAX, false)]
+        {
+            let cert = key.sign(CERTIFICATE, &with(member(1).encode().unwrap(), last)).unwrap();
+            let read = Member::verify(&cert, &key.id(), &node(1), None, NOW);
+            assert_eq!(read.ok(), is_known.then(|| member(1)), "{last}");
+            let signed = key.sign(REVOCATION, &with(list.encode().unwrap(), last)).unwrap();
+            let read = RevocationList::verify(&signed, &key.id());
+            assert_eq!(read.ok(), is_known.then(|| list.clone()), "{last}");
+        }
     }
 
     #[test]

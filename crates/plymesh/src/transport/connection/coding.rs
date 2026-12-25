@@ -16,22 +16,24 @@ use std::time::Duration;
 
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::session::{MAX_PAYLOAD, PathId};
-use plymesh_proto::{MAX_PACKET, Time, hash_of_name};
+use plymesh_proto::{MAX_PACKET, Time, hash_of_name, params};
 
 use super::super::congestion::MAX_ACK_DELAY;
-use super::super::frame::{CodeId, Frame, MAX_CHANNELS, Violation, put_number, put_restored};
+use super::super::frame::{CodeId, Frame, MAX_CHANNELS, Violation, put_restored};
 use super::super::path::{Content, Outcome, PacketId, Path, UnitId};
 use super::super::ranges::RangeSet;
 use super::paths::Role;
 use super::traffic::Carriers;
 use super::{Connection, NUMBERED_OVERHEAD};
 use crate::coding::{
-    Code, Decoder, Encoder, Limits, MAX_REPAIR, MAX_UNIT, ReedSolomon, Repair, Wanted,
+    Code, Context, Decoder, Encoder, MAX_REPAIR, MAX_UNIT, ReedSolomon, Repair, Wanted, are_allowed,
 };
 use crate::policy::Mode;
 
 /// Codes that a node tells its peers about.
 pub const MAX_CODES: usize = 4;
+/// Codes of the peer that a frame can refer to.
+pub const MAX_PEER_CODES: usize = 16;
 /// Units after which there are repairs, even if more follow.
 const MAX_GROUP: usize = 32;
 /// The same after this time.
@@ -55,9 +57,12 @@ const REPORTS: u8 = 3;
 /// Restored units that are reported.
 const MAX_REPORTED: u64 = 128;
 
+/// What stands for the name of a code in the handshake.
+pub type CodeHash = [u8; 8];
+
 /// Codes of this node, the preferred ones first.
 #[derive(Clone)]
-pub struct Codes(Arc<[(u64, Arc<dyn Code>)]>);
+pub struct Codes(Arc<[(CodeHash, Arc<dyn Code>)]>);
 
 impl Default for Codes {
     fn default() -> Self {
@@ -66,30 +71,33 @@ impl Default for Codes {
 }
 
 impl Codes {
-    /// Adds the one that is always there. Fails if there are too many.
-    pub fn new(codes: impl IntoIterator<Item = Arc<dyn Code>>) -> Option<Self> {
-        let mut all: Vec<(u64, Arc<dyn Code>)> = Vec::new();
+    /// Adds the one that is always there. The error says what is wrong.
+    pub fn new(codes: impl IntoIterator<Item = Arc<dyn Code>>) -> Result<Self, &'static str> {
+        let mut all: Vec<(CodeHash, Arc<dyn Code>)> = Vec::new();
         for code in codes.into_iter().chain([Arc::new(ReedSolomon) as Arc<dyn Code>]) {
             let id = hash_of_name(code.name());
-            if all.iter().all(|(i, _)| *i != id) {
-                all.push((id, code));
+            // Which one is meant would be unclear.
+            if all.iter().any(|(i, _)| *i == id) {
+                return Err("two codes have the same name");
             }
+            all.push((id, code));
         }
-        (all.len() <= MAX_CODES).then(|| Self(all.into()))
+        if all.len() > MAX_CODES {
+            return Err("at most three codes can be added");
+        }
+        Ok(Self(all.into()))
     }
 
     /// Adds them to [`Settings::encode`](super::Settings::encode).
     pub fn encode(&self, out: &mut Vec<u8>) {
-        for (key, (id, _)) in (super::CODES..).zip(&*self.0) {
-            put_number(out, key);
-            put_number(out, *id);
-        }
+        let ids: Vec<_> = self.0.iter().flat_map(|(id, _)| *id).collect();
+        params::put(out, super::key::CODES, &ids);
     }
 
     /// The first one that the peer also has, and its place in the list of the peer.
-    fn choose(&self, peer: &[Option<u64>]) -> Option<(u8, Arc<dyn Code>)> {
+    fn choose(&self, peer: &[CodeHash]) -> Option<(u8, Arc<dyn Code>)> {
         self.0.iter().find_map(|(id, code)| {
-            let place = peer.iter().position(|p| *p == Some(*id))?;
+            let place = peer.iter().position(|p| p == id)?;
             Some((place as u8, code.clone()))
         })
     }
@@ -180,7 +188,7 @@ pub(super) struct Coding {
 }
 
 impl Coding {
-    pub fn new(codes: Codes, peer: &[Option<u64>]) -> Self {
+    pub fn new(codes: Codes, peer: &[CodeHash]) -> Self {
         Self {
             code: codes.choose(peer),
             codes,
@@ -221,7 +229,7 @@ impl Coding {
         let (_, code) = self.codes.0.get(usize::from(id.code)).ok_or(Violation("unknown code"))?;
         let r = self.receivers.entry(id.channel).or_insert_with(|| Receiver {
             code: id.code,
-            decoder: code.decoder(Limits::default()),
+            decoder: code.decoder(&Context::default()),
             restored: RangeSet::default(),
             reports: 0,
         });
@@ -262,6 +270,13 @@ impl Coding {
 
     fn has_lost(&self) -> bool {
         self.senders.values().any(|s| !s.lost.is_empty())
+    }
+}
+
+fn check_restored(restored: Vec<(u64, Vec<u8>)>) -> Result<Vec<(u64, Vec<u8>)>, Violation> {
+    match are_allowed(&restored, &Context::default()) {
+        true => Ok(restored),
+        false => Err(Violation("too much was restored")),
     }
 }
 
@@ -326,7 +341,7 @@ impl Connection {
         path.last_is_unit(unit.id);
         let packet = (path.id, path.last_number().unwrap_or_default());
         let s = self.coding.senders.entry(unit.id.channel).or_insert_with(|| Sender {
-            encoder: code.encoder(),
+            encoder: code.encoder(&Context::default()),
             next: 0,
             units: BTreeMap::new(),
             lost: BTreeSet::new(),
@@ -598,7 +613,8 @@ impl Connection {
         if data.len() > MAX_UNIT {
             return Err(Violation("unit too large"));
         }
-        Ok(self.coding.receiver(code)?.decoder.unit(number, data))
+        let restored = self.coding.receiver(code)?.decoder.unit(number, data);
+        check_restored(restored)
     }
 
     pub(super) fn on_repair(
@@ -607,7 +623,7 @@ impl Connection {
         data: &[u8],
     ) -> Result<Vec<(u64, Vec<u8>)>, Violation> {
         let restored = self.coding.receiver(code)?.decoder.repair(data);
-        restored.map_err(|_| Violation("invalid repair"))
+        check_restored(restored.map_err(|_| Violation("invalid repair"))?)
     }
 
     /// Something was restored, and will be reported.

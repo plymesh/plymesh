@@ -1,8 +1,8 @@
 //! Authentication messages and what their signatures cover.
 
-use crate::Error;
 use crate::identity::{MLDSA_PK, MLDSA_SIG, NodeId, PublicKeys, SUITE, Signatures};
 use crate::wire::{Reader, Writer};
+use crate::{Error, params};
 
 pub(crate) const VERSION: u16 = 0;
 pub(crate) const MAX_AUTH: usize = 8 * 1024;
@@ -136,5 +136,6 @@ pub(crate) fn decode(buf: &[u8], expected: Role) -> Result<(Claims, Signatures),
     };
     let sigs = Signatures { ed25519: r.array()?, mldsa: r.array::<MLDSA_SIG>()? };
     r.finish()?;
+    params::check(&claims.params)?;
     Ok((claims, sigs))
 }

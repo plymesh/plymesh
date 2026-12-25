@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::session::{Event, MAX_PAYLOAD, PathId, Session, Signal};
-use plymesh_proto::{Error, Time};
+use plymesh_proto::{Error, Time, params};
 
 use super::buffer::{RecvBuffer, SendBuffer};
 use super::congestion::Congestion;
@@ -24,7 +24,7 @@ use super::probe::Prober;
 use crate::nics::Nics;
 use crate::policy::Rules;
 use classes::Load;
-use coding::Coding;
+use coding::{CodeHash, Coding, MAX_PEER_CODES};
 use paths::{Role, TcpTarget, Turn};
 use traffic::{Carriers, Flow, Selection};
 use trials::Trial;
@@ -97,7 +97,7 @@ impl Default for Settings {
 }
 
 /// What the peer must know before the first message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Params {
     max_data: u64,
     max_stream_data: u64,
@@ -106,24 +106,37 @@ struct Params {
     /// What it understands beyond the first version, as bits.
     features: u64,
     /// The names of its codes, see [`Codes`].
-    codes: [Option<u64>; coding::MAX_CODES],
+    codes: Vec<CodeHash>,
+}
+
+/// Keys of the [`params`]. The first ones are numbers.
+mod key {
+    pub const MAX_DATA: u16 = 1;
+    pub const MAX_STREAM_DATA: u16 = 2;
+    pub const MAX_STREAMS: u16 = 3;
+    pub const IDLE_TIMEOUT: u16 = 4;
+    pub const FEATURES: u16 = 5;
+    pub const CODES: u16 = 6;
 }
 
 /// Numbered datagrams.
 const NUMBERED: u64 = 1;
-/// The key of the first code, which follows on all others.
-const CODES: u64 = 6;
 
 impl Settings {
-    /// To be sent in the handshake: pairs of a key and a number.
+    /// To be sent in the handshake.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        let idle = self.idle_timeout.as_millis() as u64;
         let [stream, connection] = self.windows();
-        let values = [connection.size, stream.size, self.max_streams, idle, NUMBERED];
-        for (key, value) in (1..).zip(values) {
-            put_number(&mut out, key);
-            put_number(&mut out, value);
+        for (key, n) in [
+            (key::MAX_DATA, connection.size),
+            (key::MAX_STREAM_DATA, stream.size),
+            (key::MAX_STREAMS, self.max_streams),
+            (key::IDLE_TIMEOUT, self.idle_timeout.as_millis() as u64),
+            (key::FEATURES, NUMBERED),
+        ] {
+            let mut value = Vec::new();
+            put_number(&mut value, n);
+            params::put(&mut out, key, &value);
         }
         out
     }
@@ -172,29 +185,22 @@ impl Window {
 
 impl Params {
     fn decode(bytes: &[u8]) -> Result<Self, Violation> {
-        let mut r = frame::Reader(bytes);
-        let mut values = [None; CODES as usize - 1 + coding::MAX_CODES];
-        while !r.0.is_empty() {
-            let (key, value) = (r.number()?, r.number()?);
-            // Others are from later versions and can be ignored.
-            if let Some(v) = key.checked_sub(1).and_then(|k| values.get_mut(k as usize)) {
-                *v = Some(value);
-            }
-        }
-        let [
-            Some(max_data),
-            Some(max_stream_data),
-            Some(max_streams),
-            Some(idle),
-            more,
-            codes @ ..,
-        ] = values
-        else {
-            return Err(Violation("missing parameters"));
+        let number = |key| {
+            // Something may follow on the number in later versions.
+            let value = params::get(bytes, key);
+            value.map(|v| frame::Reader(v).number()).transpose()
         };
-        let idle_timeout = Duration::from_millis(idle.max(1000));
-        let features = more.unwrap_or(0);
-        Ok(Self { max_data, max_stream_data, max_streams, idle_timeout, features, codes })
+        let needed = |key| number(key)?.ok_or(Violation("missing parameter"));
+        let codes = params::get(bytes, key::CODES).unwrap_or_default();
+        Ok(Self {
+            max_data: needed(key::MAX_DATA)?,
+            max_stream_data: needed(key::MAX_STREAM_DATA)?,
+            max_streams: needed(key::MAX_STREAMS)?,
+            idle_timeout: Duration::from_millis(needed(key::IDLE_TIMEOUT)?.max(1000)),
+            features: number(key::FEATURES)?.unwrap_or(0),
+            // Later ones cannot be named in a frame.
+            codes: codes.as_chunks().0.iter().take(MAX_PEER_CODES).copied().collect(),
+        })
     }
 }
 
@@ -1005,6 +1011,8 @@ impl Connection {
                     self.opening.wake();
                 }
                 Frame::Datagram(data) => self.on_datagram(data, now),
+                // From a later version, or another program.
+                Frame::Unknown { .. } => {}
             }
         }
         for (channel, (number, data)) in restored {

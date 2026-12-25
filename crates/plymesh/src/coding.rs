@@ -12,6 +12,10 @@
 //! limit its memory and the time it takes, whatever arrives. The feature `testing` provides
 //! `coding::testing::check` for that.
 //!
+//! Codes are part of the program, and nothing checks what they compute: one can read and change
+//! everything that it protects. Its decoder gets whatever the peer sends, so it must be as
+//! careful as any other parser. Only use codes that you trust.
+//!
 //! This interface may still change.
 
 use std::fmt;
@@ -38,13 +42,41 @@ pub trait Code: Send + Sync + 'static {
     /// Tells it from all others, for example `example.com/my-code/1`. Both nodes use a code
     /// only if it has the same name, so change it if what is sent changes.
     fn name(&self) -> &str;
-    fn encoder(&self) -> Box<dyn Encoder>;
-    fn decoder(&self, limits: Limits) -> Box<dyn Decoder>;
+    fn encoder(&self, context: &Context) -> Box<dyn Encoder>;
+    fn decoder(&self, context: &Context) -> Box<dyn Decoder>;
+}
+
+/// What a code must know about the connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Context {
+    /// Largest unit, in bytes. At most [`MAX_UNIT`].
+    pub max_unit: usize,
+    /// Largest repair, in bytes. At most [`MAX_REPAIR`].
+    pub max_repair: usize,
+    /// Units that a decoder may keep. If something new arrives, it has to forget the oldest.
+    /// It must not return more at once either.
+    pub kept_units: usize,
+    /// The same for repairs.
+    pub kept_repairs: usize,
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Self { max_unit: MAX_UNIT, max_repair: MAX_REPAIR, kept_units: 128, kept_repairs: 128 }
+    }
+}
+
+/// Whether a decoder may return this. The peer decides what goes into it, so without a limit
+/// it could use up the memory.
+pub(crate) fn are_allowed(restored: &[(u64, Vec<u8>)], context: &Context) -> bool {
+    let is_small = |(_, data): &(u64, Vec<u8>)| data.len() <= context.max_unit;
+    restored.len() <= context.kept_units && restored.iter().all(is_small)
 }
 
 /// Computes repairs.
 pub trait Encoder: Send {
-    /// A unit was sent for the first time. It has at most [`MAX_UNIT`] bytes.
+    /// A unit was sent for the first time.
     fn sent(&mut self, number: u64, data: &[u8]);
 
     /// The peer has these units, so they need no protection any more.
@@ -91,25 +123,18 @@ impl Wanted {
 
 /// Helps to restore units.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Repair {
-    /// At most [`MAX_REPAIR`] bytes.
+    /// At most [`Context::max_repair`] bytes.
     pub data: Vec<u8>,
     /// Contains all units it can help to restore. While it is on its way, one of them that was
     /// lost is not sent again.
     pub covers: Range<u64>,
 }
 
-/// What a decoder may keep. If something new arrives, it has to forget the oldest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Limits {
-    pub units: usize,
-    pub repairs: usize,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self { units: 128, repairs: 128 }
+impl Repair {
+    pub fn new(data: Vec<u8>, covers: Range<u64>) -> Self {
+        Self { data, covers }
     }
 }
 

@@ -27,7 +27,7 @@ use crate::identity::{NodeId, SecretKey};
 use crate::session::{self, Session};
 use crate::tls::{self, TlsConfig};
 use crate::wire::Writer;
-use crate::{Error, Time};
+use crate::{Error, Time, params};
 
 /// Most bytes accepted from the peer in one handshake, including TLS overhead.
 const MAX_RECEIVED: usize = 16 * 1024;
@@ -69,8 +69,9 @@ impl Config {
         Ok(self)
     }
 
-    /// Opaque bytes delivered to the peer, encrypted and authenticated.
+    /// [`params`] delivered to the peer, encrypted and authenticated.
     pub fn with_params(mut self, params: &[u8]) -> Result<Self, Error> {
+        params::check(params)?;
         if params.len() > MAX_PARAMS {
             return Err(Error::TooLarge);
         }

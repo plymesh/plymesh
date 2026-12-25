@@ -57,7 +57,7 @@ fn both_sides_agree() {
     let (a, b) = (config(), config());
     let (mut i, mut r) = establish(&a, &b);
     assert_eq!((i.peer, r.peer), (b.node_id(), a.node_id()));
-    assert_eq!((&i.params[..], &r.params[..]), (&b"params"[..], &b"params"[..]));
+    assert_eq!((&i.params[..], &r.params[..]), (PARAMS, PARAMS));
     assert_talk(&mut i, &mut r);
 }
 

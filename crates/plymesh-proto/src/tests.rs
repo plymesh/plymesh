@@ -13,10 +13,12 @@ use crate::identity::SecretKey;
 use crate::{Error, Time};
 
 const NOW: Time = Time::from_secs(1000);
+/// One with the key 1.
+const PARAMS: &[u8] = b"\0\x01\0\x06params";
 
 fn config() -> Config {
     let key = Arc::new(SecretKey::generate().unwrap());
-    Config::new(key, Purpose::EndToEnd, b"test/1").unwrap().with_params(b"params").unwrap()
+    Config::new(key, Purpose::EndToEnd, b"test/1").unwrap().with_params(PARAMS).unwrap()
 }
 
 fn accept_all() -> Accept {

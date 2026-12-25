@@ -91,8 +91,12 @@ def renew(request):
 
 
 def leave(request):
-    print(f"{request['node']} left after {request['bytes']} bytes")
+    print(f"{request['node']} left after {request['sent_bytes']} bytes")
     return {}
+
+
+# Later versions of the relay may tell more, which can be ignored.
+EVENTS = {"join": join, "renew": renew, "leave": leave}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -113,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         request = json.loads(body)
         # An error here ends the connection, and the relay tries again later.
-        answer = {"join": join, "renew": renew, "leave": leave}[request["event"]](request)
+        answer = EVENTS.get(request["event"], lambda _: {})(request)
         answer = json.dumps(answer).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

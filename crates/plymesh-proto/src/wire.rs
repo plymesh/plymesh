@@ -6,6 +6,13 @@ use crate::Error;
 #[derive(Default)]
 pub(crate) struct Writer(Vec<u8>);
 
+impl From<Vec<u8>> for Writer {
+    /// Appends to what is there.
+    fn from(start: Vec<u8>) -> Self {
+        Self(start)
+    }
+}
+
 impl Writer {
     pub fn new() -> Self {
         Self::default()

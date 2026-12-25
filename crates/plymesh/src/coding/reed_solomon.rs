@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use super::{Code, Decoder, Encoder, Invalid, Limits, MAX_REPAIR, Repair, Wanted};
+use super::{Code, Context, Decoder, Encoder, Invalid, MAX_REPAIR, Repair, Wanted};
 
 /// Most units in one group.
 const MAX_GROUP: usize = 32;
@@ -26,12 +26,12 @@ impl Code for ReedSolomon {
         "rs"
     }
 
-    fn encoder(&self) -> Box<dyn Encoder> {
+    fn encoder(&self, _: &Context) -> Box<dyn Encoder> {
         Box::<Sender>::default()
     }
 
-    fn decoder(&self, limits: Limits) -> Box<dyn Decoder> {
-        Box::new(Receiver { limits, units: BTreeMap::new(), next: 0, repairs: Vec::new() })
+    fn decoder(&self, context: &Context) -> Box<dyn Decoder> {
+        Box::new(Receiver::new(context.clone()))
     }
 }
 
@@ -129,7 +129,7 @@ impl Encoder for Sender {
                 for (i, unit) in group.iter().enumerate() {
                     add_unit(&mut data[HEADER..], unit, factor(n, i));
                 }
-                out.push(Repair { data, covers: first..self.first });
+                out.push(Repair::new(data, first..self.first));
             }
         }
         out
@@ -144,7 +144,7 @@ struct Waiting {
 }
 
 struct Receiver {
-    limits: Limits,
+    context: Context,
     units: BTreeMap<u64, Vec<u8>>,
     /// Follows on the newest unit that is known to exist.
     next: u64,
@@ -152,13 +152,17 @@ struct Receiver {
 }
 
 impl Receiver {
+    fn new(context: Context) -> Self {
+        Self { context, units: BTreeMap::new(), next: 0, repairs: Vec::new() }
+    }
+
     fn oldest(&self) -> u64 {
-        self.next.saturating_sub(self.limits.units as u64)
+        self.next.saturating_sub(self.context.kept_units as u64)
     }
 
     fn insert(&mut self, number: u64, data: Vec<u8>) {
         self.units.insert(number, data);
-        while self.units.len() > self.limits.units {
+        while self.units.len() > self.context.kept_units {
             self.units.pop_first();
         }
     }
@@ -250,7 +254,7 @@ impl Decoder for Receiver {
         if group.start < self.oldest() || is_known {
             return Ok(Vec::new());
         }
-        if self.repairs.len() >= self.limits.repairs {
+        if self.repairs.len() >= self.context.kept_repairs {
             self.repairs.remove(0);
         }
         self.repairs.push(Waiting { group: group.clone(), number, data: data.to_vec() });
@@ -277,7 +281,7 @@ mod tests {
     }
 
     fn group(first: u64, count: u64) -> Vec<Repair> {
-        let mut e = ReedSolomon.encoder();
+        let mut e = ReedSolomon.encoder(&Context::default());
         (first..first + count).for_each(|n| e.sent(n, &unit(n)));
         let out = e.repair(Wanted::new(count as usize, false));
         assert_eq!(out.len(), count as usize);
@@ -291,7 +295,7 @@ mod tests {
         for count in [1, 2, 5, 32] {
             for seed in 0..60_u64 {
                 let repairs = group(1000, count);
-                let mut d = ReedSolomon.decoder(Limits::default());
+                let mut d = ReedSolomon.decoder(&Context::default());
                 let mut order: Vec<_> = (0..2 * count).collect();
                 let factor = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(2 * seed + 1);
                 order.sort_by_key(|n| (n + 1).wrapping_mul(factor));
@@ -319,7 +323,7 @@ mod tests {
 
     #[test]
     fn long_groups_are_divided() {
-        let mut e = ReedSolomon.encoder();
+        let mut e = ReedSolomon.encoder(&Context::default());
         (0..70).for_each(|n| e.sent(n, &unit(n)));
         let out = e.repair(Wanted::new(40, false));
         let covers: Vec<_> = out.iter().map(|r| r.covers.clone()).collect();
@@ -328,7 +332,7 @@ mod tests {
 
     #[test]
     fn what_expired_is_left_out() {
-        let mut e = ReedSolomon.encoder();
+        let mut e = ReedSolomon.encoder(&Context::default());
         (0..5).for_each(|n| e.sent(n, &unit(n)));
         e.expired(0..2);
         e.expired(3..4);
@@ -341,8 +345,8 @@ mod tests {
 
     #[test]
     fn memory_is_limited() {
-        let limits = Limits { units: 10, repairs: 5 };
-        let mut d = Receiver { limits, units: BTreeMap::new(), next: 0, repairs: Vec::new() };
+        let mut d =
+            Receiver::new(Context { kept_units: 10, kept_repairs: 5, ..Context::default() });
         for n in 0..100 {
             assert!(d.unit(n * 3, &[1]).is_empty());
             assert_eq!(d.repair(&group(n * 40, 3)[0].data), Ok(Vec::new()));
@@ -358,7 +362,7 @@ mod tests {
     #[test]
     fn nonsense_is_rejected() {
         let good = &group(5, 3)[2].data;
-        let mut d = ReedSolomon.decoder(Limits::default());
+        let mut d = ReedSolomon.decoder(&Context::default());
         for (at, value) in [(0, 0x40), (8, 32), (8, 1), (9, 3)] {
             let mut bad = good.clone();
             bad[at] = value;

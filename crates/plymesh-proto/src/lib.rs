@@ -14,6 +14,7 @@
 //! | [`session`] | Encrypted packets, replay protection and key updates |
 //! | [`simultaneous`] | Settles on one session when both sides connect at once |
 //! | [`membership`] | Networks, certificates of their members and revocation |
+//! | [`params`] | Values that later versions can add to |
 //! | [`carrier`] | Packet framing for stream carriers |
 //! | [`websocket`] | A stream carrier that looks like HTTPS |
 //! | [`control`] | Messages to and from relays, and candidate addresses |
@@ -38,6 +39,7 @@ pub mod listener;
 pub mod membership;
 pub mod mesh;
 mod packet;
+pub mod params;
 pub mod peering;
 pub mod proxy;
 mod replay;
@@ -51,10 +53,10 @@ pub use error::Error;
 pub use packet::{Forwarded, GroupTag, MAX_DATAGRAM, MAX_PACKET, RelayAddress, RelayTag, Relayed};
 
 /// Stands for the name of an extension, so that both sides can tell which ones the other has.
-/// This is the start of its SHA-256, with 62 bits.
-pub fn hash_of_name(name: &str) -> u64 {
+/// This is the start of its SHA-256.
+pub fn hash_of_name(name: &str) -> [u8; 8] {
     let [a, b, c, d, e, f, g, h, ..] = handshake::sha256(name.as_bytes());
-    u64::from_be_bytes([a, b, c, d, e, f, g, h]) >> 2
+    [a, b, c, d, e, f, g, h]
 }
 
 /// Monotonic time since an arbitrary origin chosen by the caller.

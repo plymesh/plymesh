@@ -9,8 +9,10 @@ use plymesh_proto::control::{MAX_CREDENTIAL, MAX_TOKEN};
 use plymesh_proto::identity::NodeId;
 
 /// A relay. The text form is `<node ID>@<host>:<port>`, with further addresses
-/// separated by commas.
+/// separated by commas. Between them can be `<name>=<value>`, which is ignored, for ways to
+/// reach the relay that later versions know.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub struct RelayAddr {
     /// Proves that this is the right relay.
     pub node: NodeId,
@@ -29,7 +31,9 @@ impl RelayAddr {
 ///
 /// The text form is the node ID, followed by `?` and parameters separated by `&`:
 /// `relay=` with a [`RelayAddr`], and `addr=` for UDP or `tcp=` with an IP address and port.
+/// Other parameters are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub struct NodeAddr {
     pub node: NodeId,
     /// Relays the node is connected to.
@@ -86,13 +90,18 @@ impl fmt::Display for RelayAddr {
     }
 }
 
-impl FromStr for RelayAddr {
-    type Err = InvalidAddr;
+fn is_name(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
 
-    fn from_str(s: &str) -> Result<Self, InvalidAddr> {
+impl RelayAddr {
+    /// Returns nothing if there are only ways that later versions know.
+    fn read(s: &str) -> Result<Option<Self>, InvalidAddr> {
         let (node, hosts) = s.split_once('@').ok_or(InvalidAddr("a relay needs `@`"))?;
         let node = node.parse().map_err(|_| InvalidAddr("not a node ID"))?;
-        let hosts: Vec<_> = hosts.split(',').map(str::to_owned).collect();
+        let known =
+            hosts.split(',').filter(|h| !h.split_once('=').is_some_and(|(n, _)| is_name(n)));
+        let hosts: Vec<_> = known.map(str::to_owned).collect();
         for host in &hosts {
             let port = host.rsplit_once(':').filter(|(name, _)| !name.is_empty());
             if port.is_none_or(|(_, port)| port.parse::<u16>().is_err()) {
@@ -102,7 +111,15 @@ impl FromStr for RelayAddr {
                 return Err(InvalidAddr("not a host name"));
             }
         }
-        Ok(Self { node, hosts })
+        Ok((!hosts.is_empty()).then_some(Self { node, hosts }))
+    }
+}
+
+impl FromStr for RelayAddr {
+    type Err = InvalidAddr;
+
+    fn from_str(s: &str) -> Result<Self, InvalidAddr> {
+        Self::read(s)?.ok_or(InvalidAddr("no known way to reach the relay"))
     }
 }
 
@@ -127,7 +144,7 @@ impl FromStr for NodeAddr {
         let mut out = Self::new(node.parse().map_err(|_| InvalidAddr("not a node ID"))?);
         for p in params.split('&').filter(|p| !p.is_empty()) {
             match p.split_once('=') {
-                Some(("relay", v)) => drop(out.relays.insert(v.parse()?)),
+                Some(("relay", v)) => out.relays.extend(RelayAddr::read(v)?),
                 Some((kind @ ("addr" | "tcp"), v)) => {
                     let addr = v.parse().map_err(|_| InvalidAddr("not an IP address and port"))?;
                     let set = if kind == "tcp" { &mut out.tcp } else { &mut out.direct };
@@ -209,6 +226,12 @@ mod tests {
         }
         let later = format!("{addr}&quantum=yes");
         assert_eq!(later.parse(), Ok(addr));
+        let later = format!("{},quic=relay.example.org:444", relay);
+        assert_eq!(later.parse(), Ok(relay));
+        // The node may have other relays, or can be looked up.
+        let later = format!("{}@quic=relay.example.org:444", ids[1]);
+        assert!(later.parse::<RelayAddr>().is_err());
+        assert_eq!(format!("{}?relay={later}", ids[0]).parse(), Ok(NodeAddr::new(ids[0])));
     }
 
     #[test]

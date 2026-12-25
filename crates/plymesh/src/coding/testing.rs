@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use super::{Code, Decoder, Encoder, Limits, MAX_REPAIR, MAX_UNIT, Wanted};
+use super::{Code, Context, Decoder, Encoder, MAX_REPAIR, MAX_UNIT, Wanted, are_allowed};
 
 /// Most time for one call. It is much more than a good code needs, for slow computers.
 const MAX_TIME: Duration = Duration::from_millis(50);
@@ -97,7 +97,8 @@ pub fn check(code: &dyn Code) -> Vec<Report> {
 
 fn run(code: &dyn Code, clock: &Clock, loss: u32, two_paths: bool) -> Report {
     let mut random = Random(0x1234_5678_9abc_def1 + u64::from(loss));
-    let (mut encoder, mut decoder) = (code.encoder(), code.decoder(Limits::default()));
+    let context = Context::default();
+    let (mut encoder, mut decoder) = (code.encoder(&context), code.decoder(&context));
     let mut units = Units::new();
     let mut way: VecDeque<(u64, Packet)> = VecDeque::new();
     let mut report = Report { loss, two_paths, units: 0, repairs: 0, lost: 0, restored: 0 };
@@ -190,12 +191,13 @@ fn receive(
 /// Units and repairs that no encoder made. The result does not matter, but it must come soon.
 fn hostile(code: &dyn Code, clock: &Clock) {
     let mut random = Random(0xfedc_ba98_7654_3211);
+    let context = Context::default();
     let make = |encoder: &mut dyn Encoder, first: u64, count: u64| {
         (first..first + count).for_each(|n| encoder.sent(n, &[n as u8; MAX_UNIT]));
         encoder.repair(Wanted::new(count as usize, false))
     };
     for _ in 0..20 {
-        let (mut encoder, mut decoder) = (code.encoder(), code.decoder(Limits::default()));
+        let (mut encoder, mut decoder) = (code.encoder(&context), code.decoder(&context));
         let mut first = 0;
         for _ in 0..200 {
             let count = 1 + random.below(40);
@@ -215,7 +217,9 @@ fn hostile(code: &dyn Code, clock: &Clock) {
                     2 => r.data = (0..random.below(1000)).map(|_| random.next() as u8).collect(),
                     _ => {}
                 }
-                let _ = clock.time("Decoder::repair", || decoder.repair(&r.data));
+                if let Ok(restored) = clock.time("Decoder::repair", || decoder.repair(&r.data)) {
+                    assert!(are_allowed(&restored, &context), "too much was restored at once");
+                }
             }
             let number = match random.below(4) {
                 0 => random.next() << 14,
@@ -223,8 +227,7 @@ fn hostile(code: &dyn Code, clock: &Clock) {
             };
             let data = vec![1; random.below(MAX_UNIT as u64 + 1) as usize];
             let restored = clock.time("Decoder::unit", || decoder.unit(number, &data));
-            let size: usize = restored.iter().map(|(_, d)| d.len()).sum();
-            assert!(size <= 256 * MAX_UNIT, "too much was restored at once");
+            assert!(are_allowed(&restored, &context), "too much was restored at once");
         }
     }
 }

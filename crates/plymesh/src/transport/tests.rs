@@ -18,7 +18,7 @@ use plymesh_proto::session::{Session, Signal};
 use super::congestion::Congestion;
 use super::connection::*;
 use super::frame::{Ack, CodeId, Frame};
-use crate::coding::{Code, ReedSolomon, Wanted};
+use crate::coding::{Code, Context, ReedSolomon, Wanted};
 use crate::policy::{Policy, Rules, Tier};
 use plymesh_proto::control::{Candidate, Candidates, Transport};
 
@@ -749,7 +749,7 @@ fn old_versions_get_datagrams_without_numbers() {
     let [a, b] = sessions();
     let settings = Settings::default();
     let new = settings.encode();
-    let old = &new[..new.len() - 2];
+    let old = &new[..new.len() - 5];
     let connect = |session, side, params: &[u8]| {
         connect(session, side, remote(), params, settings, Codes::default())
     };
@@ -767,6 +767,19 @@ fn old_versions_get_datagrams_without_numbers() {
     let [a, b] = pair();
     let (mut sender, mut receiver) = (a, b);
     count(&mut receiver, &mut sender, true);
+}
+
+/// Only those whose length is known.
+#[test]
+fn frames_of_later_versions_are_ignored() {
+    let (mut peer, mut victim) = Hostile::new(Settings::default());
+    let unknown = |kind| Frame::Unknown { kind, data: b"later" };
+    peer.frames(&mut victim, &[unknown(64), stream(0, 0, b"ab", false), unknown(255)]);
+    assert_eq!(victim.error(), None);
+    let id = victim.accept(W).unwrap();
+    assert_eq!(victim.read(id, &mut [0; 9], W), Ok(2));
+    peer.frames(&mut victim, &[unknown(63)]);
+    assert!(matches!(victim.error(), Some(ConnectionError::Protocol(_))));
 }
 
 #[test]
@@ -891,11 +904,15 @@ struct Hostile {
 
 impl Hostile {
     fn new(settings: Settings) -> (Self, Connection) {
+        Self::with_codes(settings, Codes::default())
+    }
+
+    fn with_codes(settings: Settings, codes: Codes) -> (Self, Connection) {
         let [mut session, victim] = sessions();
         let path = session.open_path().unwrap();
         let mut params = Settings::default().encode();
         Codes::default().encode(&mut params);
-        let victim = connect(victim, true, remote(), &params, settings, Codes::default());
+        let victim = connect(victim, true, remote(), &params, settings, codes);
         (Self { session, path }, victim)
     }
 
@@ -990,7 +1007,7 @@ fn arbitrary_frames_do_no_harm() {
                 9 => Frame::Unit { code: id_of(n), number: m },
                 10 => Frame::Restored { channel: 0, ranges: vec![0..rng.below(3) + 1] },
                 11 | 12 => {
-                    let mut e = ReedSolomon.encoder();
+                    let mut e = ReedSolomon.encoder(&Context::default());
                     let mut unit = Vec::new();
                     stream(id, n, &data, false).encode(&mut unit);
                     // A single one is restored at once.

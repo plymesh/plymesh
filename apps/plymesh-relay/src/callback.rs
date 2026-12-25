@@ -24,7 +24,9 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 use crate::config::Callback;
-use crate::core::{AccessEvent, Answer, Question, Unavailable, UnixTime, VALID, is_group_name};
+use crate::core::{
+    AccessEvent, Answer, Question, Stay, Unavailable, UnixTime, VALID, is_group_name,
+};
 
 const MAX_RESPONSE: usize = 64 * 1024;
 /// Notices about nodes that left. More are dropped if the service is too slow for them.
@@ -34,8 +36,6 @@ const LEAVING_WAITING: usize = 1000;
 const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 /// If the service does not say how long its answer is valid.
 const DEFAULT_VALID: u64 = 600;
-/// One megabit per second, in bytes.
-const MBIT: u64 = 125_000;
 
 /// Where the service is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,16 +117,26 @@ struct Request<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    bytes: Option<u64>,
+    since: Option<UnixTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sent_bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct Response {
     allow: bool,
     group: Option<String>,
-    rate_mbit: Option<u64>,
+    rate_kbit: Option<u64>,
     valid_seconds: Option<u64>,
     reason: Option<String>,
+}
+
+impl<'a> Request<'a> {
+    fn add(&mut self, stay: &'a Stay) {
+        self.group = Some(&stay.group);
+        self.since = Some(stay.since);
+        self.sent_bytes = Some(stay.sent);
+    }
 }
 
 fn write_request(relay: &NodeId, question: &Question) -> Vec<u8> {
@@ -138,7 +148,8 @@ fn write_request(relay: &NodeId, question: &Question) -> Vec<u8> {
         credential: None,
         address: None,
         group: None,
-        bytes: None,
+        since: None,
+        sent_bytes: None,
     };
     match &question.event {
         AccessEvent::Join { credential, address } => {
@@ -146,14 +157,13 @@ fn write_request(relay: &NodeId, question: &Question) -> Vec<u8> {
             r.credential = Some(credential);
             r.address = address.map(|a| a.to_string());
         }
-        AccessEvent::Renew { group } => {
+        AccessEvent::Renew(stay) => {
             r.event = "renew";
-            r.group = group.as_deref();
+            r.add(stay);
         }
-        AccessEvent::Leave { group, bytes } => {
+        AccessEvent::Leave(stay) => {
             r.event = "leave";
-            r.group = group.as_deref();
-            r.bytes = Some(*bytes);
+            r.add(stay);
         }
     }
     serde_json::to_vec(&r).expect("text and numbers can be written")
@@ -165,15 +175,19 @@ fn read_answer(body: &[u8]) -> Result<Answer, String> {
     if !r.allow {
         return Ok(Answer::Refuse { expired: r.reason.as_deref() == Some("expired") });
     }
-    if !r.group.as_deref().is_none_or(is_group_name) {
+    // Whoever forgets it must not let all customers reach each other.
+    let Some(group) = r.group else {
+        return Err("bad answer: `group` is missing".into());
+    };
+    if !is_group_name(&group) {
         return Err("bad answer: the name of the group is not allowed".into());
     }
     let valid = r.valid_seconds.unwrap_or(DEFAULT_VALID);
     if !VALID.contains(&valid) {
         debug!(valid, "the service wants an answer to be valid for an unusual time");
     }
-    let rate = r.rate_mbit.map(|mbit| mbit.saturating_mul(MBIT));
-    Ok(Answer::Allow { group: r.group, rate, valid })
+    let rate = r.rate_kbit.map(|kbit| kbit.saturating_mul(1000 / 8));
+    Ok(Answer::Allow { group, rate, valid })
 }
 
 struct Client {
@@ -489,21 +503,25 @@ mod tests {
     #[test]
     fn reads_answers() {
         let read = |text: &str| read_answer(text.as_bytes());
-        let allow = |group: Option<&str>, rate, valid| {
-            Ok(Answer::Allow { group: group.map(Into::into), rate, valid })
-        };
-        let all = r#"{"allow":true,"group":"a","rate_mbit":8,"valid_seconds":60,"more":[]}"#;
-        assert_eq!(read(all), allow(Some("a"), Some(1_000_000), 60));
-        assert_eq!(read(r#"{"allow":true}"#), allow(None, None, DEFAULT_VALID));
-        assert_eq!(read(r#"{"allow":true,"group":null}"#), allow(None, None, DEFAULT_VALID));
+        let allow = |rate, valid| Ok(Answer::Allow { group: "a".into(), rate, valid });
+        let all = r#"{"allow":true,"group":"a","rate_kbit":500,"valid_seconds":60,"more":[]}"#;
+        assert_eq!(read(all), allow(Some(62_500), 60));
+        assert_eq!(read(r#"{"allow":true,"group":"a"}"#), allow(None, DEFAULT_VALID));
         assert_eq!(read(r#"{"allow":false}"#), Ok(Answer::Refuse { expired: false }));
         let expired = r#"{"allow":false,"reason":"expired"}"#;
         assert_eq!(read(expired), Ok(Answer::Refuse { expired: true }));
-        for bad in ["", "{}", r#"{"allow":1}"#, r#"{"allow":true,"group":""}"#] {
+        for bad in [
+            "",
+            "{}",
+            r#"{"allow":1}"#,
+            r#"{"allow":true}"#,
+            r#"{"allow":true,"group":null}"#,
+            r#"{"allow":true,"group":""}"#,
+            r#"{"allow":true,"group":"a\tb"}"#,
+            r#"{"allow":true,"group":"a","rate_kbit":-1}"#,
+        ] {
             assert!(read(bad).is_err(), "{bad}");
         }
-        assert!(read(r#"{"allow":true,"group":"a\tb"}"#).is_err());
-        assert!(read(r#"{"allow":true,"rate_mbit":-1}"#).is_err());
     }
 
     #[test]
@@ -520,10 +538,10 @@ mod tests {
             start("join") + r#","credential":"a\"b","address":"[::1]:5"}"#
         );
         assert_eq!(
-            write(AccessEvent::Renew { group: Some("g".into()) }),
-            start("renew") + r#","group":"g"}"#
+            write(AccessEvent::Renew(Stay { group: "g".into(), since: 5, sent: 0 })),
+            start("renew") + r#","group":"g","since":5,"sent_bytes":0}"#
         );
-        let leave = AccessEvent::Leave { group: None, bytes: 7 };
-        assert_eq!(write(leave), start("leave") + r#","bytes":7}"#);
+        let leave = AccessEvent::Leave(Stay { group: "g".into(), since: 5, sent: 7 });
+        assert_eq!(write(leave), start("leave") + r#","group":"g","since":5,"sent_bytes":7}"#);
     }
 }

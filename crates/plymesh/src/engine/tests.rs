@@ -177,7 +177,7 @@ impl FakeRelay {
 
     fn with_features(key: Arc<SecretKey>, features: &[u8]) -> Self {
         let config = handshake::Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL);
-        let config = config.unwrap().with_params(features).unwrap();
+        let config = config.unwrap().with_params(&control::feature::encode(features)).unwrap();
         let accept = Arc::new(|_, _: &NodeId, _: &[u8]| Decision::Accept(Standing::Idle));
         let listener = Listener::new(config, Limits::default(), accept).unwrap();
         Self {

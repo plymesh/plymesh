@@ -317,7 +317,7 @@ impl Relay {
         Ok(Self {
             node,
             config: Config::new(key, Purpose::Relay, control::RELAY_PROTOCOL)?
-                .with_params(&[feature::LIMITS])?,
+                .with_params(&feature::encode(&[feature::LIMITS]))?,
             nics,
             scouts: true,
             registrations: access.into_iter().map(Registration::new).collect(),
@@ -653,7 +653,7 @@ impl Relay {
 
     fn on_connected(&mut self, remote: Remote, e: Established, now: Time) {
         let mut session = e.session;
-        let knows = |feature| e.params.contains(&feature);
+        let knows = |feature| feature::is_in(&e.params, feature);
         let Ok(path) = session.open_path() else { return self.fail(now) };
         self.attempts.retain(|(r, _)| *r != remote);
         let others = std::mem::take(&mut self.attempts).into_iter().map(|(r, _)| r);
