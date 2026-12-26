@@ -6,6 +6,7 @@ use std::{env, io};
 use plymesh_client::admin::{Command, Reply};
 use plymesh_client::client::{Client, Local};
 use plymesh_client::config::{CONFIG_FILE, Config};
+use plymesh_client::doctor;
 use plymesh_client::files::{self, format_size};
 use plymesh_client::forward::{self, Service};
 use plymesh_client::interface::Interfaces;
@@ -26,6 +27,7 @@ Usage: plymesh-client [--dir <directory>] <command>
   service uninstall
 
   status                             Show this node, the others and the applications
+  doctor                             Find out why something does not work
   address                            Print what others need to add this node
 
   peer add <name> <address>          Add a node. Both sides have to add each other
@@ -130,6 +132,7 @@ async fn execute(directory: &Path, args: &[&str]) -> io::Result<bool> {
     let text = |s: &str| s.to_owned();
     let command = match *args {
         ["status"] => Command::Status,
+        ["doctor"] => return examine(directory).await.map(|()| true),
         ["address"] => Command::Address,
         ["peer", "add", name, address] => {
             Command::AddPeer { name: text(name), address: text(address) }
@@ -153,6 +156,30 @@ async fn execute(directory: &Path, args: &[&str]) -> io::Result<bool> {
         show(&reply);
     }
     Ok(true)
+}
+
+/// Fails if there is a problem.
+async fn examine(directory: &Path) -> io::Result<()> {
+    let own = Own::load(directory).map_err(|e| {
+        let help = "start it with \"run\" or \"service install\"";
+        if e.kind() == io::ErrorKind::NotFound {
+            io::Error::new(e.kind(), format!("{e}: {help}"))
+        } else {
+            e
+        }
+    })?;
+    let findings = doctor::check(&own.ask(Command::Doctor).await?).await;
+    for f in &findings {
+        println!("{}  {}", if f.help.is_none() { "ok     " } else { "problem" }, f.text);
+        if let Some(help) = &f.help {
+            println!("         {help}");
+        }
+    }
+    match findings.iter().filter(|f| f.help.is_some()).count() {
+        0 => Ok(()),
+        1 => Err(io::Error::other("found a problem")),
+        n => Err(io::Error::other(format!("found {n} problems"))),
+    }
 }
 
 fn show(reply: &Reply) {

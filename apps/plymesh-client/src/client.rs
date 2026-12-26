@@ -170,7 +170,8 @@ impl Client {
 
         let (sender, mut incoming) = mpsc::channel(64);
         let (connected, mut links) = mpsc::unbounded_channel();
-        let switch = Arc::new(Switch::default());
+        let filters = config.filters(directory)?;
+        let switch = Arc::new(Switch::new(&filters));
         let (e, s, idle) = (endpoint.clone(), switch.clone(), config.idle);
         let peers = Peers::new(e, known, sender, connected, s, &state, idle);
         let peers = Arc::new(peers);
@@ -179,7 +180,7 @@ impl Client {
         let (e2, p2, s) = (e.clone(), p.clone(), switch.clone());
         let networks = Networks::load(e2, p2, state.clone(), relays, config.many, s)?;
         let networks = Arc::new(networks);
-        let tunnel = Arc::new(Tunnel::new(interfaces, config.filters(directory)?, e, p, switch));
+        let tunnel = Arc::new(Tunnel::new(interfaces, filters, e, p, switch));
         let (secret, own) = (new_secret()?, new_secret()?);
         let sessions = Sessions::new(
             state.clone(),

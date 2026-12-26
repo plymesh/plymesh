@@ -44,6 +44,8 @@ pub enum Command {
         node: String,
     },
     Networks,
+    /// For [`crate::doctor`].
+    Doctor,
     /// `computer` is the name of this one in the network.
     CreateNetwork {
         name: String,
@@ -104,6 +106,11 @@ pub struct Reply {
     pub peers: Vec<PeerStatus>,
     pub apps: Vec<AppStatus>,
     pub networks: Vec<NetworkStatus>,
+    #[serde(default)]
+    pub relays: Vec<RelayStatus>,
+    /// The configuration has settings for these networks, but this computer is not in them.
+    #[serde(default)]
+    pub unknown: Vec<String>,
     /// What the user has asked for.
     pub text: Option<String>,
     /// What the user should know, too.
@@ -116,6 +123,13 @@ pub struct PeerStatus {
     pub node: String,
     /// How the data gets there, or nothing if there is no connection.
     pub route: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RelayStatus {
+    /// Without the ID.
+    pub address: String,
+    pub is_connected: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -184,8 +198,8 @@ impl Reply {
 
 pub async fn run(sessions: &Sessions, command: Command) -> Reply {
     let result = match command {
-        Command::Address => {
-            // Without its relays, the address would be of little use.
+        // Without its relays, the address would be of little use.
+        Command::Address | Command::Doctor => {
             sessions.peers.online().await;
             execute(sessions, command)
         }
@@ -269,6 +283,18 @@ fn execute(sessions: &Sessions, command: Command) -> io::Result<Reply> {
         Command::Networks => {
             let networks = networks.overview().into_iter().map(|n| show(sessions, n)).collect();
             return Ok(Reply { networks, ..Reply::default() });
+        }
+        Command::Doctor => {
+            let all: Vec<_> = networks.overview().into_iter().map(|n| show(sessions, n)).collect();
+            let connected = peers.address().relays;
+            let relay = |r: plymesh::RelayAddr| RelayStatus {
+                is_connected: connected.iter().any(|c| c.node == r.node),
+                address: r.hosts.join(","),
+            };
+            let relays = networks.used_relays().into_iter().map(relay).collect();
+            let unknown = networks.restricted().into_iter();
+            let unknown = unknown.filter(|name| !all.iter().any(|n| n.name == *name)).collect();
+            return Ok(Reply { networks: all, relays, unknown, ..Reply::default() });
         }
         Command::CreateNetwork { name, computer, range } => {
             let id = networks.create(&name, computer, range.as_deref())?;

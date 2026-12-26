@@ -6,6 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 pub mod admin;
 pub mod client;
 pub mod config;
+pub mod doctor;
 pub mod files;
 #[cfg(windows)]
 mod firewall;

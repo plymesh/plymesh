@@ -212,6 +212,8 @@ token = "…"
 
 ## 常见问题
 
+先运行 `plymesh-client doctor`。它检查客户端、中继、成员证明、虚拟网卡、路由和名字，对每个问题给出处理办法，没有问题时返回 0。
+
 | 现象 | 原因 |
 |---|---|
 | `plymesh-client is not running` | 先运行 `plymesh-client run`，并使用同一个用户和目录，或安装[系统服务](#系统服务和虚拟网卡) |

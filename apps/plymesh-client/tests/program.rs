@@ -182,6 +182,17 @@ fn networks_can_be_managed() {
     let list = b.run(&["network", "list"]).unwrap();
     assert!(list.contains("home  10.9.0.0/24") && list.contains("10.9.0.3"), "{list}");
 
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        // Until they are connected.
+        let result = b.run(&["doctor"]);
+        if result.as_ref().is_ok_and(|text| text.contains("home: connected to 1 others")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{result:?}");
+        sleep(Duration::from_millis(50));
+    }
+
     let file = a.dir.join("home.backup");
     let backup = ["network", "backup", file.to_str().unwrap()];
     a.run(&backup).unwrap();

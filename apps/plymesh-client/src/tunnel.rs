@@ -126,9 +126,21 @@ pub struct Switch {
     states: Mutex<HashMap<NetworkId, State>>,
     /// Packets that a node must not send.
     dropped: AtomicU64,
+    /// Networks that have settings, whether they exist or not.
+    restricted: Vec<String>,
 }
 
 impl Switch {
+    pub fn new(filters: &Filters) -> Self {
+        let mut restricted: Vec<_> = filters.keys().cloned().collect();
+        restricted.sort();
+        Self { restricted, ..Self::default() }
+    }
+
+    pub fn restricted(&self) -> &[String] {
+        &self.restricted
+    }
+
     fn active(&self) -> Arc<Vec<Active>> {
         self.active.read().unwrap_or_else(PoisonError::into_inner).clone()
     }

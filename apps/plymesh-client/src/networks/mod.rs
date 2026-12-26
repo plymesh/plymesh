@@ -409,6 +409,16 @@ impl Networks {
         if let [node] = found[..] { Some(node) } else { None }
     }
 
+    /// From the configuration and those of the networks.
+    pub fn used_relays(&self) -> Vec<RelayAddr> {
+        self.relays(&lock(&self.all)).into_values().map(|r| r.addr).collect()
+    }
+
+    /// The networks for which the configuration says what others can connect to.
+    pub fn restricted(&self) -> Vec<String> {
+        self.switch.restricted().to_vec()
+    }
+
     pub fn has_relays(&self) -> bool {
         lock(&self.all).iter().any(|n| !n.relays().is_empty())
     }
