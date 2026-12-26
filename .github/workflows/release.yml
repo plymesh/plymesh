@@ -78,7 +78,8 @@ jobs:
           mkdir programs
           for a in artifacts/programs-*; do mv "$a" "programs/${a#artifacts/programs-}"; done
           ./scripts/package-tools.sh target/tools
-          sudo apt-get install -y nsis
+          sudo apt-get update -q && sudo apt-get install -y scons zlib1g-dev
+          ./scripts/nsis.sh target/tools
           PATH=$PWD/target/tools:$PATH ./scripts/package.sh programs out
       - uses: actions/upload-artifact@v7
         with: { name: files-others, path: out }

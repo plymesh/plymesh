@@ -14,25 +14,25 @@ case "$file" in
     PATH="$PATH:/Library/Application Support/Plymesh" ;;
   *) fail "what is $file?" ;;
 esac
-interfaces() { if [ "$(uname)" = Linux ]; then ls /sys/class/net; else ifconfig -l | tr ' ' '\n'; fi; }
-before=$(interfaces)
+# The system has interfaces that come and go, so this looks for an address of the network.
+address() { { if [ "$(uname)" = Linux ]; then ip addr; else ifconfig; fi; } | grep -F 'inet 10.123.45.'; }
 
 install
 hash -r
 plymesh-client --version
 # As a normal user, who is the one that has installed it.
-plymesh-client network create test --computer this
+plymesh-client network create test --computer this --range 10.123.45.0/24
 for _ in $(seq 20); do plymesh-client network list | grep -q 'interface' && break; sleep 0.5; done
 plymesh-client network list
 plymesh-client doctor
-[ "$(interfaces)" != "$before" ] || fail 'there is no interface'
+address || fail 'there is no interface'
 
 # A new version keeps everything.
 install
 for _ in $(seq 20); do plymesh-client network list 2>/dev/null | grep -q 'interface' && break; sleep 0.5; done
-plymesh-client network list | grep 'interface' || fail 'the network is gone'
+plymesh-client network list | grep 'interface' && address || fail 'the network is gone'
 
 remove
-[ "$(interfaces)" = "$before" ] || fail "something is left: $(interfaces)"
+if address; then fail 'the interface is still there'; fi
 if pgrep -f 'plymesh-client service'; then fail 'it still runs'; fi
 echo 'everything works'
