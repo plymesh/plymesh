@@ -9,6 +9,7 @@ use plymesh_client::client::{Client, Local};
 use plymesh_client::config::{CONFIG_FILE, Config};
 use plymesh_client::files::{self, format_size};
 use plymesh_client::forward::{self, Service};
+use plymesh_client::interface::Interfaces;
 use plymesh_client::own::Own;
 use tokio::net::TcpListener;
 use tracing::warn;
@@ -17,7 +18,9 @@ use tracing_subscriber::EnvFilter;
 const USAGE: &str = "\
 Usage: plymesh-client [--dir <directory>] <command>
 
-  run                                Run the client. The others need it
+  run [--interfaces]                 Run the client. The others need it. With virtual network
+                                     interfaces, which need administrator rights, all programs
+                                     can use the addresses in the networks
   status                             Show this node, the others and the applications
   address                            Print what others need to add this node
 
@@ -89,8 +92,12 @@ fn main() -> ExitCode {
 /// Returns `false` if there is no such command.
 #[tokio::main]
 async fn execute(directory: &Path, args: &[&str]) -> io::Result<bool> {
-    if args == ["run"] {
-        return run(directory).await.map(|()| true);
+    match *args {
+        ["run"] => return run(directory, Interfaces::None).await.map(|()| true),
+        ["run", "--interfaces"] => {
+            return run(directory, Interfaces::System).await.map(|()| true);
+        }
+        _ => {}
     }
     let text = |s: &str| s.to_owned();
     let command = match *args {
@@ -237,6 +244,12 @@ fn show_networks(reply: &Reply) {
         };
         println!("{}  {}{role}", n.name, n.range);
         println!("  ID {}", n.id);
+        if let Some(name) = &n.interface {
+            println!("  interface {name}");
+        }
+        if let Some(error) = &n.interface_error {
+            println!("  no interface: {error}");
+        }
         if n.days_left < 60 && !n.is_removed && !n.is_admin {
             println!("  this computer has to reach the managing one within {} days", n.days_left);
         }
@@ -354,11 +367,11 @@ fn start_logging(filter: &str) -> io::Result<()> {
     Ok(())
 }
 
-async fn run(directory: &Path) -> io::Result<()> {
+async fn run(directory: &Path, interfaces: Interfaces) -> io::Result<()> {
     let config = Config::load(directory)?;
     start_logging(&config.log)?;
     let stopped = stopped()?;
-    let client = Client::start(directory, &config, Local::Usual).await?;
+    let client = Client::start_with(directory, &config, Local::Usual, interfaces).await?;
     if !config.has_relays() && !client.has_relays() {
         let path = directory.join(CONFIG_FILE);
         warn!(

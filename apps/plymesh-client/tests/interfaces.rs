@@ -1,0 +1,256 @@
+//! Networks with virtual interfaces that the system does not know, so that no privileges are
+//! needed.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant};
+
+use plymesh::Endpoint;
+use plymesh_client::admin::Command;
+use plymesh_client::interface::{Interfaces, MemoryInterface};
+use plymesh_client::state::State;
+use plymesh_netstack::{MTU, Packer, Packet};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
+
+mod common;
+
+use common::*;
+
+const UDP: u8 = 17;
+
+/// A computer with the other ends of its interfaces.
+struct Machine {
+    computer: Computer,
+    interfaces: mpsc::UnboundedReceiver<MemoryInterface>,
+}
+
+impl Machine {
+    async fn new() -> Self {
+        let (sender, interfaces) = mpsc::unbounded_channel();
+        let computer = Computer::with("", Interfaces::Memory(sender)).await;
+        Self { computer, interfaces }
+    }
+
+    async fn interface(&mut self) -> Port {
+        Port(timeout(PATIENCE, self.interfaces.recv()).await.unwrap().unwrap())
+    }
+}
+
+struct Port(MemoryInterface);
+
+impl Port {
+    fn ipv4(&self) -> IpAddr {
+        self.0.about.ipv4.0.into()
+    }
+
+    fn ipv6(&self) -> IpAddr {
+        self.0.about.ipv6.0.into()
+    }
+
+    async fn send(&self, packet: &[u8]) {
+        self.0.send.send(packet.to_vec()).await.unwrap();
+    }
+
+    async fn recv(&mut self) -> Vec<u8> {
+        timeout(PATIENCE, self.0.recv.recv()).await.unwrap().unwrap()
+    }
+
+    async fn is_silent(&mut self) -> bool {
+        timeout(Duration::from_millis(500), self.0.recv.recv()).await.is_err()
+    }
+
+    /// Whether a packet arrives there.
+    async fn reaches(&self, to: &mut Self, size: usize) {
+        for (from, dest) in [(self.ipv4(), to.ipv4()), (self.ipv6(), to.ipv6())] {
+            let packet = udp(from, dest, size);
+            self.send(&packet).await;
+            assert_eq!(to.recv().await, packet);
+        }
+    }
+}
+
+/// A packet of this size.
+fn udp(from: IpAddr, to: IpAddr, size: usize) -> Vec<u8> {
+    let mut p = match (from, to) {
+        (IpAddr::V4(from), IpAddr::V4(to)) => {
+            let len = (size as u16).to_be_bytes();
+            let mut p = vec![0x45, 0, len[0], len[1], 0, 0, 0, 0, 64, UDP, 0, 0];
+            p.extend(from.octets().iter().chain(&to.octets()));
+            p
+        }
+        (IpAddr::V6(from), IpAddr::V6(to)) => {
+            let len = (size as u16 - 40).to_be_bytes();
+            let mut p = vec![0x60, 0, 0, 0, len[0], len[1], UDP, 64];
+            p.extend(from.octets().iter().chain(&to.octets()));
+            p
+        }
+        _ => panic!("both must be of the same kind"),
+    };
+    let start = p.len();
+    p.extend((start..size).map(|i| i as u8));
+    p
+}
+
+/// Whether this says that nobody is there who gets the packet.
+fn is_refusal(answer: &[u8], packet: &[u8]) -> bool {
+    let answer = Packet::parse(answer).unwrap();
+    let sent = Packet::parse(packet).unwrap();
+    let (header, start) = if answer.source().is_ipv4() { (20, [3, 1]) } else { (40, [1, 3]) };
+    let content = &answer.bytes()[header..];
+    answer.destination() == sent.source()
+        && content[..2] == start
+        && packet.starts_with(&content[8..])
+}
+
+/// A network of `a` and `b`, which `a` manages.
+async fn two() -> [(Machine, Port); 2] {
+    let (mut a, mut b) = tokio::join!(Machine::new(), Machine::new());
+    a.computer.create("home", "a").await;
+    b.computer.join(&a.computer.invite().await, "b").await.unwrap();
+    let (at_a, at_b) = tokio::join!(a.interface(), b.interface());
+    tokio::join!(a.computer.sees(&["b.home"]), b.computer.sees(&["a.home"]));
+    [(a, at_a), (b, at_b)]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn packets_reach_other_members() {
+    let [(a, mut at_a), (b, mut at_b)] = two().await;
+    let network = a.computer.network().await;
+    assert_eq!((network.interface.as_deref(), network.interface_error), (Some("memory"), None));
+    assert_eq!(network.members[0].addresses[0], at_a.ipv4().to_string());
+    for size in [60, 1148, MTU] {
+        at_a.reaches(&mut at_b, size).await;
+        at_b.reaches(&mut at_a, size).await;
+    }
+    // Many at once, of which none may get lost here.
+    let all: Vec<_> = (0..200).map(|i| udp(at_a.ipv4(), at_b.ipv4(), 1000 + i)).collect();
+    for p in &all {
+        at_a.send(p).await;
+    }
+    for p in &all {
+        assert_eq!(at_b.recv().await, *p);
+    }
+
+    // Nobody has these addresses, or nobody should hear about it.
+    let IpAddr::V4(own) = at_a.ipv4() else { panic!() };
+    let unknown = udp(at_a.ipv4(), Ipv4Addr::from(u32::from(own) + 100).into(), 100);
+    at_a.send(&unknown).await;
+    assert!(is_refusal(&at_a.recv().await, &unknown));
+    let elsewhere: IpAddr = Ipv6Addr::LOCALHOST.into();
+    at_a.send(&udp(elsewhere, at_b.ipv6(), 100)).await;
+    at_a.send(&udp(at_a.ipv4(), [224, 0, 0, 251].into(), 100)).await;
+    at_a.send(b"nonsense").await;
+    assert!(at_b.is_silent().await && at_a.is_silent().await);
+
+    // A new member can be reached at once.
+    let mut c = Machine::new().await;
+    c.computer.join(&a.computer.invite().await, "c").await.unwrap();
+    let mut at_c = c.interface().await;
+    tokio::join!(b.computer.sees(&["a.home", "c.home"]), c.computer.sees(&["a.home", "b.home"]));
+    at_c.reaches(&mut at_b, 500).await;
+    at_b.reaches(&mut at_c, 500).await;
+
+    // Without the network, there is no interface.
+    c.computer.leave(false).await.unwrap();
+    assert!(timeout(PATIENCE, at_c.0.recv.recv()).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn packets_wait_for_a_connection() {
+    let [(_a, mut at_a), (mut b, at_b)] = two().await;
+    b.computer.stop().await;
+    let packet = udp(at_a.ipv4(), at_b.ipv4(), 100);
+    // The connection may have ended a moment ago, or not yet.
+    let start = Instant::now();
+    let answer = loop {
+        at_a.send(&packet).await;
+        if let Ok(answer) = timeout(Duration::from_millis(3500), at_a.0.recv.recv()).await {
+            break answer.unwrap();
+        }
+        assert!(start.elapsed() < PATIENCE);
+    };
+    assert!(is_refusal(&answer, &packet));
+    // Now this is known.
+    let start = Instant::now();
+    at_a.send(&packet).await;
+    assert!(is_refusal(&at_a.recv().await, &packet));
+    assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+
+    b.computer.start().await;
+    let mut at_b = b.interface().await;
+    // It has the same address as before.
+    at_b.reaches(&mut at_a, 100).await;
+    at_a.reaches(&mut at_b, 100).await;
+}
+
+/// A member with a program that does not follow the rules.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_packets_are_dropped() {
+    const PROTOCOL: &[u8] = b"plymesh-client/1";
+    let [(a, mut at_a), (mut b, at_b)] = two().await;
+    let mut c = Machine::new().await;
+    c.computer.join(&a.computer.invite().await, "c").await.unwrap();
+    let at_c = c.interface().await;
+    b.computer.stop().await;
+    a.computer.sees(&["c.home"]).await;
+
+    let id = a.computer.network().await.id;
+    let directory = b.computer.dir.0.join("networks").join(&id);
+    let certificate = std::fs::read(directory.join("certificate")).unwrap();
+    let key = State::open(&b.computer.dir.0).unwrap().key().unwrap();
+    let end = Endpoint::builder().key(key).protocol(PROTOCOL).start().unwrap();
+    let link = end.connect(a.computer.address(), PROTOCOL).await.unwrap();
+    let send = |packet: Vec<u8>| {
+        let (mut packer, mut out) = (Packer::default(), Vec::new());
+        packer.push(0, &packet, |f, d| out.push((f, d)));
+        packer.flush(|f, d| out.push((f, d)));
+        link.send_datagrams(out).unwrap();
+    };
+    let right = udp(at_b.ipv4(), at_a.ipv4(), 100);
+    // It has not shown its certificate yet.
+    send(right.clone());
+    assert!(at_a.is_silent().await);
+
+    let param = |key: u16, value: &str| {
+        [&key.to_be_bytes(), &(value.len() as u16).to_be_bytes(), value.as_bytes()].concat()
+    };
+    let all = [param(1, "plymesh/members"), param(2, &id)].concat();
+    let header = [&(all.len() as u16).to_be_bytes(), &all[..]].concat();
+    let message = [&[1], &(certificate.len() as u32).to_be_bytes()[..], &certificate].concat();
+    let (mut stream, _r) = link.open_bi().await.unwrap();
+    stream.write_all(&[header, message].concat()).await.unwrap();
+    a.computer.sees(&["b.home", "c.home"]).await;
+    // Addresses of somebody else, of the network but nobody, and of the Internet.
+    let IpAddr::V4(own) = at_b.ipv4() else { panic!() };
+    let nobody = Ipv4Addr::from(u32::from(own) + 100).into();
+    for from in [at_c.ipv4(), at_a.ipv4(), nobody, [9, 9, 9, 9].into()] {
+        send(udp(from, at_a.ipv4(), 100));
+    }
+    send(udp(at_c.ipv6(), at_a.ipv6(), 100));
+    // This computer does not pass on anything.
+    for to in [at_c.ipv4(), nobody, [9, 9, 9, 9].into(), [255; 4].into(), [224, 0, 0, 1].into()] {
+        send(udp(at_b.ipv4(), to, 100));
+    }
+    link.send_datagram(b"\x80nonsense").unwrap();
+    send(right.clone());
+    assert_eq!(at_a.recv().await, right);
+    assert!(at_a.is_silent().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_members_get_nothing() {
+    let [(a, mut at_a), (_b, mut at_b)] = two().await;
+    at_b.reaches(&mut at_a, 100).await;
+    a.computer.remove("b").await.unwrap();
+    let start = Instant::now();
+    // Its interface goes away, too.
+    assert!(timeout(PATIENCE, at_b.0.recv.recv()).await.unwrap().is_none());
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    let packet = udp(at_a.ipv4(), at_b.ipv4(), 100);
+    at_a.send(&packet).await;
+    assert!(is_refusal(&at_a.recv().await, &packet));
+    sleep(Duration::from_millis(100)).await;
+    let reply = a.computer.ask(Command::Networks).await.unwrap();
+    assert_eq!(reply.networks[0].members.len(), 1);
+}

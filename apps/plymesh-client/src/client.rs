@@ -17,10 +17,12 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
+use crate::interface::Interfaces;
 use crate::networks::{MEMBERS, Networks};
 use crate::peers::{Known, Peers, is_known};
 use crate::sessions::Sessions;
 use crate::state::{State, new_secret, write};
+use crate::tunnel::{Switch, Tunnel};
 use crate::wire::PROTOCOL;
 
 /// Another secret, only for the commands of the client.
@@ -128,6 +130,16 @@ pub struct Client {
 impl Client {
     /// Starts the client with its files in `directory`, which is created if necessary.
     pub async fn start(directory: &Path, config: &Config, local: Local) -> io::Result<Self> {
+        Self::start_with(directory, config, local, Interfaces::None).await
+    }
+
+    /// The same, with virtual interfaces for the networks of this computer.
+    pub async fn start_with(
+        directory: &Path,
+        config: &Config,
+        local: Local,
+        interfaces: Interfaces,
+    ) -> io::Result<Self> {
         let state = Arc::new(State::open(directory)?);
         let known = Arc::new(RwLock::new(Known::default()));
         let filter = known.clone();
@@ -137,11 +149,14 @@ impl Client {
 
         let (sender, mut incoming) = mpsc::channel(64);
         let (connected, mut links) = mpsc::unbounded_channel();
-        let peers = Peers::new(endpoint.clone(), known, sender, connected, &state);
+        let switch = Arc::new(Switch::default());
+        let peers = Peers::new(endpoint.clone(), known, sender, connected, switch.clone(), &state);
         let peers = Arc::new(peers);
         let relays = config.relays(directory)?;
-        let networks = Networks::load(endpoint.clone(), peers.clone(), state.clone(), relays)?;
+        let (e, p) = (endpoint.clone(), peers.clone());
+        let networks = Networks::load(e.clone(), p.clone(), state.clone(), relays, switch.clone())?;
         let networks = Arc::new(networks);
+        let tunnel = Arc::new(Tunnel::new(interfaces, e, p, switch));
         let (secret, own) = (new_secret()?, new_secret()?);
         let sessions = Sessions::new(
             state.clone(),
@@ -160,6 +175,7 @@ impl Client {
         write(&directory.join(ENTRY_FILE), &entry)?;
 
         let mut tasks = JoinSet::new();
+        tasks.spawn(tunnel.run(networks.plans()));
         let (p, s) = (peers.clone(), sessions.clone());
         tasks.spawn(async move { p.accept().await });
         let n = networks.clone();

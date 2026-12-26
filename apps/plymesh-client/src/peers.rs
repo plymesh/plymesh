@@ -10,6 +10,7 @@ use std::time::Duration;
 use plymesh::proto::membership::NetworkId;
 use plymesh::{Connection, Endpoint, NodeAddr, NodeId, RecvStream, SendStream};
 use plymesh_local::Peer;
+use plymesh_netstack::{Packer, Unpacker, is_packed};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -17,6 +18,7 @@ use tracing::{debug, info};
 
 use crate::networks::{MEMBERS, Seen};
 use crate::state::State;
+use crate::tunnel::Switch;
 use crate::wire::PROTOCOL;
 use crate::{lock, wire};
 
@@ -48,6 +50,10 @@ pub struct Link {
     pub seen: Arc<Mutex<HashMap<NetworkId, Seen>>>,
     /// Whenever that changes.
     pub news: Arc<watch::Sender<()>>,
+    /// In which the other side is a member.
+    networks: Arc<watch::Sender<Arc<HashSet<NetworkId>>>>,
+    /// Puts packets of all networks into datagrams.
+    pub packer: Arc<Mutex<Packer>>,
 }
 
 /// Where the datagrams of a connection go. Each starts with the number of its channel.
@@ -81,6 +87,8 @@ impl Link {
             trusted: Arc::new(watch::Sender::new(is_manual)),
             seen: Arc::default(),
             news: Arc::new(watch::Sender::new(())),
+            networks: Arc::default(),
+            packer: Arc::default(),
         }
     }
 
@@ -97,9 +105,38 @@ impl Link {
         let _ = self.trusted.subscribe().wait_for(|t| *t).await;
     }
 
+    /// In which networks the other side has shown to be a member.
+    pub fn networks(&self) -> Arc<HashSet<NetworkId>> {
+        self.networks.borrow().clone()
+    }
+
+    pub fn set_networks(&self, networks: HashSet<NetworkId>) {
+        self.networks.send_if_modified(|old| {
+            let is_new = **old != networks;
+            if is_new {
+                *old = Arc::new(networks);
+            }
+            is_new
+        });
+    }
+
+    /// Waits until the other side is a member.
+    pub async fn belongs_to(&self, network: &NetworkId) {
+        let _ = self.networks.subscribe().wait_for(|all| all.contains(network)).await;
+    }
+
     pub fn see(&self, network: NetworkId, change: impl FnOnce(&mut Seen)) {
         change(lock(&self.seen).entry(network).or_default());
         self.news.send_replace(());
+    }
+
+    /// Passes on a datagram that belongs to a channel.
+    fn receive(&self, datagram: &[u8]) {
+        let Some((number, data)) = datagram.split_first_chunk() else { return };
+        let open = lock(&self.channels.open);
+        if let Some(sender) = open.get(&u32::from_be_bytes(*number)) {
+            let _ = sender.try_send(data.to_vec());
+        }
     }
 
     pub fn channel(&self) -> Channel {
@@ -180,6 +217,7 @@ pub struct Peers {
     changes: broadcast::Sender<Peer>,
     incoming: mpsc::Sender<Incoming>,
     connected: mpsc::UnboundedSender<Link>,
+    switch: Arc<Switch>,
 }
 
 impl Peers {
@@ -189,11 +227,12 @@ impl Peers {
         known: Arc<RwLock<Known>>,
         incoming: mpsc::Sender<Incoming>,
         connected: mpsc::UnboundedSender<Link>,
+        switch: Arc<Switch>,
         state: &State,
     ) -> Self {
         let (changes, _) = broadcast::channel(1024);
         let (kept, strangers) = (Mutex::default(), Arc::default());
-        let this = Self { endpoint, known, kept, strangers, changes, incoming, connected };
+        let this = Self { endpoint, known, kept, strangers, changes, incoming, connected, switch };
         state.peers().into_iter().for_each(|p| this.add(&p.name, p.address()));
         this
     }
@@ -346,6 +385,7 @@ impl Peers {
             changes: self.changes.clone(),
             incoming: self.incoming.clone(),
             connected: self.connected.clone(),
+            switch: self.switch.clone(),
         };
         self.known().nodes.insert(node);
         let first = stranger.filter(|_| !is_manual);
@@ -439,6 +479,7 @@ struct Keeper {
     changes: broadcast::Sender<Peer>,
     incoming: mpsc::Sender<Incoming>,
     connected: mpsc::UnboundedSender<Link>,
+    switch: Arc<Switch>,
 }
 
 impl Keeper {
@@ -526,6 +567,7 @@ impl Keeper {
             self.publish(link);
         }
         let end = Instant::now() + TRUST;
+        let (mut unpacker, mut packed) = (Unpacker::default(), Vec::new());
         loop {
             tokio::select! {
                 Some(new) = self.arrived.recv() => return (Some(new), is_public),
@@ -542,12 +584,18 @@ impl Keeper {
                     let Ok((send, recv)) = stream else { return (None, is_public) };
                     tokio::spawn(receive(link.clone(), self.incoming.clone(), send, recv));
                 }
-                datagram = link.connection.read_datagram() => {
-                    let Ok(datagram) = datagram else { return (None, is_public) };
-                    let Some((number, data)) = datagram.split_first_chunk() else { continue };
-                    let open = lock(&link.channels.open);
-                    if let Some(sender) = open.get(&u32::from_be_bytes(*number)) {
-                        let _ = sender.try_send(data.to_vec());
+                datagrams = link.connection.read_datagrams() => {
+                    let Ok(datagrams) = datagrams else { return (None, is_public) };
+                    for d in datagrams {
+                        if is_packed(&d) {
+                            packed.push(d);
+                        } else {
+                            link.receive(&d);
+                        }
+                    }
+                    if !packed.is_empty() {
+                        self.switch.deliver(link, &mut unpacker, &packed).await;
+                        packed.clear();
                     }
                 }
             }

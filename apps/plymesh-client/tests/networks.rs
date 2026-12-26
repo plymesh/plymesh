@@ -2,17 +2,12 @@
 
 use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use plymesh::Endpoint;
 use plymesh::proto::membership::{Member, NetworkKey};
-use plymesh_client::admin::{Command, NetworkStatus, Reply};
-use plymesh_client::client::{Client, Local};
-use plymesh_client::config::Config;
+use plymesh_client::admin::Command;
 use plymesh_client::forward;
-use plymesh_client::own::Own;
 use plymesh_relay::server::Server;
 use plymesh_relay::state::StateDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,132 +15,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
-const PATIENCE: Duration = Duration::from_secs(30);
+mod common;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("plymesh-nt-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A computer with a client.
-struct Computer {
-    dir: TempDir,
-    client: Option<Client>,
-}
-
-impl Computer {
-    async fn new(config: &str) -> Self {
-        let mut this = Self { dir: TempDir::new(), client: None };
-        this.configure(config);
-        this.start().await;
-        this
-    }
-
-    fn configure(&self, config: &str) {
-        fs::write(self.dir.0.join("config.toml"), config).unwrap();
-    }
-
-    async fn start(&mut self) {
-        let config = Config::load(&self.dir.0).unwrap();
-        self.client = Some(Client::start(&self.dir.0, &config, Local::Tcp).await.unwrap());
-    }
-
-    async fn stop(&mut self) {
-        self.client.take().unwrap().stop().await;
-    }
-
-    fn own(&self) -> Own {
-        Own::load(&self.dir.0).unwrap()
-    }
-
-    async fn ask(&self, command: Command) -> Result<Reply, String> {
-        self.own().ask(command).await.map_err(|e| e.to_string())
-    }
-
-    /// Returns the ID.
-    async fn create(&self, network: &str, computer: &str) -> String {
-        let (name, computer) = (network.to_owned(), Some(computer.to_owned()));
-        let command = Command::CreateNetwork { name, computer, range: None };
-        self.ask(command).await.unwrap().text.unwrap()
-    }
-
-    async fn invite(&self) -> String {
-        let reply = self.ask(Command::Invite { network: None, minutes: 5 }).await;
-        reply.unwrap().text.unwrap()
-    }
-
-    async fn join(&self, code: &str, computer: &str) -> Result<String, String> {
-        let command = Command::Join { code: code.into(), computer: Some(computer.into()) };
-        self.ask(command).await.map(|r| r.text.unwrap())
-    }
-
-    async fn remove(&self, member: &str) -> Result<Reply, String> {
-        self.ask(Command::RemoveMember { member: member.into(), network: None }).await
-    }
-
-    async fn leave(&self, destroy: bool) -> Result<Reply, String> {
-        self.ask(Command::LeaveNetwork { network: None, destroy }).await
-    }
-
-    async fn network(&self) -> NetworkStatus {
-        self.ask(Command::Networks).await.unwrap().networks.remove(0)
-    }
-
-    /// The names of the nodes that can be reached.
-    async fn online(&self) -> Vec<String> {
-        let peers = self.ask(Command::Status).await.unwrap().peers;
-        peers.into_iter().filter(|p| p.route.is_some()).map(|p| p.name).collect()
-    }
-
-    async fn sees(&self, expected: &[&str]) {
-        self.sees_within(expected, PATIENCE).await;
-    }
-
-    async fn sees_within(&self, expected: &[&str], patience: Duration) {
-        let end = Instant::now() + patience;
-        loop {
-            let online = self.online().await;
-            if online == expected {
-                return;
-            }
-            assert!(Instant::now() < end, "{online:?} instead of {expected:?}");
-            sleep(Duration::from_millis(20)).await;
-        }
-    }
-}
-
-/// A network of `a`, `b` and `c`, which `a` manages.
-async fn three(config: &str) -> [Computer; 3] {
-    let a = Computer::new(config).await;
-    a.create("home", "a").await;
-    let [b, c] = add_two(&a, config).await;
-    [a, b, c]
-}
-
-async fn add_two(a: &Computer, config: &str) -> [Computer; 2] {
-    let (b, c) = tokio::join!(Computer::new(config), Computer::new(config));
-    assert_eq!(b.join(&a.invite().await, "b").await.unwrap(), "b.home");
-    assert_eq!(c.join(&a.invite().await, "c").await.unwrap(), "c.home");
-    tokio::join!(
-        a.sees(&["b.home", "c.home"]),
-        b.sees(&["a.home", "c.home"]),
-        c.sees(&["a.home", "b.home"])
-    );
-    [b, c]
-}
+use common::*;
 
 /// Whether a service of `to` can be used on `from`.
 async fn transfer(from: &Computer, to: &Computer, name: &str) {
@@ -293,7 +165,7 @@ async fn another_computer_can_take_over() {
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_that_the_user_has_added_stay() {
     let [a, b, _c] = three("").await;
-    let address = |x: &Computer| x.client.as_ref().unwrap().address().to_string();
+    let address = |x: &Computer| x.address().to_string();
     let (to_a, to_b) = (address(&a), address(&b));
     a.ask(Command::AddPeer { name: "bob".into(), address: to_b }).await.unwrap();
     b.ask(Command::AddPeer { name: "alice".into(), address: to_a }).await.unwrap();
@@ -313,7 +185,7 @@ async fn strangers_are_sent_away() {
     let (a, alone) = tokio::join!(Computer::new(""), Computer::new(""));
     a.create("home", "a").await;
     let stranger = || Endpoint::builder().protocol(PROTOCOL).start().unwrap();
-    let address = |x: &Computer| x.client.as_ref().unwrap().address();
+    let address = |x: &Computer| x.address();
     // Without a network, there is not even an answer.
     let end = stranger();
     let attempt = end.connect(address(&alone), PROTOCOL);

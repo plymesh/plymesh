@@ -7,7 +7,7 @@
 mod messages;
 mod network;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -28,6 +28,7 @@ use self::network::{Admitted, Known, Network, NetworkRelay, Rejection};
 use crate::config::ConfiguredRelay;
 use crate::peers::{Incoming, Link, Peers, Wanted};
 use crate::state::{State, wrong};
+use crate::tunnel::{self, Plan, Switch};
 use crate::wire::{Answer, Header, PROTOCOL, read_answer, write_answer};
 use crate::{hostname, lock};
 
@@ -98,6 +99,8 @@ pub struct Overview {
     pub not_after: u64,
     pub invitations: usize,
     pub members: Vec<plymesh::proto::roster::Entry>,
+    /// If there should be one.
+    pub interface: Option<tunnel::State>,
 }
 
 pub struct Networks {
@@ -114,6 +117,9 @@ pub struct Networks {
     applied: Mutex<BTreeMap<NodeId, RelayUse>>,
     /// Whenever others may have to hear about something.
     changed: watch::Sender<()>,
+    /// For the virtual interfaces.
+    plans: watch::Sender<Vec<Plan>>,
+    switch: Arc<Switch>,
 }
 
 pub fn now() -> u64 {
@@ -126,6 +132,15 @@ fn failed(e: Error) -> io::Error {
 
 fn refused(text: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, text)
+}
+
+fn plans(all: &[Network]) -> Vec<Plan> {
+    let plan = |n: &Network| {
+        let own = n.roster.get(&n.own())?.addresses.clone();
+        let others = n.others().map(|m| (m.node, m.addresses.clone())).collect();
+        Some(Plan { id: n.id, name: n.name().to_owned(), range: n.roster.range, own, others })
+    };
+    all.iter().filter(|n| !n.is_removed()).filter_map(plan).collect()
 }
 
 fn machine_name(wanted: Option<String>) -> String {
@@ -148,6 +163,7 @@ impl Networks {
         peers: Arc<Peers>,
         state: Arc<State>,
         configured: Vec<ConfiguredRelay>,
+        switch: Arc<Switch>,
     ) -> io::Result<Self> {
         let (directory, own) = (state.directory().join(DIRECTORY), endpoint.node_id());
         let mut all = Vec::new();
@@ -197,6 +213,8 @@ impl Networks {
             joining,
             applied,
             changed,
+            plans: watch::Sender::default(),
+            switch,
         };
         this.refresh();
         Ok(this)
@@ -208,7 +226,7 @@ impl Networks {
     pub fn refresh(&self) {
         // One after the other.
         let mut applied = lock(&self.applied);
-        let (wanted, relays, is_open) = {
+        let (wanted, relays, plans, is_open) = {
             let mut all = lock(&self.all);
             for network in all.iter_mut().filter(|n| n.is_admin()) {
                 let relays = self.relays_for(network.name());
@@ -220,7 +238,7 @@ impl Networks {
                 }
             }
             let is_open = all.iter().any(|n| !n.is_removed());
-            (self.wanted(&all), self.relays(&all), is_open)
+            (self.wanted(&all), self.relays(&all), plans(&all), is_open)
         };
         self.peers.accept_strangers(is_open);
         for node in self.peers.set_members(wanted) {
@@ -245,7 +263,17 @@ impl Networks {
             }
         }
         *applied = relays;
+        self.plans.send_if_modified(|old| {
+            let is_new = *old != plans;
+            *old = plans;
+            is_new
+        });
         self.changed.send_replace(());
+    }
+
+    /// What the virtual interfaces should be like.
+    pub fn plans(&self) -> watch::Receiver<Vec<Plan>> {
+        self.plans.subscribe()
     }
 
     /// Relays of the configuration that members of a network can use, too.
@@ -370,6 +398,7 @@ impl Networks {
             not_after: n.member.not_after,
             invitations: n.invitations(now()),
             members: n.roster.members.clone(),
+            interface: self.switch.state(&n.id),
         };
         lock(&self.all).iter().map(show).collect()
     }
@@ -392,12 +421,14 @@ impl Networks {
         loop {
             changes.borrow_and_update();
             news.borrow_and_update();
-            let is_member = {
+            let networks: HashSet<_> = {
                 let (all, seen, now) = (lock(&self.all), lock(&link.seen), now());
                 let is_in =
-                    |n: &Network| seen.get(&n.id)?.member.as_ref().map(|m| n.accepts(m, now));
-                all.iter().any(|n| is_in(n) == Some(true))
+                    |n: &&Network| seen.get(&n.id)?.member.as_ref().map(|m| n.accepts(m, now));
+                all.iter().filter(|n| is_in(n) == Some(true)).map(|n| n.id).collect()
             };
+            let is_member = !networks.is_empty();
+            link.set_networks(networks);
             if is_member && !link.is_trusted() {
                 link.trust();
             } else if !is_member && link.is_trusted() && !link.is_manual {

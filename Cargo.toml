@@ -17,6 +17,7 @@ if-addrs = "0.16"
 libc = "0.2"
 plymesh = { path = "crates/plymesh", version = "0.0.0" }
 plymesh-local = { path = "crates/plymesh-local", version = "0.0.0" }
+plymesh-netstack = { path = "crates/plymesh-netstack", version = "0.0.0" }
 plymesh-proto = { path = "crates/plymesh-proto", version = "0.0.0" }
 plymesh-udp = { path = "crates/plymesh-udp", version = "0.0.0" }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
@@ -30,6 +31,7 @@ tokio-rustls = { version = "0.26.6", default-features = false }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tun-rs = { version = "2.8.21", features = ["async_tokio"] }
 windows-sys = "0.61"
 zeroize = "1"
 

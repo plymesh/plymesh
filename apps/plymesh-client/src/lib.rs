@@ -7,11 +7,13 @@ pub mod client;
 pub mod config;
 pub mod files;
 pub mod forward;
+pub mod interface;
 mod networks;
 pub mod own;
 mod peers;
 mod sessions;
 pub mod state;
+mod tunnel;
 mod wire;
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

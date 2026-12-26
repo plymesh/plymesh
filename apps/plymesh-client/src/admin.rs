@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::networks::{Overview, now};
 use crate::sessions::Sessions;
 use crate::state::wrong;
+use crate::tunnel;
 
 /// In minutes.
 const MAX_INVITATION: u32 = 7 * 24 * 60;
@@ -131,6 +132,10 @@ pub struct NetworkStatus {
     pub days_left: u64,
     /// How many can still be used.
     pub invitations: usize,
+    /// The name of its virtual interface.
+    pub interface: Option<String>,
+    /// Why there is none, although there should be.
+    pub interface_error: Option<String>,
     pub members: Vec<MemberStatus>,
 }
 
@@ -295,7 +300,14 @@ fn show(sessions: &Sessions, n: Overview) -> NetworkStatus {
     };
     let mut members: Vec<_> = n.members.into_iter().map(member).collect();
     members.sort_by(|a, b| a.name.cmp(&b.name));
+    let (interface, interface_error) = match n.interface {
+        Some(tunnel::State::Works(name)) => (Some(name), None),
+        Some(tunnel::State::Fails(error)) => (None, Some(error)),
+        None => (None, None),
+    };
     NetworkStatus {
+        interface,
+        interface_error,
         name: n.name,
         id: n.id.to_string(),
         range: format!("{}/{}", n.range.addr(), n.range.prefix()),

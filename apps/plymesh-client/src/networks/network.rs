@@ -410,6 +410,10 @@ impl Network {
         &self.saved.name
     }
 
+    pub fn own(&self) -> NodeId {
+        self.own
+    }
+
     /// Whether this computer manages the network.
     pub fn is_admin(&self) -> bool {
         self.admin.is_some() && self.roster.admin == self.own

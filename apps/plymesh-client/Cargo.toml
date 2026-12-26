@@ -14,6 +14,7 @@ aws-lc-rs.workspace = true
 if-addrs.workspace = true
 plymesh = { workspace = true, features = ["toml"] }
 plymesh-local.workspace = true
+plymesh-netstack.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -23,6 +24,9 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 plymesh-relay = { path = "../plymesh-relay" }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+tun-rs.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -1,0 +1,305 @@
+//! Virtual network interfaces, which need privileges. The packets that this computer sends to
+//! other members of a network come out of one, and go in where they arrive.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Mutex;
+
+use plymesh_netstack::MTU;
+use tokio::sync::mpsc;
+
+use crate::lock;
+
+/// Packets that are read together at most.
+const BATCH: usize = 128;
+
+/// What an interface should be like.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct About {
+    /// The name of the network.
+    pub network: String,
+    pub ipv4: (Ipv4Addr, u8),
+    pub ipv6: (Ipv6Addr, u8),
+}
+
+/// Where interfaces come from.
+#[derive(Clone, Default)]
+pub enum Interfaces {
+    /// There are none, and networks only serve this program.
+    #[default]
+    None,
+    System,
+    /// Only for tests: whoever has the other end gets the ends of all interfaces.
+    Memory(mpsc::UnboundedSender<MemoryInterface>),
+}
+
+/// The other end of an interface that the system does not know.
+pub struct MemoryInterface {
+    pub about: About,
+    /// Packets that leave this computer.
+    pub send: mpsc::Sender<Vec<u8>>,
+    /// Those that arrive.
+    pub recv: mpsc::Receiver<Vec<u8>>,
+}
+
+enum Kind {
+    System(system::Device),
+    Memory(Mutex<Option<mpsc::Receiver<Vec<u8>>>>, mpsc::Sender<Vec<u8>>),
+}
+
+pub struct Interface {
+    kind: Kind,
+    /// What the system calls it.
+    pub name: String,
+}
+
+impl Interfaces {
+    /// This can take seconds. Everything about the interface is gone when it is dropped, even
+    /// if the program crashes.
+    pub fn create(&self, about: &About) -> io::Result<Interface> {
+        match self {
+            Self::None => Err(io::ErrorKind::Unsupported.into()),
+            Self::System => {
+                let (device, name) = system::create(about)?;
+                Ok(Interface { kind: Kind::System(device), name })
+            }
+            Self::Memory(all) => {
+                let ((send, outgoing), (arrived, recv)) = (mpsc::channel(256), mpsc::channel(256));
+                let other = MemoryInterface { about: about.clone(), send, recv };
+                all.send(other).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                let kind = Kind::Memory(Mutex::new(Some(outgoing)), arrived);
+                Ok(Interface { kind, name: "memory".into() })
+            }
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+/// Reads packets of one interface.
+pub struct Reader {
+    /// For what the system hands over at once.
+    #[cfg(target_os = "linux")]
+    raw: Vec<u8>,
+    packets: Vec<Vec<u8>>,
+    sizes: Vec<usize>,
+    count: usize,
+    memory: Option<mpsc::Receiver<Vec<u8>>>,
+}
+
+impl Reader {
+    /// There can only be one for each interface.
+    pub fn new(interface: &Interface) -> Self {
+        let memory = match &interface.kind {
+            Kind::System(_) => None,
+            Kind::Memory(packets, _) => lock(packets).take(),
+        };
+        Self {
+            #[cfg(target_os = "linux")]
+            raw: vec![0; tun_rs::VIRTIO_NET_HDR_LEN + usize::from(u16::MAX)],
+            packets: vec![vec![0; MTU]; BATCH],
+            sizes: vec![0; BATCH],
+            count: 0,
+            memory,
+        }
+    }
+
+    /// Waits for packets, and returns all that are there.
+    pub async fn read(
+        &mut self,
+        interface: &Interface,
+    ) -> io::Result<impl Iterator<Item = &mut [u8]>> {
+        self.count = 0;
+        match (&interface.kind, &mut self.memory) {
+            (Kind::System(device), _) => system::read(device, self).await?,
+            (_, Some(packets)) => {
+                let packet = packets.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
+                self.sizes[0] = packet.len().min(MTU);
+                self.packets[0][..self.sizes[0]].copy_from_slice(&packet[..self.sizes[0]]);
+                self.count = 1;
+            }
+            _ => return Err(io::ErrorKind::BrokenPipe.into()),
+        }
+        let all = self.packets.iter_mut().zip(&self.sizes).take(self.count);
+        Ok(all.map(|(p, n)| &mut p[..*n]))
+    }
+}
+
+/// Packets that are written together.
+#[derive(Default)]
+pub struct Writer(system::Writer);
+
+impl Writer {
+    pub fn push(&mut self, packet: &[u8]) {
+        self.0.push(packet);
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.0.len() >= BATCH
+    }
+
+    /// What the system does not take is lost.
+    pub async fn write(&mut self, interface: &Interface) -> io::Result<()> {
+        if self.0.len() == 0 {
+            return Ok(());
+        }
+        match &interface.kind {
+            Kind::System(device) => self.0.write(device).await,
+            Kind::Memory(_, sender) => {
+                self.0.take(|p| drop(sender.try_send(p.to_vec())));
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Whether the system would send packets for this network somewhere else than to where it sends
+/// everything. Then another program or a real network has it already.
+pub fn is_taken(address: IpAddr) -> bool {
+    let source = |to: IpAddr| {
+        let any: IpAddr =
+            if to.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+        // Nothing is sent.
+        let socket = std::net::UdpSocket::bind((any, 0)).ok()?;
+        socket.connect((to, 9)).ok()?;
+        Some(socket.local_addr().ok()?.ip())
+    };
+    // Addresses for documentation, which nobody has special routes for.
+    let usual: IpAddr = if address.is_ipv4() {
+        Ipv4Addr::new(203, 0, 113, 1).into()
+    } else {
+        Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into()
+    };
+    source(address).is_some_and(|ip| source(usual) != Some(ip))
+}
+
+/// With all segments of TCP together, if there are several.
+#[cfg(target_os = "linux")]
+mod system {
+    use std::path::Path;
+
+    use tun_rs::{AsyncDevice, DeviceBuilder, GROTable, VIRTIO_NET_HDR_LEN};
+
+    use super::*;
+
+    pub type Device = AsyncDevice;
+
+    pub fn create(about: &About) -> io::Result<(Device, String)> {
+        // The system allows 15 bytes.
+        let start = &about.network[..about.network.len().min(10)];
+        let names =
+            std::iter::once(format!("pm-{start}")).chain((2..10).map(|n| format!("pm-{start}{n}")));
+        let is_free = |name: &String| !Path::new("/sys/class/net").join(name).exists();
+        let name = { names }.find(is_free).ok_or(io::ErrorKind::AddrInUse)?;
+        let device = DeviceBuilder::new()
+            .name(&name)
+            .ipv4(about.ipv4.0, about.ipv4.1, None)
+            .ipv6(about.ipv6.0, about.ipv6.1)
+            .mtu(MTU as u16)
+            .offload(true)
+            .build_async()?;
+        Ok((device, name))
+    }
+
+    pub async fn read(device: &Device, r: &mut Reader) -> io::Result<()> {
+        r.count = device.recv_multiple(&mut r.raw, &mut r.packets, &mut r.sizes, 0).await?;
+        Ok(())
+    }
+
+    #[derive(Default)]
+    pub struct Writer {
+        table: GROTable,
+        packets: Vec<Vec<u8>>,
+    }
+
+    impl Writer {
+        pub fn push(&mut self, packet: &[u8]) {
+            let mut out = Vec::with_capacity(VIRTIO_NET_HDR_LEN + packet.len());
+            out.resize(VIRTIO_NET_HDR_LEN, 0);
+            out.extend_from_slice(packet);
+            self.packets.push(out);
+        }
+
+        pub fn len(&self) -> usize {
+            self.packets.len()
+        }
+
+        pub fn take(&mut self, mut f: impl FnMut(&[u8])) {
+            self.packets.drain(..).for_each(|p| f(&p[VIRTIO_NET_HDR_LEN..]));
+        }
+
+        pub async fn write(&mut self, device: &Device) -> io::Result<()> {
+            let (table, all) = (&mut self.table, &mut self.packets);
+            let result = device.send_multiple(table, all, VIRTIO_NET_HDR_LEN).await;
+            self.packets.clear();
+            result.map(|_| ())
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+mod system {
+    use tun_rs::{AsyncDevice, DeviceBuilder};
+
+    use super::*;
+
+    pub type Device = AsyncDevice;
+
+    pub fn create(about: &About) -> io::Result<(Device, String)> {
+        let builder = DeviceBuilder::new()
+            .ipv4(about.ipv4.0, about.ipv4.1, None)
+            .ipv6(about.ipv6.0, about.ipv6.1)
+            .mtu(MTU as u16);
+        // On macOS, it is always "utun" with a number.
+        #[cfg(windows)]
+        let builder = {
+            // The library that comes with this program, and not one from somewhere else.
+            let library = std::env::current_exe()?.with_file_name("wintun.dll");
+            let library = library.to_str().ok_or(io::ErrorKind::InvalidFilename)?;
+            let name = format!("Plymesh {}", about.network);
+            builder.name(name).description("Plymesh").wintun_file(library.to_owned())
+        };
+        let device = builder.build_async()?;
+        let name = device.name()?;
+        Ok((device, name))
+    }
+
+    pub async fn read(device: &Device, r: &mut Reader) -> io::Result<()> {
+        r.sizes[0] = device.recv(&mut r.packets[0]).await?;
+        r.count = 1;
+        while r.count < BATCH
+            && let Ok(n) = device.try_recv(&mut r.packets[r.count])
+        {
+            r.sizes[r.count] = n;
+            r.count += 1;
+        }
+        Ok(())
+    }
+
+    #[derive(Default)]
+    pub struct Writer(Vec<Vec<u8>>);
+
+    impl Writer {
+        pub fn push(&mut self, packet: &[u8]) {
+            self.0.push(packet.to_vec());
+        }
+
+        pub fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        pub fn take(&mut self, mut f: impl FnMut(&[u8])) {
+            self.0.drain(..).for_each(|p| f(&p));
+        }
+
+        pub async fn write(&mut self, device: &Device) -> io::Result<()> {
+            let mut result = Ok(());
+            for packet in self.0.drain(..) {
+                result = device.send(&packet).await.map(|_| ());
+            }
+            result
+        }
+    }
+}
