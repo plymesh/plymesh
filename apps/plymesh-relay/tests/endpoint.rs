@@ -14,10 +14,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest::{Context, SHA256};
 use common::TOKEN;
-use plymesh::proto::membership::{Member, NetworkKey};
+use plymesh::proto::invite::{Invitation, InviteSecret};
+use plymesh::proto::membership::{Member, NetworkKey, RevocationList};
 use plymesh::{
-    Access, ConnectError, Connection, Endpoint, Line, MAX_DATAGRAM, Policy, Protection, Proxy,
-    Refusal, RelayAddr, Route, SecretKey, StreamError, Tier,
+    Access, ConnectError, Connection, Endpoint, Line, MAX_DATAGRAM, NodeAddr, Notice, Policy,
+    Protection, Proxy, Refusal, RelayAddr, Route, SecretKey, StreamError, Tier,
 };
 use server::{Relay, TempDir, free_port};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
@@ -546,6 +547,71 @@ async fn only_shared_networks_reach_the_other_relay() {
         assert!(timeout(Duration::from_secs(3), hidden).await.is_err());
     };
     tokio::join!(fails(Some(&networks[1])), fails(None));
+}
+
+/// Without a certificate at first.
+#[tokio::test(flavor = "multi_thread")]
+async fn invited_nodes_get_into_a_network() {
+    let network = NetworkKey::generate().unwrap();
+    let dir = TempDir::new();
+    let listen = free_port();
+    let settings = format!("[[network]]\nid = '{}'", network.id());
+    let mut relay = Relay::start_at(&dir, listen, &settings);
+    let addr = relay_addr(&relay);
+    let member = || {
+        let key = SecretKey::generate().unwrap();
+        let b =
+            Endpoint::builder().protocol(PROTOCOL).relay(addr.clone(), certificate(&network, &key));
+        b.key(key).relay_only().start().unwrap()
+    };
+    let (admin, other) = (member(), member());
+    let pass = InviteSecret::generate().unwrap().pass();
+    let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 600;
+    let invitation = network.invite(&Invitation::new(&pass, admin.node_id(), end)).unwrap();
+    let list = network.revoke(&RevocationList::new(3, Default::default())).unwrap();
+    let notices = vec![Notice::RevocationList(list), Notice::Invitation(invitation.clone())];
+    admin.set_notices(&addr.node, notices).unwrap();
+    timeout(LIMIT, admin.notices_accepted(&addr.node)).await.unwrap().unwrap();
+    // One that the relay does not accept.
+    let foreign = NetworkKey::generate().unwrap();
+    let foreign = foreign.invite(&Invitation::new(&pass, admin.node_id(), end)).unwrap();
+    other.set_notices(&addr.node, vec![Notice::Invitation(foreign)]).unwrap();
+    let answer = timeout(LIMIT, other.notices_accepted(&addr.node)).await.unwrap();
+    assert_eq!(answer, Err(Refusal::NotAllowed));
+
+    // The relay forgets the invitation, but is told again.
+    relay.stop();
+    let relay = Relay::start_at(&dir, listen, &settings);
+
+    let key = SecretKey::generate().unwrap();
+    let access = certificate(&network, &key);
+    let new = Endpoint::builder().protocol(PROTOCOL).key(key).relay_only().start().unwrap();
+    let to = |node: &Endpoint| NodeAddr::new(node.node_id());
+    assert_eq!(new.connect(to(&admin), PROTOCOL).await.err(), Some(ConnectError::NoAddress));
+    new.set_relay(addr.clone(), vec![Access::Invited(pass)]).unwrap();
+    let connect = async {
+        loop {
+            match new.connect(to(&admin), PROTOCOL).await {
+                Ok(c) => return c,
+                // The other node has not noticed yet that the relay has restarted.
+                Err(_) => sleep(Duration::from_millis(100)).await,
+            }
+        }
+    };
+    let there = timeout(LIMIT, connect).await.unwrap();
+    let back = admin.accept().await.unwrap();
+    transfer(&there, &back, 100_000).await;
+    let hidden = new.connect(to(&other), PROTOCOL);
+    assert!(timeout(Duration::from_secs(2), hidden).await.is_err());
+
+    // The connection continues, and others are reachable now.
+    new.set_relay(addr.clone(), vec![access]).unwrap();
+    let to_other = timeout(LIMIT, new.connect(to(&other), PROTOCOL)).await.unwrap().unwrap();
+    transfer(&to_other, &other.accept().await.unwrap(), 100_000).await;
+    transfer(&there, &back, 100_000).await;
+
+    assert!(new.remove_relay(&relay.id) && !new.remove_relay(&relay.id));
+    assert!(new.set_notices(&relay.id, Vec::new()).is_err());
 }
 
 /// The address of the other node names a relay that does not let this one in.

@@ -12,6 +12,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::identity::NodeId;
+use crate::invite::Pass;
 use crate::session::MAX_PAYLOAD;
 use crate::wire::{Reader, Writer};
 use crate::{Error, MAX_PACKET, RelayAddress};
@@ -54,6 +55,8 @@ pub mod feature {
     pub const WAYS: u8 = 2;
     /// The relay can ask a service about a [`Credential`](super::Document::Credential).
     pub const CREDENTIALS: u8 = 3;
+    /// The relay understands an [`Invitation`](crate::invite::Invitation).
+    pub const INVITATIONS: u8 = 4;
 }
 
 /// Most ways to a relay in addition to the usual one.
@@ -104,6 +107,9 @@ pub enum Document {
     /// for permission like [`ToRelay::Register`]. Only for relays with
     /// [`feature::CREDENTIALS`].
     Credential = 3,
+    /// An [`Invitation`](crate::invite::Invitation), from a member of the network. Only for
+    /// relays with [`feature::INVITATIONS`].
+    Invitation = 4,
 }
 
 /// Why a node believes it may use a relay.
@@ -113,6 +119,9 @@ pub enum Access {
     Listed,
     /// A secret issued by the operator of the relay.
     Token(Vec<u8>),
+    /// Somebody has invited this node to a network. It can only reach that member. Only for
+    /// relays with [`feature::INVITATIONS`].
+    Invited(Pass),
 }
 
 impl fmt::Debug for Access {
@@ -120,6 +129,7 @@ impl fmt::Debug for Access {
         f.write_str(match self {
             Access::Listed => "Listed",
             Access::Token(_) => "Token(..)",
+            Access::Invited(_) => "Invited(..)",
         })
     }
 }
@@ -283,6 +293,7 @@ impl ToRelay {
                     Access::Listed => w.u8(0).var(&[]),
                     Access::Token(t) if t.len() > MAX_TOKEN => return Err(Error::TooLarge),
                     Access::Token(t) => w.u8(1).var(t),
+                    Access::Invited(pass) => w.u8(2).var(&pass.0),
                 }
             }
             ToRelay::Lookup { request, from, node } => {
@@ -313,6 +324,10 @@ impl ToRelay {
                 let access = match (r.u8()?, r.var(MAX_TOKEN)?) {
                     (0, []) => Access::Listed,
                     (1, token) => Access::Token(token.to_vec()),
+                    (2, pass) => {
+                        let pass = pass.try_into().map_err(|_| Error::Decode("bad pass"))?;
+                        Access::Invited(Pass(pass))
+                    }
                     _ => return Err(Error::Decode("bad access kind")),
                 };
                 ToRelay::Register { request, access }
@@ -330,6 +345,7 @@ impl ToRelay {
                     1 => Document::Certificate,
                     2 => Document::RevocationList,
                     3 => Document::Credential,
+                    4 => Document::Invitation,
                     _ => return Ok(None),
                 };
                 ToRelay::Upload { request, document, index, count, data: data.to_vec() }

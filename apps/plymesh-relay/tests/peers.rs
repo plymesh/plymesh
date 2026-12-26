@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use common::{NOW, key};
 use plymesh_proto::carrier::Remote;
-use plymesh_proto::control::{FromRelay, Refusal, ToRelay};
+use plymesh_proto::control::{Access, Document, FromRelay, Refusal, ToRelay};
 use plymesh_proto::identity::NodeId;
+use plymesh_proto::invite::{Invitation, InviteSecret};
 use plymesh_proto::membership::NetworkKey;
 use plymesh_proto::peering::{self, Message};
 use plymesh_proto::{Forwarded, RelayAddress, RelayTag, Relayed};
@@ -59,6 +60,26 @@ fn only_groups_that_both_share_are_connected() {
     let (g, h) = (w.with_token(0), w.with_token(1));
     assert_eq!((w.find(g, w.id(h.0)), w.find(h, w.id(g.0))), (None, None));
     assert!(!w.passes(g, h) && !w.passes(h, g) && !w.passes(g, b));
+}
+
+#[test]
+fn invited_nodes_reach_nobody_at_other_relays() {
+    let n = network();
+    let mut w = World::pair(&[&n], &[group(&n)], true);
+    let (admin, far) = (w.member(0, &n), w.member(1, &n));
+    let pass = InviteSecret::generate().unwrap().pass();
+    let signed = n.invite(&Invitation::new(&pass, w.id(admin.0), NOW + 3600)).unwrap();
+    let now = w.now;
+    w.node(admin.0).upload(Document::Invitation, &signed, now);
+    w.wait(SECOND);
+    let i = w.connect_as(key(), 0);
+    let now = w.now;
+    let request = w.node(i).register(Access::Invited(pass), now);
+    w.wait(SECOND);
+    let new = (i, w.node(i).registered(request).expect("not registered"));
+    assert!(w.passes(new, admin) && w.passes(admin, new));
+    assert!(!w.passes(new, far) && !w.passes(far, new));
+    assert_eq!((w.find(new, w.id(far.0)), w.find(far, w.id(new.0))), (None, None));
 }
 
 #[test]

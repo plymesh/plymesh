@@ -14,6 +14,8 @@
 //! | [`session`] | Encrypted packets, replay protection and key updates |
 //! | [`simultaneous`] | Settles on one session when both sides connect at once |
 //! | [`membership`] | Networks, certificates of their members and revocation |
+//! | [`roster`] | Names and addresses of the members of a network |
+//! | [`invite`] | Lets nodes into a network that have no certificate yet |
 //! | [`params`] | Values that later versions can add to |
 //! | [`carrier`] | Packet framing for stream carriers |
 //! | [`websocket`] | A stream carrier that looks like HTTPS |
@@ -35,6 +37,7 @@ mod error;
 pub mod fuzzing;
 pub mod handshake;
 pub mod identity;
+pub mod invite;
 pub mod listener;
 pub mod membership;
 pub mod mesh;
@@ -43,6 +46,7 @@ pub mod params;
 pub mod peering;
 pub mod proxy;
 mod replay;
+pub mod roster;
 pub mod session;
 pub mod simultaneous;
 mod tls;

@@ -86,7 +86,7 @@ impl NetworkKey {
         self.sign(REVOCATION, &list.encode()?)
     }
 
-    fn sign(&self, label: &[u8], body: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn sign(&self, label: &[u8], body: &[u8]) -> Result<Vec<u8>, Error> {
         let sigs = self.0.sign(&signed_content(label, &self.id(), body))?;
         Ok(Writer::new()
             .u8(VERSION)
@@ -103,6 +103,13 @@ impl NetworkKey {
 impl fmt::Debug for NetworkKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "NetworkKey({})", self.id())
+    }
+}
+
+impl NetworkId {
+    /// The content of something that the network key has signed.
+    pub(crate) fn open<'a>(&self, label: &[u8], signed: &'a [u8]) -> Result<&'a [u8], Error> {
+        Envelope::decode(signed)?.verify(label, self)
     }
 }
 
@@ -210,14 +217,14 @@ pub struct Member {
     pub subnets: Vec<Subnet>,
 }
 
-fn write_ip(w: Writer, ip: IpAddr) -> Writer {
+pub(crate) fn write_ip(w: Writer, ip: IpAddr) -> Writer {
     match ip {
         IpAddr::V4(ip) => w.u8(4).fixed(&ip.octets()),
         IpAddr::V6(ip) => w.u8(16).fixed(&ip.octets()),
     }
 }
 
-fn read_ip(r: &mut Reader<'_>) -> Result<IpAddr, Error> {
+pub(crate) fn read_ip(r: &mut Reader<'_>) -> Result<IpAddr, Error> {
     match r.u8()? {
         4 => Ok(r.array::<4>()?.into()),
         16 => Ok(r.array::<16>()?.into()),
@@ -225,7 +232,7 @@ fn read_ip(r: &mut Reader<'_>) -> Result<IpAddr, Error> {
     }
 }
 
-fn read_count(r: &mut Reader<'_>, max: usize) -> Result<usize, Error> {
+pub(crate) fn read_count(r: &mut Reader<'_>, max: usize) -> Result<usize, Error> {
     let n = usize::from(r.u8()?);
     if n > max { Err(Error::TooLarge) } else { Ok(n) }
 }
@@ -299,7 +306,7 @@ impl Member {
         revoked: Option<&RevocationList>,
         now: u64,
     ) -> Result<Self, Error> {
-        let member = Self::decode(Envelope::decode(certificate)?.verify(CERTIFICATE, network)?)?;
+        let member = Self::decode(network.open(CERTIFICATE, certificate)?)?;
         if member.node != *holder {
             return Err(Error::Certificate(Invalid::OtherNode));
         }
@@ -333,7 +340,7 @@ impl RevocationList {
     /// Verifies a signed list. The caller must keep the one with the highest
     /// [`sequence`](Self::sequence), and never go back to an older one.
     pub fn verify(signed: &[u8], network: &NetworkId) -> Result<Self, Error> {
-        Self::decode(Envelope::decode(signed)?.verify(REVOCATION, network)?)
+        Self::decode(network.open(REVOCATION, signed)?)
     }
 
     fn encode(&self) -> Result<Vec<u8>, Error> {

@@ -18,7 +18,7 @@ use plymesh_proto::session::destination;
 use plymesh_proto::simultaneous::{Action, Actions, GRACE, Resolver};
 use plymesh_proto::{Error, Relayed, Time};
 
-use crate::addr::{Access, NodeAddr, RelayAddr};
+use crate::addr::{Access, NodeAddr, Notice, RelayAddr};
 use crate::nics::Nics;
 use crate::policy::{InvalidPolicy, Policy, Relays, Rules};
 use crate::proxy::Proxy;
@@ -431,13 +431,64 @@ impl Engine {
                 "no access, one too long, or several credentials",
             ));
         }
-        let mut own = self.relays.values_mut().filter(|h| h.own && h.addr.node == *relay);
-        let home = own.find(|h| !h.relay.is_closed());
-        let home = home.ok_or_else(|| {
+        let home = self.own_relay(relay).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "the endpoint does not have this relay")
         })?;
         home.relay.set_access(access, now);
         Ok(())
+    }
+
+    /// Adds a relay of this node, or changes its hosts and access if it has it already.
+    pub fn set_relay(&mut self, addr: RelayAddr, access: Vec<Access>, now: Time) -> io::Result<()> {
+        let node = addr.node;
+        if access.is_empty() || !Access::are_valid(&access) {
+            // Tells what is wrong with it.
+            return self.set_access(&node, access, now);
+        }
+        let mut known = self.relays.values_mut();
+        let known = known.find(|h| h.addr.node == node && !h.relay.is_closed());
+        match known {
+            Some(h) if h.addr == addr => {
+                h.own = true;
+                h.relay.set_access(access, now);
+            }
+            known => {
+                if let Some(h) = known {
+                    h.own = false;
+                    h.relay.close(now);
+                }
+                self.add_relay(addr, access, true, now)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether it was there.
+    pub fn remove_relay(&mut self, relay: &NodeId, now: Time) -> bool {
+        let Some(home) = self.own_relay(relay) else { return false };
+        home.own = false;
+        home.relay.close(now);
+        true
+    }
+
+    fn own_relay(&mut self, relay: &NodeId) -> Option<&mut Home> {
+        let mut own = self.relays.values_mut().filter(|h| h.own && h.addr.node == *relay);
+        own.find(|h| !h.relay.is_closed())
+    }
+
+    /// Returns whether the relay is there.
+    pub fn set_notices(&mut self, relay: &NodeId, notices: Vec<Notice>, now: Time) -> bool {
+        let home = self.own_relay(relay);
+        home.map(|h| h.relay.set_notices(notices, now)).is_some()
+    }
+
+    /// What the relay said about the notices, as soon as that is known.
+    pub fn notices(&mut self, relay: &NodeId) -> Option<Result<(), Refusal>> {
+        match self.own_relay(relay) {
+            Some(home) => home.relay.notices(),
+            None => Some(Err(Refusal::NotRegistered)),
+        }
     }
 
     /// Calls the waker when a relay is connected, disconnected or refuses access.
@@ -707,6 +758,7 @@ impl Engine {
                     }
                 }
                 Change::Refused | Change::Missing => self.end_refused(now),
+                Change::Uploaded => {}
                 Change::Found { node, local, peer } => {
                     let route = Remote::Relayed { relay, local, peer };
                     for (key, p) in &mut self.peers {

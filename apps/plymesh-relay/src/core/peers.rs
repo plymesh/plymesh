@@ -640,7 +640,8 @@ impl Core {
     fn deliver(&mut self, hop: RelayTag, f: &Forwarded<'_>, now: Time) -> bool {
         let source = f.inner.source.relay();
         let Some((target, to)) = self.find(&f.inner.destination) else { return false };
-        let Some(group) = self.registrations.get(&target).map(|r| r.group) else { return false };
+        let found = self.registrations.get(&target).filter(|r| !r.is_invited());
+        let Some(group) = found.map(|r| r.group) else { return false };
         let may_send = |p: &Peer| p.shares(&group);
         let is_valid = f.route.is_empty()
             && group.tag() == f.group

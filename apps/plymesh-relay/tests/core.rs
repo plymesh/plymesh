@@ -18,6 +18,7 @@ use plymesh_proto::control::{
 };
 use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
 use plymesh_proto::identity::{NodeId, SecretKey};
+use plymesh_proto::invite::{Invitation, InviteSecret};
 use plymesh_proto::listener::{Limits, Listener};
 use plymesh_proto::membership::{CLOCK_SKEW, NetworkKey, RevocationList};
 use plymesh_proto::session::Event;
@@ -159,6 +160,17 @@ impl Net {
     fn revoke(&mut self, i: usize, signed: &[u8]) -> Result<(), Refusal> {
         let now = self.now;
         let request = self.node(i).upload(Document::RevocationList, signed, now);
+        self.settle();
+        match self.node(i).answer(request).expect("no answer") {
+            FromRelay::Accepted { .. } => Ok(()),
+            FromRelay::Refused { reason, .. } => Err(*reason),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn invite(&mut self, i: usize, signed: &[u8]) -> Result<(), Refusal> {
+        let now = self.now;
+        let request = self.node(i).upload(Document::Invitation, signed, now);
         self.settle();
         match self.node(i).answer(request).expect("no answer") {
             FromRelay::Accepted { .. } => Ok(()),
@@ -708,6 +720,97 @@ fn only_members_can_revoke() {
     assert_eq!(net.revoke(a, &forged), Err(Refusal::NotAllowed));
     assert_eq!(net.relay.registrations(), 2);
     assert!(net.relay.take_revocation_lists().is_empty());
+}
+
+// Invitations
+
+#[test]
+fn invited_nodes_only_reach_the_member_that_invited_them() {
+    let red = network();
+    let mut net = Net::new(with_networks(&[&red]));
+    let [admin, b, new, other] = [1, 2, 3, 4].map(|n| net.connect(udp(n)));
+    let (at_admin, at_b) = (net.admitted(admin, &red), net.admitted(b, &red));
+    let node = net.node(admin).node();
+    let [pass, second] = [(); 2].map(|()| InviteSecret::generate().unwrap().pass());
+    assert_eq!(net.register(new, Access::Invited(pass)), Err(Refusal::NotAllowed));
+    for p in [&pass, &second] {
+        assert_eq!(
+            net.invite(admin, &red.invite(&Invitation::new(p, node, NOW + 60)).unwrap()),
+            Ok(())
+        );
+    }
+    let at_new = net.register(new, Access::Invited(pass)).unwrap();
+    let at_other = net.register(other, Access::Invited(second)).unwrap();
+    assert!(net.passes((new, at_new), (admin, at_admin)));
+    assert!(net.passes((admin, at_admin), (new, at_new)));
+    for (a, b) in [((new, at_new), (b, at_b)), ((new, at_new), (other, at_other))] {
+        assert!(!net.passes(a, b) && !net.passes(b, a));
+    }
+    // It cannot find out who else is there, and others do not find it.
+    let (id_b, id_new) = (net.node(b).node(), net.node(new).node());
+    for (from, at, who, expected) in [
+        (new, at_new, node, Some(at_admin)),
+        (new, at_new, id_b, None),
+        (b, at_b, id_new, None),
+        (admin, at_admin, id_new, None),
+    ] {
+        let found = net.lookup(from, at, who);
+        assert!(matches!(found, FromRelay::Found { address, .. } if address == expected));
+    }
+    // Nor can it invite others, or revoke.
+    let more = red.invite(&Invitation::new(&second, id_new, NOW + 60)).unwrap();
+    assert_eq!(net.invite(new, &more), Err(Refusal::NotAllowed));
+    assert_eq!(net.revoke(new, &list(&red, 1, &[])), Err(Refusal::NotAllowed));
+
+    // With a certificate, it is a member like others, at the same address.
+    assert_eq!(net.admitted(new, &red), at_new);
+    assert!(net.passes((new, at_new), (b, at_b)) && net.passes((b, at_b), (new, at_new)));
+    assert_eq!(net.register(new, Access::Invited(pass)), Err(Refusal::NotAllowed));
+    assert!(net.passes((new, at_new), (b, at_b)));
+}
+
+#[test]
+fn invitations_end() {
+    let red = network();
+    let mut net = Net::new(with_networks(&[&red]));
+    let [admin, a, b] = [1, 2, 3].map(|n| net.connect(udp(n)));
+    let at_admin = net.admitted(admin, &red);
+    let node = net.node(admin).node();
+    let pass = InviteSecret::generate().unwrap().pass();
+    let signed = |end| red.invite(&Invitation::new(&pass, node, end)).unwrap();
+    assert_eq!(net.invite(admin, &signed(NOW)), Err(Refusal::NotValidNow));
+    assert_eq!(net.invite(admin, &signed(NOW + 5)), Ok(()));
+    // Repeating it, for example after a new connection, changes nothing.
+    assert_eq!(net.invite(admin, &signed(NOW + 5)), Ok(()));
+    let at_a = net.register(a, Access::Invited(pass)).unwrap();
+    // Only one node at a time.
+    let at_b = net.register(b, Access::Invited(pass)).unwrap();
+    assert!(!net.passes((a, at_a), (admin, at_admin)));
+    assert!(net.passes((b, at_b), (admin, at_admin)));
+    let notice = FromRelay::Removed { address: at_a, reason: Refusal::NotAllowed };
+    assert!(net.node(a).messages.contains(&notice));
+    net.wait(6 * SECOND);
+    assert!(!net.passes((b, at_b), (admin, at_admin)));
+    assert!(net.register(a, Access::Invited(pass)).is_err());
+}
+
+#[test]
+fn only_members_can_invite() {
+    let (red, blue) = (network(), network());
+    let mut net = Net::new(with_networks(&[&red, &blue]));
+    let [a, b, c, d] = [1, 2, 3, 4].map(|n| net.connect(udp(n)));
+    net.admitted(a, &red);
+    net.admitted(b, &blue);
+    let pass = InviteSecret::generate().unwrap().pass();
+    let invitation = Invitation::new(&pass, net.node(a).node(), NOW + 60);
+    let signed = red.invite(&invitation).unwrap();
+    for i in [b, c] {
+        assert_eq!(net.invite(i, &signed), Err(Refusal::NotAllowed));
+    }
+    let mut forged = blue.invite(&invitation).unwrap();
+    forged[..34].copy_from_slice(&signed[..34]);
+    assert_eq!(net.invite(a, &forged), Err(Refusal::NotAllowed));
+    assert_eq!(net.register(d, Access::Invited(pass)), Err(Refusal::NotAllowed));
 }
 
 #[test]

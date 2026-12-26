@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use plymesh_proto::control::Refusal;
 use plymesh_proto::identity::{NodeId, SecretKey};
 use tokio::time::timeout;
 
-use crate::addr::{Access, NodeAddr, RelayAddr};
+use crate::addr::{Access, NodeAddr, Notice, RelayAddr};
 use crate::coding::Code;
 use crate::driver::{Driver, Shared, bind, bind_default, listen};
 use crate::engine::{ConnectError, ConnectionId, Engine, Filter, Options, PathInfo, Route};
@@ -310,6 +311,49 @@ impl Endpoint {
     /// `access` is empty, too long or has several credentials.
     pub fn set_access(&self, relay: &NodeId, access: Vec<Access>) -> io::Result<()> {
         self.0.shared.with(|e, now| e.set_access(relay, access, now))
+    }
+
+    /// Adds a relay to those that [`Builder::relay`] was called with. If it is one of them
+    /// already, this changes its hosts and replaces everything that lets this node use it.
+    pub fn set_relay(&self, relay: RelayAddr, access: Vec<Access>) -> io::Result<()> {
+        self.0.shared.with(|e, now| e.set_relay(relay, access, now))
+    }
+
+    /// Leaves a relay. Connections through it continue on other ways, if there are some. Returns
+    /// whether the relay was one of this node's.
+    pub fn remove_relay(&self, relay: &NodeId) -> bool {
+        self.0.shared.with(|e, now| e.remove_relay(relay, now))
+    }
+
+    /// Replaces what one of this node's relays should know about networks. It is told again
+    /// after every interruption, because relays forget invitations when they restart.
+    ///
+    /// Fails if the node does not have this relay.
+    pub fn set_notices(&self, relay: &NodeId, notices: Vec<Notice>) -> io::Result<()> {
+        match self.0.shared.with(|e, now| e.set_notices(relay, notices, now)) {
+            true => Ok(()),
+            false => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the endpoint does not have this relay",
+            )),
+        }
+    }
+
+    /// Waits until the relay has answered all [notices](Self::set_notices), and returns the
+    /// first reason why it does not accept one. It is asked again now and then.
+    pub async fn notices_accepted(&self, relay: &NodeId) -> Result<(), Refusal> {
+        poll_fn(|cx| {
+            let mut e = self.0.shared.lock();
+            if e.is_closed() {
+                return Poll::Ready(Err(Refusal::NotRegistered));
+            }
+            if let Some(answer) = e.notices(relay) {
+                return Poll::Ready(answer);
+            }
+            e.watch_relays(cx.waker());
+            Poll::Pending
+        })
+        .await
     }
 
     /// Connects to a node. There is one connection for each node and protocol: if it

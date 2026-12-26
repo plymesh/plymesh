@@ -265,9 +265,20 @@ pub(crate) fn decode_text<const N: usize>(
     prefix: &str,
     s: &str,
 ) -> Result<Zeroizing<[u8; N]>, Error> {
+    let data = decode_text_any(prefix, s)?;
+    let mut out = Zeroizing::new([0; N]);
+    if data.len() != N {
+        return Err(Error::Decode("wrong length"));
+    }
+    out.copy_from_slice(&data);
+    Ok(out)
+}
+
+/// The same if the length is not known.
+pub(crate) fn decode_text_any(prefix: &str, s: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
     let body = s.strip_prefix(prefix).ok_or(Error::Decode("wrong prefix"))?;
-    let total = N + CHECKSUM;
-    if body.len() != (total * 8).div_ceil(5) {
+    let total = body.len() * 5 / 8;
+    if total < CHECKSUM || body.len() != (total * 8).div_ceil(5) {
         return Err(Error::Decode("wrong length"));
     }
     let mut bytes = Zeroizing::new(Vec::with_capacity(total));
@@ -287,11 +298,9 @@ pub(crate) fn decode_text<const N: usize>(
     if leftover != 0 {
         return Err(Error::Decode("not canonical"));
     }
-    let (data, sum) = bytes.split_at(N);
+    let (data, sum) = bytes.split_at(total - CHECKSUM);
     if sum != checksum(prefix, data) {
         return Err(Error::Decode("bad checksum"));
     }
-    let mut out = Zeroizing::new([0; N]);
-    out.copy_from_slice(data);
-    Ok(out)
+    Ok(Zeroizing::new(data.to_vec()))
 }

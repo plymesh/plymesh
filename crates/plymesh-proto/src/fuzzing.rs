@@ -4,10 +4,12 @@ use crate::auth::{self, Role};
 use crate::carrier::Framing;
 use crate::control::{Candidates, FromRelay, ToRelay};
 use crate::identity::{NodeId, SecretKey};
+use crate::invite::Invitation;
 use crate::membership::{Member, NetworkId, RevocationList, claimed_network};
 use crate::mesh::Plan;
 use crate::packet::{DataHeader, Forwarded, HandshakePacket, Relayed, Reset};
 use crate::peering::Message;
+use crate::roster::Roster;
 use crate::websocket::{self, Request, Side};
 
 /// Feeds `data` to every parser. Whatever they accept must have exactly one encoding,
@@ -39,8 +41,12 @@ pub fn parsers(data: &[u8]) {
     if let Ok(network) = claimed_network(data) {
         assert!(Member::verify(data, &network, &NodeId::from_bytes([0; 32]), None, 0).is_err());
         assert!(RevocationList::verify(data, &network).is_err());
+        assert!(Invitation::verify(data, &network).is_err());
+        assert!(Roster::verify(data, &network).is_err());
     }
     crate::membership::fuzz_bodies(data);
+    crate::roster::fuzz(data);
+    crate::invite::fuzz(data);
     for role in [Role::Initiator, Role::Responder] {
         if let Ok((claims, signatures)) = auth::decode(data, role) {
             assert_eq!(claims.seal(&signatures), data);
