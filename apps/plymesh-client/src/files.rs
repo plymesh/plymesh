@@ -146,7 +146,9 @@ async fn attempt(
         app.connect(node, NAME, Kind::Stream).await.map_err(|e| match Refused::code_of(&e) {
             Some(Code::Offline) => Lost(e),
             Some(Code::Denied | Code::Unavailable) => {
-                Final(failed(format!("{node} does not receive files, or not from this computer")))
+                let e = format!("{node} does not receive files, or not from this computer");
+                // Later, the other client may only be there earlier than who receives files.
+                if *has_started { Lost(failed(e)) } else { Final(failed(e)) }
             }
             _ => Final(e),
         })?;
@@ -154,7 +156,9 @@ async fn attempt(
     write_line(&mut stream, &Offer { name, size }).await.map_err(Lost)?;
     let there: Reply = read_json(&mut stream).await.map_err(Lost)?;
     if let Some(e) = there.error {
-        return Err(Final(failed(format!("{node}: {e}"))));
+        let e = failed(format!("{node}: {e}"));
+        // The other side may not have noticed yet that the last attempt has ended.
+        return Err(if *has_started { Lost(e) } else { Final(e) });
     }
     *has_started = true;
 

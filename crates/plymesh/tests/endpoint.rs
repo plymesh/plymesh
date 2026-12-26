@@ -215,6 +215,22 @@ async fn closing_an_endpoint_ends_everything() {
     a.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn ports_are_free_after_the_end() {
+    let any = "127.0.0.1:0".parse().unwrap();
+    for _ in 0..100 {
+        // Others may take the port in the meantime, but hardly on this address.
+        let tcp = std::net::TcpListener::bind(any).unwrap().local_addr().unwrap();
+        let a = Endpoint::builder().protocol(PROTOCOL).bind(any).listen_tcp(tcp).start().unwrap();
+        let udp = a.local_addrs()[0];
+        a.close().await;
+        std::net::UdpSocket::bind(udp).unwrap();
+        // Windows would allow this in any case.
+        #[cfg(unix)]
+        std::net::TcpListener::bind(tcp).unwrap();
+    }
+}
+
 #[test]
 fn a_runtime_that_ends_does_not_leave_anyone_waiting() {
     let first = tokio::runtime::Runtime::new().unwrap();

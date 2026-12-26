@@ -229,6 +229,9 @@ impl Drop for Driver {
             e.close(0, now);
             e.stop_flushing();
         });
+        // Whoever waits may use the same ports again at once.
+        self.udp.clear();
+        self.nics.clear();
         self.shared.finished.send_replace(true);
     }
 }
@@ -413,6 +416,8 @@ impl Driver {
         self.links.clear();
         let finish = async { while self.writers.join_next().await.is_some() {} };
         let _ = timeout(LINGER, finish).await;
+        // They have the TCP listeners.
+        let _ = timeout(LINGER, self.tasks.shutdown()).await;
     }
 
     /// Sends everything that is due, then waits until something happens.

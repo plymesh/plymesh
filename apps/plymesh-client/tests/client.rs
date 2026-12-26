@@ -566,6 +566,9 @@ async fn files_arrive_and_continue() {
     assert!(!sending.is_finished());
     // It has to use what is there, so this makes a difference.
     b.start().await;
+    // The sender tries it before somebody receives files again, which is not the end.
+    sleep(Duration::from_secs(2)).await;
+    assert!(!sending.is_finished());
     let mut files = receive(&b, &to.0).await;
     assert_eq!(timeout(PATIENCE, sending).await.unwrap().unwrap().unwrap(), "large.bin");
     let file = files.recv().await.unwrap().unwrap();
