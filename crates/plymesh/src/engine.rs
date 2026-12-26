@@ -96,6 +96,17 @@ impl fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
+/// Whether a relay can be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RelayState {
+    Connected,
+    /// It answers, but does not let this node in.
+    Refused(Refusal),
+    /// It does not answer, or did not do so yet.
+    Unreachable,
+}
+
 /// How packets of a connection travel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -405,6 +416,17 @@ impl Engine {
     pub fn online_relays(&self) -> Vec<RelayAddr> {
         let online = self.relays.values().filter(|h| h.own && h.relay.is_online());
         online.map(|h| h.addr.clone()).collect()
+    }
+
+    /// All relays of this node.
+    pub fn relay_states(&self) -> Vec<(RelayAddr, RelayState)> {
+        let state = |relay: &Relay| match (relay.is_online(), relay.refusal()) {
+            (true, _) => RelayState::Connected,
+            (_, Some(reason)) => RelayState::Refused(reason),
+            _ => RelayState::Unreachable,
+        };
+        let own = self.relays.values().filter(|h| h.own);
+        own.map(|h| (h.addr.clone(), state(&h.relay))).collect()
     }
 
     pub fn has_relays(&self) -> bool {

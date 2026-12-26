@@ -129,7 +129,8 @@ pub struct PeerStatus {
 pub struct RelayStatus {
     /// Without the ID.
     pub address: String,
-    pub is_connected: bool,
+    /// Why it cannot be used.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -286,12 +287,7 @@ fn execute(sessions: &Sessions, command: Command) -> io::Result<Reply> {
         }
         Command::Doctor => {
             let all: Vec<_> = networks.overview().into_iter().map(|n| show(sessions, n)).collect();
-            let connected = peers.address().relays;
-            let relay = |r: plymesh::RelayAddr| RelayStatus {
-                is_connected: connected.iter().any(|c| c.node == r.node),
-                address: r.hosts.join(","),
-            };
-            let relays = networks.used_relays().into_iter().map(relay).collect();
+            let relays = networks.relay_states();
             let unknown = networks.restricted().into_iter();
             let unknown = unknown.filter(|name| !all.iter().any(|n| n.name == *name)).collect();
             return Ok(Reply { networks: all, relays, unknown, ..Reply::default() });

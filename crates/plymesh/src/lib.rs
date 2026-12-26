@@ -30,7 +30,7 @@ struct Guide;
 
 pub use addr::{Access, InvalidAddr, NodeAddr, Notice, RelayAddr};
 pub use endpoint::{Builder, Connection, DatagramError, Endpoint};
-pub use engine::{ConnectError, PathInfo, Route};
+pub use engine::{ConnectError, PathInfo, RelayState, Route};
 pub use lookup::{Lookup, LookupFuture};
 pub use plymesh_proto as proto;
 pub use plymesh_proto::control::Refusal;

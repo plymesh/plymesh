@@ -52,12 +52,12 @@ pub async fn check(reply: &Reply) -> Vec<Finding> {
 }
 
 fn relay(r: &RelayStatus) -> Finding {
-    if r.is_connected {
+    let Some(error) = &r.error else {
         return good(format!("connected to relay {}", r.address));
-    }
-    let help = "check that this computer has access to the Internet, the address of the relay, and \
-                its token or certificate. The log says more with log = \"debug\" in config.toml";
-    bad(format!("not connected to relay {}", r.address), help)
+    };
+    let help = "check the address of the relay, its token or certificate, and whether a firewall \
+                blocks its port for UDP and TCP. Some networks only allow port 443";
+    bad(format!("cannot use relay {}: {error}", r.address), help)
 }
 
 /// What the client knows about a network.
@@ -203,9 +203,11 @@ mod tests {
         reply.networks = vec![network(vec![member("own", None), member("nas", Some("direct"))])];
         assert!(problems(&reply).await.is_empty());
 
-        let relay =
-            |address: &str, is_connected| RelayStatus { address: address.into(), is_connected };
-        reply.relays = vec![relay("one:443", true), relay("two:443", false)];
+        let relay = |address: &str, error: Option<&str>| RelayStatus {
+            address: address.into(),
+            error: error.map(str::to_owned),
+        };
+        reply.relays = vec![relay("one:443", None), relay("two:443", Some("it is full"))];
         reply.unknown = vec!["hoem".into()];
         let n = &mut reply.networks[0];
         n.members.push(member("laptop", None));
@@ -216,7 +218,7 @@ mod tests {
         n.names_error = Some("no reason".into());
         let all = problems(&reply).await;
         let expected = [
-            "relay two:443",
+            "relay two:443: it is full",
             "hoem",
             "ends in 3 days",
             "reach laptop",

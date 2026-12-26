@@ -18,13 +18,17 @@ use plymesh::proto::Error;
 use plymesh::proto::invite::{InviteCode, InviteRelay, InviteSecret, Proof};
 use plymesh::proto::membership::{Invalid, Member, NetworkId, Subnet};
 use plymesh::proto::roster::Roster;
-use plymesh::{Access, Endpoint, NodeAddr, NodeId, Notice, RecvStream, RelayAddr, SendStream};
+use plymesh::{
+    Access, Endpoint, NodeAddr, NodeId, Notice, RecvStream, Refusal, RelayAddr, RelayState,
+    SendStream,
+};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tracing::{debug, info, warn};
 
 use self::messages as msg;
 use self::network::{Admitted, Known, Network, NetworkRelay, Rejection};
+use crate::admin::RelayStatus;
 use crate::config::ConfiguredRelay;
 use crate::peers::{Incoming, Link, Peers, Wanted};
 use crate::state::{State, wrong};
@@ -150,6 +154,21 @@ fn plans(all: &[Network]) -> Vec<Plan> {
         Some(Plan { id: n.id, name, range, own, others, names: names.collect() })
     };
     all.iter().filter(|n| !n.is_removed()).filter_map(plan).collect()
+}
+
+/// Why a relay does not let this node in.
+fn refusal(reason: Refusal) -> String {
+    let text = match reason {
+        Refusal::NotAllowed => "it does not accept the token or certificate",
+        Refusal::Busy => "it is full",
+        Refusal::NotValidNow => {
+            "the certificate is not valid now, or the time of a computer is wrong"
+        }
+        Refusal::Revoked => "this computer has been removed from the network",
+        Refusal::CredentialExpired => "the credential has expired",
+        other => return format!("it does not let this computer in: {other:?}"),
+    };
+    text.into()
 }
 
 fn machine_name(wanted: Option<String>) -> String {
@@ -410,8 +429,16 @@ impl Networks {
     }
 
     /// From the configuration and those of the networks.
-    pub fn used_relays(&self) -> Vec<RelayAddr> {
-        self.relays(&lock(&self.all)).into_values().map(|r| r.addr).collect()
+    pub fn relay_states(&self) -> Vec<RelayStatus> {
+        let show = |(addr, state): (RelayAddr, RelayState)| RelayStatus {
+            address: addr.hosts.join(","),
+            error: match state {
+                RelayState::Connected => None,
+                RelayState::Refused(reason) => Some(refusal(reason)),
+                _ => Some("it does not answer".into()),
+            },
+        };
+        self.endpoint.relays().into_iter().map(show).collect()
     }
 
     /// The networks for which the configuration says what others can connect to.
@@ -895,7 +922,11 @@ impl Networks {
         let mut addr = NodeAddr::new(code.admin);
         addr.relays.extend(relays.iter().map(|(a, _)| a.clone()));
         addr.direct.extend(&code.direct);
-        let link = self.reach(addr).await?;
+        let link = match self.reach(addr).await {
+            Ok(link) => link,
+            // The other computer may not be the problem at all.
+            Err(e) => return Err(self.blame_relays(&code).unwrap_or(e)),
+        };
         let relays = relays.into_iter().map(|(_, r)| r).collect();
         let proof = code.secret.proof();
         let machine = machine_name(machine);
@@ -921,6 +952,20 @@ impl Networks {
             self.peers.forget_stranger(&link);
         }
         result
+    }
+
+    /// If none of the relays of an invitation can be used.
+    fn blame_relays(&self, code: &InviteCode) -> Option<io::Error> {
+        let hosts: Vec<_> = code.relays.iter().map(|r| r.hosts.join(",")).collect();
+        let all = self.relay_states().into_iter().filter(|r| hosts.contains(&r.address));
+        let errors: Option<Vec<_>> =
+            all.map(|r| Some(format!("relay {}: {}", r.address, r.error?))).collect();
+        let errors = errors.filter(|all| !all.is_empty())?.join("; ");
+        let text = format!(
+            "cannot reach the computer that manages the network, because no relay can be used \
+             ({errors}). A firewall may block its port for UDP and TCP"
+        );
+        Some(io::Error::new(io::ErrorKind::TimedOut, text))
     }
 
     async fn reach(&self, addr: NodeAddr) -> io::Result<Link> {

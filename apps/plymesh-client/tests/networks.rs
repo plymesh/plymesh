@@ -286,6 +286,24 @@ async fn invitations_contain_the_token_of_the_relay() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn relays_are_blamed_if_they_are_the_problem() {
+    let token = "secret-of-the-relay-0123456789abcdef";
+    let relay = Relay::new(&format!("[access]\ntokens = ['{token}']"));
+    let config = format!("{ONLY}[[relay]]\naddress = '{}'\ntoken = '{token}'", relay.address());
+    let a = Computer::new(&config).await;
+    a.create("home", "a").await;
+    let code = a.invite().await;
+    let b = Computer::new(ONLY).await;
+    drop(relay);
+    let error = b.join(&code, "b").await.unwrap_err();
+    assert!(error.contains("no relay can be used") && error.contains("not answer"), "{error}");
+    // It is not needed any more.
+    assert!(b.ask(Command::Doctor).await.unwrap().relays.is_empty());
+    let relays = a.ask(Command::Doctor).await.unwrap().relays;
+    assert!(relays.len() == 1 && relays[0].error.is_some(), "{relays:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn relays_can_serve_a_network() {
     let relay = Relay::new("[access]\ntokens = ['secret-of-the-relay-0123456789abcdef']");
     let address = relay.address();

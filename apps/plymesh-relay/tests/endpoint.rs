@@ -18,7 +18,7 @@ use plymesh::proto::invite::{Invitation, InviteSecret};
 use plymesh::proto::membership::{Member, NetworkKey, RevocationList};
 use plymesh::{
     Access, ConnectError, Connection, Endpoint, Line, MAX_DATAGRAM, NodeAddr, Notice, Policy,
-    Protection, Proxy, Refusal, RelayAddr, Route, SecretKey, StreamError, Tier,
+    Protection, Proxy, Refusal, RelayAddr, RelayState, Route, SecretKey, StreamError, Tier,
 };
 use server::{Relay, TempDir, free_port};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
@@ -737,9 +737,12 @@ async fn strangers_are_refused() {
         let e = endpoint(relay_addr(&relay), access);
         assert_eq!(timeout(LIMIT, e.online()).await.unwrap(), Err(refused));
         assert!(e.addr().relays.is_empty());
+        let refused = RelayState::Refused(Refusal::NotAllowed);
+        assert_eq!(e.relays(), [(relay_addr(&relay), refused)]);
     }
     let member = endpoint(relay_addr(&relay), token());
     member.online().await.unwrap();
+    assert_eq!(member.relays(), [(relay_addr(&relay), RelayState::Connected)]);
     // This one has no relay of its own, and the member's does not know it.
     let other = Endpoint::builder().start().unwrap();
     let result = timeout(LIMIT, other.connect(member.addr(), PROTOCOL)).await.unwrap();

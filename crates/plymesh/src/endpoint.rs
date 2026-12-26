@@ -17,7 +17,9 @@ use tokio::time::timeout;
 use crate::addr::{Access, NodeAddr, Notice, RelayAddr};
 use crate::coding::Code;
 use crate::driver::{Driver, Shared, bind, bind_default, listen};
-use crate::engine::{ConnectError, ConnectionId, Engine, Filter, Options, PathInfo, Route};
+use crate::engine::{
+    ConnectError, ConnectionId, Engine, Filter, Options, PathInfo, RelayState, Route,
+};
 use crate::lookup::Lookup;
 use crate::policy::{InvalidPolicy, Policy};
 use crate::proxy::Proxy;
@@ -283,6 +285,11 @@ impl Endpoint {
             Poll::Pending
         })
         .await
+    }
+
+    /// The relays of this node, and whether it can use them at the moment.
+    pub fn relays(&self) -> Vec<(RelayAddr, RelayState)> {
+        self.0.shared.lock().relay_states()
     }
 
     /// Waits until a relay wants a new [`Access::Credential`], because the service of its

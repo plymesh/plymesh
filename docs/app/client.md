@@ -224,6 +224,7 @@ token = "…"
 | `network list` 中没有 `interface` | 客户端没有以系统服务运行 |
 | `status` 中对方是 `offline` | 对方没有运行，没有添加本机，或两边都没有中继又不在同一局域网。重试的间隔最长为 1 分钟 |
 | 加入网络时 `cannot reach the computer that manages the network` | 管理网络的电脑没有运行，邀请码已过期或用过，或者不在同一局域网又没有中继 |
+| 加入网络时 `no relay can be used` | 括号中是原因。没有回应时，通常是本机所在的网络或防火墙拦截了中继的端口，请让中继使用 443 端口 |
 | 加入网络时 `the clocks … differ` | 两台电脑的时间相差超过 5 分钟，请校准 |
 | `invite` 提示中继不接受邀请 | 中继的 `[[network]]` 中没有这个网络的 ID |
 | `does not receive files, or not from this computer` | 对方没有运行 `receive`，或 `--from` 中没有本机 |
