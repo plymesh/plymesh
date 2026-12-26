@@ -8,23 +8,77 @@
 - 访问成员所在局域网中的其他设备
 - 让其他应用共用这个节点，见[编写使用客户端的应用](local.md)
 
-除了访问局域网中的设备，以上都不需要管理员权限。装成[系统服务](#系统服务和虚拟网卡)后，会有虚拟网卡：任何程序都可以直接用成员的 IP 地址访问它们，以及它们所在局域网中的设备。
+用[安装包](#安装)安装后，每个网络有一块虚拟网卡：任何程序都可以直接用成员的名字或 IP 地址访问它们。不想安装或没有管理员权限时，也可以[直接运行程序](#不安装)。
 
 > 协议可能不兼容地修改，请让各台电脑使用同一版本。
 
-## 开始
+## 安装
 
-```sh
-cargo build --release -p plymesh-client
-```
+正式版本的安装包在 [GitHub 的发布页面](https://github.com/plymesh/plymesh/releases)，目前还没有。在此之前请[自行构建](#自行构建)。
 
-程序位于 `target/release/plymesh-client`。在每台电脑上让它一直运行：
+| 系统 | 文件 | 安装 |
+|---|---|---|
+| Debian 11、Ubuntu 20.04 及更新 | `.deb` | `sudo apt install ./plymesh-client-….deb` |
+| Fedora、RHEL 8 及更新 | `.rpm` | `sudo dnf install ./plymesh-client-….rpm` |
+| Windows 10、11（x64） | `.exe` | 双击运行 |
+| macOS 12 及更新 | `.pkg` | 双击运行 |
+| 其他 | `.tar.gz`、`.zip` | 只有程序和配置，见[不安装](#不安装) |
+| NAS 等，使用 Docker | | 见[在容器中运行](#在容器中运行) |
+
+安装后已经作为[系统服务](#系统服务和虚拟网卡)运行。打开一个新的终端，直接[组成网络](#组网)。
+
+- **安装包没有签名，系统会警告。** 请先用同一页面的 `SHA256SUMS` 核对文件，再继续：
+  - Windows 显示“Windows 已保护你的电脑”时，点“更多信息”，再点“仍要运行”。
+  - macOS 不允许打开时，到“系统设置 → 隐私与安全性”的底部点“仍要打开”。也可以在终端中运行 `sudo installer -pkg plymesh-client-….pkg -target /`。
+- **升级**：安装新的版本，密钥、网络和配置都保留。正在进行的连接会中断几秒。
+- **卸载**：
+
+  | 系统 | 卸载 | 同时删除密钥和网络 |
+  |---|---|---|
+  | Debian、Ubuntu | `sudo apt remove plymesh-client` | `sudo apt purge plymesh-client` |
+  | Fedora、RHEL | `sudo dnf remove plymesh-client` | 再运行 `sudo rm -r /var/lib/plymesh` |
+  | Windows | 在“设置 → 应用”中卸载 | 卸载时会询问 |
+  | macOS | `sudo plymesh-client service uninstall` | 再运行 `sudo rm -r "/Library/Application Support/Plymesh"` |
+
+  以后还要用同一个身份时，不要删除密钥。要退出网络，请在卸载之前运行 `network leave`。
+
+### 不安装
+
+端口转发、传文件、供应用使用，以及让别人访问你所在的局域网，都不需要管理员权限和虚拟网卡。让程序一直运行即可：
 
 ```sh
 plymesh-client run
 ```
 
-其他命令都通过这个正在运行的程序完成。三台以上的电脑，或经常增减电脑时，建议[组成网络](#组网)。只有两台时可以直接互相添加，双方**都要**添加对方，否则连不上：
+它使用[你自己的目录](#配置)，与系统服务是两个不同的节点。
+
+### 自行构建
+
+需要 [Rust](https://rustup.rs)：
+
+```sh
+cargo build --release -p plymesh-client
+sudo target/release/plymesh-client service install   # 可选。Windows：在管理员终端中运行，不需要 sudo
+```
+
+Windows 上作为服务运行还需要 [Wintun](https://www.wintun.net/) 的 `wintun.dll`（通常是 `amd64`），与 `plymesh-client.exe` 放在一起再安装。安装包已经包含它。
+
+### 在容器中运行
+
+适合 NAS 和已经使用 Docker 的服务器，需要 Linux 主机。下载 [`client.compose.yaml`](../../deploy/client.compose.yaml)，然后：
+
+```sh
+docker compose -f client.compose.yaml up -d
+docker compose -f client.compose.yaml exec client plymesh-client network join plymesh1…
+```
+
+- 容器没有特权，也没有虚拟网卡。要让其他成员访问这台主机和它所在的局域网，请[提供网段](#访问成员所在的局域网)，只提供主机自己时写它的地址，例如 `192.168.1.10/32`。
+- 密钥和网络保存在卷 `state` 中，`docker compose down -v` 会删除它。
+- 镜像是 `ghcr.io/plymesh/plymesh-client`，标签与[中继的镜像](relay.md#docker)相同。
+
+## 开始
+
+所有命令都通过正在运行的服务或 `run` 完成。三台以上的电脑，或经常增减电脑时，建议[组成网络](#组网)。只有两台时可以直接互相添加，双方**都要**添加对方，否则连不上：
 
 ```sh
 plymesh-client address                       # 显示本机的地址，发给对方
@@ -93,11 +147,9 @@ plymesh-client network backup home.backup
 
 ## 系统服务和虚拟网卡
 
-装成系统服务后，客户端开机时自动启动，不需要有人登录，每个网络有一块虚拟网卡：
+作为系统服务，客户端开机时自动启动，不需要有人登录，每个网络有一块虚拟网卡。安装包已经设置好，其他情况运行 `sudo plymesh-client service install`。之后任何程序都可以直接访问成员：
 
 ```sh
-sudo plymesh-client service install     # Windows：在管理员终端中运行，不需要 sudo
-plymesh-client network join plymesh1…   # 与之前一样，命令现在由服务执行
 ping nas.home.internal                  # <电脑>.<网络>.internal，也可以用 network list 显示的地址
 ```
 
@@ -121,15 +173,14 @@ ping nas.home.internal                  # <电脑>.<网络>.internal，也可以
 
 | 系统 | 程序 | 目录 | 日志 |
 |---|---|---|---|
-| Linux，需要 systemd | `/usr/local/bin/plymesh-client` | `/var/lib/plymesh` | `journalctl -u plymesh-client` |
+| Linux，需要 systemd | `/usr/bin/plymesh-client`，自行安装时在 `/usr/local/bin` | `/var/lib/plymesh` | `journalctl -u plymesh-client` |
 | macOS | `/Library/Application Support/Plymesh/plymesh-client` | 同一目录的 `data` | `data/client.log` |
 | Windows | `C:\Program Files\Plymesh\plymesh-client.exe` | 同一目录的 `data` | `data\client.log` |
 
 - [配置](#配置)放进这个目录，再运行一次 `service install` 生效。
-- 升级：用新版本的程序再运行一次 `service install`。目录中的内容不变。
+- 没有使用安装包时，用新版本的程序再运行一次 `service install` 就是升级，目录中的内容和允许的用户不变。
 - `service uninstall` 停止并移除服务，保留目录和程序。Linux 上还保留服务使用的系统用户 `plymesh-client`，因为目录属于它。
 - Linux 上，名字需要 `systemd-resolved` 和 polkit 0.106 以上。没有时仍可以用地址访问，`network list` 会显示原因。
-- Windows 上还需要 [Wintun](https://www.wintun.net/) 的 `wintun.dll`（按处理器选择，通常是 `amd64`），与 `plymesh-client.exe` 放在一起再安装。
 
 没有 systemd 的 Linux 可以用 root 运行 `plymesh-client run --interfaces`，由系统自己的方式保持运行。
 
@@ -264,14 +315,31 @@ smb = true
 - 与对方失联超过 60 秒（例如电脑睡眠），或者任何一方重启客户端时，加速的连接会断开，没有加速的连接之后还能继续。因此 `ssh` 和 `rdp` 没有写时不加速。经 SSH 传大文件时可以打开。
 - 对方发起的连接由对方的配置决定。UDP 不受影响。
 
+## 与防火墙和其他 VPN 一起使用
+
+**防火墙。** 通常不需要设置，也不需要在路由器上做端口映射。
+
+- 连接是向外建立的，因此只需要允许向外的连接：中继的端口（通常是 443）的 UDP 或 TCP，以及直连使用的其他 UDP 端口。后者被拦截时，数据经中继传输。
+- 没有中继、只在局域网内使用时，其他电脑要能连到管理网络的电脑。Windows 上已自动放行。Linux 上打开了防火墙时，在配置中固定端口，例如 `port = 41000`，再放行它：`sudo ufw allow 41000/udp`。
+- 其他成员访问本机的服务时，Linux 和 macOS 上还要通过系统防火墙。例如用 ufw 允许网络 `home` 的成员访问所有端口：`sudo ufw allow in on pm-home`。网卡的名字见 `network list`。
+- Windows 上安装了其他安全软件时，它可能另有防火墙，需要在其中允许 Plymesh。
+
+**其他 VPN。** Plymesh 只接管自己网络的地址和 `.<网络>.internal` 的名字，不改变默认路由和 DNS 服务器，可以与 Tailscale、WireGuard、公司 VPN 同时运行。
+
+- 地址范围从 `10.0.0.0/8` 中随机选择，很少与其他网络重复。重复时不建立网卡，`doctor` 会指出，请换一个 `--range` 重新创建网络。
+- VPN 接管所有流量时，Plymesh 的数据也从 VPN 经过。这时往往不能直连，只能经中继，速度取决于 VPN。VPN 可以排除程序时，请排除 `plymesh-client`。
+- 有的 VPN 会阻止局域网和自己以外的一切连接（常称为 kill switch 或“禁止局域网访问”），这时网络不能用。
+- VPN 接管所有域名的查询时，成员的名字可能用不了，请改用地址。
+
 ## 常见问题
 
 先运行 `plymesh-client doctor`。它检查客户端、中继、成员证明、虚拟网卡、路由和名字，对每个问题给出处理办法，没有问题时返回 0。
 
 | 现象 | 原因 |
 |---|---|
-| `plymesh-client is not running` | 先运行 `plymesh-client run`，并使用同一个用户和目录，或安装[系统服务](#系统服务和虚拟网卡) |
+| `plymesh-client is not running` | 先[安装](#安装)，或运行 `plymesh-client run`，并使用同一个用户和目录 |
 | `the client does not take commands from this user` | 服务只听从安装它的用户和管理员，用 `service install --user <名字>` 重新指定 |
+| 安装后找不到命令 `plymesh-client` | 打开一个新的终端 |
 | 名字用不了，`network list` 显示 `names do not work` | 后面是原因。Linux 上通常是没有使用 `systemd-resolved`；公司管理的 Windows 可能由组策略决定。请改用地址 |
 | 名字在浏览器中用不了，`ping` 可以 | 浏览器自己加密查询域名（DoH），请在浏览器中关闭，或把 `internal` 设为例外 |
 | 连接成员时立即得到“不允许”或“无法到达” | 对方用 `allow` 限制了端口，或对方离线 |

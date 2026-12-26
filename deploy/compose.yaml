@@ -6,6 +6,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+      target: relay
     # 端口映射可能让中继看不到节点的真实地址，也会降低转发速度。
     network_mode: host
     restart: unless-stopped

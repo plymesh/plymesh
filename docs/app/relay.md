@@ -10,6 +10,8 @@
 
 需要一台节点都能访问的机器，并在防火墙中放行同一端口的 UDP 和 TCP（默认 443）。端口的选择见[接入方式](#接入方式)。
 
+程序在[发布页面](https://github.com/plymesh/plymesh/releases)的 `.tar.gz` 和 `.zip` 中，目前还没有正式版本。也可以自行构建：
+
 ```sh
 cargo build --release -p plymesh-relay
 ```
