@@ -46,6 +46,7 @@ async fn data_arrives() {
     assert_eq!((ab.protocol(), ba.protocol()), (PROTOCOL, PROTOCOL));
     assert_eq!(ab.route(), Route::Direct(b.local_addrs()[0]));
 
+    let other = ba.clone();
     // Sends back everything.
     let echo = tokio::spawn(async move {
         let (mut send, mut recv) = ba.accept_bi().await.unwrap();
@@ -63,7 +64,9 @@ async fn data_arrives() {
         send
     });
     let mut received = Vec::new();
-    timeout(LIMIT, recv.read_to_end(&mut received)).await.unwrap().unwrap();
+    let result = timeout(LIMIT, recv.read_to_end(&mut received)).await;
+    let all = (received.len(), ab.stats(), other.stats());
+    result.unwrap_or_else(|_| panic!("only this has arrived: {all:?}")).unwrap();
     assert!(received == expected);
     assert_eq!(recv.read(&mut [0; 10]).await.unwrap(), 0, "the end stays the end");
     let mut send = writing.await.unwrap();
