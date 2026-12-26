@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
+use crate::acceleration::TCP;
 use crate::config::Config;
 use crate::interface::Interfaces;
 use crate::networks::{MEMBERS, Networks};
@@ -170,8 +171,8 @@ impl Client {
 
         let (sender, mut incoming) = mpsc::channel(64);
         let (connected, mut links) = mpsc::unbounded_channel();
-        let filters = config.filters(directory)?;
-        let switch = Arc::new(Switch::new(&filters));
+        let settings = config.networks(directory)?;
+        let switch = Arc::new(Switch::new(settings));
         let (e, s, idle) = (endpoint.clone(), switch.clone(), config.idle);
         let peers = Peers::new(e, known, sender, connected, s, &state, idle);
         let peers = Arc::new(peers);
@@ -180,7 +181,7 @@ impl Client {
         let (e2, p2, s) = (e.clone(), p.clone(), switch.clone());
         let networks = Networks::load(e2, p2, state.clone(), relays, config.many, s)?;
         let networks = Arc::new(networks);
-        let tunnel = Arc::new(Tunnel::new(interfaces, filters, e, p, switch));
+        let tunnel = Arc::new(Tunnel::new(interfaces, e, p, switch.clone()));
         let (secret, own) = (new_secret()?, new_secret()?);
         let sessions = Sessions::new(
             state.clone(),
@@ -220,10 +221,10 @@ impl Client {
         let n = networks.clone();
         tasks.spawn(async move {
             while let Some(stream) = incoming.recv().await {
-                if stream.header.app == MEMBERS {
-                    tokio::spawn(n.clone().serve(stream));
-                } else {
-                    tokio::spawn(s.clone().dispatch(stream));
+                match stream.header.app.as_str() {
+                    MEMBERS => drop(tokio::spawn(n.clone().serve(stream))),
+                    TCP => drop(tokio::spawn(switch.clone().accept(stream))),
+                    _ => drop(tokio::spawn(s.clone().dispatch(stream))),
                 }
             }
         });

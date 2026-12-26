@@ -288,7 +288,7 @@ fn execute(sessions: &Sessions, command: Command) -> io::Result<Reply> {
         Command::Doctor => {
             let all: Vec<_> = networks.overview().into_iter().map(|n| show(sessions, n)).collect();
             let relays = networks.relay_states();
-            let unknown = networks.restricted().into_iter();
+            let unknown = networks.configured().into_iter();
             let unknown = unknown.filter(|name| !all.iter().any(|n| n.name == *name)).collect();
             return Ok(Reply { networks: all, relays, unknown, ..Reply::default() });
         }

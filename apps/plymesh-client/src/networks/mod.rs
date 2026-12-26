@@ -441,9 +441,9 @@ impl Networks {
         self.endpoint.relays().into_iter().map(show).collect()
     }
 
-    /// The networks for which the configuration says what others can connect to.
-    pub fn restricted(&self) -> Vec<String> {
-        self.switch.restricted().to_vec()
+    /// The networks that the configuration mentions.
+    pub fn configured(&self) -> Vec<String> {
+        self.switch.configured()
     }
 
     pub fn has_relays(&self) -> bool {

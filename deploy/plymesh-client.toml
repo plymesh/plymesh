@@ -16,10 +16,13 @@
 # 日志级别：error、warn、info、debug。
 # log = "info"
 
-# 只允许组网的其他成员连接本机的这些端口，只对虚拟网卡有效。省略 allow 时允许全部，[] 表示都不允许。
+# 对组网的设置，只对虚拟网卡有效。
+# allow：只允许其他成员连接本机的这些端口。省略时允许全部，[] 表示都不允许。
+# accelerate：加速本机发起的 TCP 连接，适合会丢包或有几条线路的网络。默认关闭。
 # [[network]]
 # name = "home"
 # allow = ["tcp:22", "udp:5000-5010"]
+# accelerate = true
 
 # 可以有几个中继。token、credential、certificate（文件名）取决于中继的接入方式，公开的中继都不需要。
 # [[relay]]

@@ -79,6 +79,10 @@ struct Network {
     /// is everything.
     #[serde(default, deserialize_with = "ports")]
     allow: Option<Vec<Ports>>,
+    /// Whether TCP connections to other members become streams, which are faster if packets get
+    /// lost or there are several paths. The others can always do that.
+    #[serde(default)]
+    accelerate: bool,
 }
 
 fn ports<'a, D: serde::Deserializer<'a>>(d: D) -> Result<Option<Vec<Ports>>, D::Error> {
@@ -86,8 +90,16 @@ fn ports<'a, D: serde::Deserializer<'a>>(d: D) -> Result<Option<Vec<Ports>>, D::
     all.iter().map(|p| p.parse().map_err(D::Error::custom)).collect::<Result<_, _>>().map(Some)
 }
 
-/// For networks where not everything is allowed, by name.
-pub type Filters = HashMap<String, Arc<Filter>>;
+/// For a network that this computer is in.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkSettings {
+    /// If not everything is allowed.
+    pub filter: Option<Arc<Filter>>,
+    pub accelerate: bool,
+}
+
+/// By name.
+pub type AllNetworkSettings = HashMap<String, NetworkSettings>;
 
 /// A relay from the configuration.
 pub struct ConfiguredRelay {
@@ -147,11 +159,12 @@ impl Config {
         self.relay.iter().map(read).collect()
     }
 
-    pub fn filters(&self, directory: &Path) -> io::Result<Filters> {
-        let mut all = Filters::new();
+    pub fn networks(&self, directory: &Path) -> io::Result<AllNetworkSettings> {
+        let mut all = AllNetworkSettings::new();
         for n in &self.network {
-            let Some(open) = &n.allow else { continue };
-            if all.insert(n.name.clone(), Arc::new(Filter::new(open.clone()))).is_some() {
+            let filter = n.allow.as_ref().map(|open| Arc::new(Filter::new(open.clone())));
+            let settings = NetworkSettings { filter, accelerate: n.accelerate };
+            if all.insert(n.name.clone(), settings).is_some() {
                 let text = format!("the network {:?} is there twice", n.name);
                 return Err(invalid(&directory.join(CONFIG_FILE), text));
             }
@@ -205,30 +218,33 @@ mod tests {
             .collect();
         let config: Config = toml::from_str(&all.join("\n")).unwrap();
         assert!(config.has_relays() && !config.listen_tcp.is_empty() && config.proxy.is_some());
-        assert_eq!(config.filters(Path::new("")).unwrap().len(), 1);
+        let networks = config.networks(Path::new("")).unwrap();
+        assert!(networks["home"].filter.is_some() && networks["home"].accelerate);
     }
 
     #[test]
-    fn networks_can_be_restricted() {
-        let filters = |text: &str| {
+    fn networks_have_settings() {
+        let networks = |text: &str| {
             let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
-            config.filters(Path::new("")).map_err(|e| e.to_string())
+            config.networks(Path::new("")).map_err(|e| e.to_string())
         };
-        let all = filters(
+        let all = networks(
             "[[network]]\nname = 'a'\nallow = ['tcp:22', 'udp:9-10']\n[[network]]\nname = 'b'",
         );
         let all = all.unwrap();
-        assert_eq!(all["a"].open().len(), 2);
+        let open = |n: &NetworkSettings| n.filter.as_ref().map(|f| f.open().len());
+        assert_eq!(open(&all["a"]), Some(2));
         // Without a list, everything is allowed.
-        assert!(!all.contains_key("b"));
-        assert!(filters("[[network]]\nname = 'a'\nallow = []").unwrap()["a"].open().is_empty());
-        let e = filters("[[network]]\nname = 'a'\nallow = ['ssh']").unwrap_err();
+        assert_eq!(open(&all["b"]), None);
+        let all = networks("[[network]]\nname = 'a'\nallow = []\naccelerate = true").unwrap();
+        assert!(open(&all["a"]) == Some(0) && all["a"].accelerate);
+        let e = networks("[[network]]\nname = 'a'\nallow = ['ssh']").unwrap_err();
         assert!(e.contains("tcp:22"), "{e}");
         let one = "[[network]]\nname = 'a'\nallow = []\n";
-        assert!(filters(&one.repeat(2)).unwrap_err().contains("twice"));
+        assert!(networks(&one.repeat(2)).unwrap_err().contains("twice"));
         // A mistake must not leave everything open.
-        assert!(filters("[[network]]\nname = 'a'\nalow = []").is_err());
-        assert!(filters("[[network]]\nallow = []").is_err());
+        assert!(networks("[[network]]\nname = 'a'\nalow = []").is_err());
+        assert!(networks("[[network]]\nallow = []").is_err());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use std::io;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+mod acceleration;
 pub mod admin;
 pub mod client;
 pub mod config;

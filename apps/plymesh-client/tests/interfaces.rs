@@ -9,7 +9,7 @@ use plymesh_client::admin::Command;
 use plymesh_client::forward;
 use plymesh_client::interface::{Interfaces, MemoryInterface};
 use plymesh_client::state::State;
-use plymesh_netstack::{MTU, Packer, Packet};
+use plymesh_netstack::{MTU, Packer, Packet, Progress, Segment, Tcp, refusal};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -111,12 +111,13 @@ fn is_refusal(answer: &[u8], packet: &[u8]) -> bool {
 
 /// A network of `a` and `b`, which `a` manages.
 async fn two() -> [(Machine, Port); 2] {
-    two_with("").await
+    two_with(["", ""]).await
 }
 
-/// With this configuration for `b`.
-async fn two_with(config: &str) -> [(Machine, Port); 2] {
-    let (mut a, mut b) = tokio::join!(Machine::new(), Machine::with(config));
+/// With these configurations.
+async fn two_with(config: [&str; 2]) -> [(Machine, Port); 2] {
+    let [a, b] = config.map(Machine::with);
+    let (mut a, mut b) = tokio::join!(a, b);
     a.computer.create("home", "a").await;
     b.computer.join(&a.computer.invite().await, "b").await.unwrap();
     let (mut at_a, mut at_b) = tokio::join!(a.interface(), b.interface());
@@ -288,7 +289,7 @@ fn between(from: (IpAddr, u16), to: (IpAddr, u16)) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread")]
 async fn computers_can_refuse_connections() {
     let config = "[[network]]\nname = 'home'\nallow = ['udp:53', 'tcp:22']";
-    let [(a, mut at_a), (b, mut at_b)] = two_with(config).await;
+    let [(a, mut at_a), (b, mut at_b)] = two_with(["", config]).await;
     let open = b.computer.network().await.open;
     assert_eq!(open.unwrap(), ["udp:53", "tcp:22"]);
     assert_eq!(a.computer.network().await.open, None);
@@ -459,4 +460,160 @@ async fn connections_are_made_on_demand() {
     timeout(PATIENCE, far.read_exact(&mut buf)).await.unwrap().unwrap();
     drop((near, far));
     b.computer.sees(&["a.home"]).await;
+}
+
+/// A program that has a connection. It takes the place of the system, too.
+struct Program {
+    tcp: Tcp,
+    port: Port,
+}
+
+const ACCELERATED: &str = "[[network]]\nname = 'home'\naccelerate = true";
+
+impl Program {
+    /// Starts to connect. The answer may be anything.
+    async fn start(port: Port, from: IpAddr, to: IpAddr) -> (Self, Vec<u8>) {
+        let mut tcp = Tcp::connect((from, 5000).into(), (to, 80).into(), Instant::now());
+        let mut first = Vec::new();
+        tcp.poll(Instant::now(), [], &mut |p| first = p.to_vec());
+        port.send(&first).await;
+        (Self { tcp, port }, first)
+    }
+
+    /// Accepts the next connection.
+    async fn accept(mut port: Port) -> (Self, Vec<u8>) {
+        loop {
+            let packet = port.recv().await;
+            if let Some(tcp) = Tcp::accept(&Packet::parse(&packet).unwrap(), Instant::now()) {
+                return (Self { tcp, port }, packet);
+            }
+        }
+    }
+
+    /// Sends what there is, and waits a short time for packets.
+    async fn turn(&mut self) {
+        let mut packets = Vec::new();
+        if let Ok(Some(p)) = timeout(Duration::from_millis(5), self.port.0.recv.recv()).await {
+            packets.push(p);
+            while let Ok(p) = self.port.0.recv.try_recv() {
+                packets.push(p);
+            }
+        }
+        let mut out = Vec::new();
+        let packets = packets.iter().map(|p| &p[..]);
+        self.tcp.poll(Instant::now(), packets, &mut |p| out.push(p.to_vec()));
+        for p in out {
+            self.port.send(&p).await;
+        }
+    }
+
+    async fn until(&mut self, progress: Progress) {
+        timeout(PATIENCE, async {
+            while self.tcp.progress() != progress {
+                self.turn().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Sends and receives until both directions have ended.
+    async fn exchange(&mut self, mut data: &[u8]) -> Vec<u8> {
+        let mut received = Vec::new();
+        timeout(PATIENCE, async {
+            while self.tcp.progress() != Progress::Done || !self.tcp.is_at_end() {
+                assert_ne!(self.tcp.progress(), Progress::Reset);
+                data = &data[self.tcp.write(data)..];
+                if data.is_empty() && self.tcp.progress() == Progress::Open {
+                    self.tcp.finish();
+                }
+                self.tcp.read(|d| {
+                    received.extend_from_slice(d);
+                    d.len()
+                });
+                self.turn().await;
+            }
+        })
+        .await
+        .unwrap();
+        received
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_connections_become_streams() {
+    for kind in [0, 1] {
+        let [(_a, at_a), (_b, at_b)] = two_with([ACCELERATED, ""]).await;
+        let ends = [(at_a.ipv4(), at_b.ipv4()), (at_a.ipv6(), at_b.ipv6())][kind];
+        let (mut a, first) = Program::start(at_a, ends.0, ends.1).await;
+        let (mut b, arrived) = Program::accept(at_b).await;
+        // The service sees who it is, but gets packets of another connection.
+        let [sent, arrived] = [&first, &arrived].map(|p| {
+            let segment = Segment::of(&Packet::parse(p).unwrap()).unwrap();
+            assert_eq!((segment.source, segment.destination), {
+                ((ends.0, 5000).into(), (ends.1, 80).into())
+            });
+            segment.number
+        });
+        assert_ne!(sent, arrived);
+        let data: Vec<u8> = (0..1_000_000_u32).map(|i| (i % 251) as u8).collect();
+        let (at_a, at_b) = tokio::join!(a.exchange(&data[1..]), b.exchange(&data));
+        assert!(at_a == data && at_b == data[1..]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_arrive_at_once() {
+    let [(_a, at_a), (_b, mut at_b)] = two_with([ACCELERATED, ""]).await;
+    let (from, to) = (at_a.ipv4(), at_b.ipv4());
+    let (mut a, _) = Program::start(at_a, from, to).await;
+    // Nobody has answered yet.
+    assert!(timeout(Duration::from_millis(100), a.port.0.recv.recv()).await.is_err());
+    let answer = refusal(&Packet::parse(&at_b.recv().await).unwrap()).unwrap();
+    at_b.send(&answer).await;
+    a.until(Progress::Reset).await;
+
+    let [(_a, at_a), (_b, mut at_b)] =
+        two_with([ACCELERATED, "[[network]]\nname = 'home'\nallow = ['tcp:22']"]).await;
+    let (from, to) = (at_a.ipv4(), at_b.ipv4());
+    let (mut a, first) = Program::start(at_a, from, to).await;
+    let answer = a.port.recv().await;
+    assert_eq!((&answer[20..22], &answer[28..]), (&[3, 13][..], &first[..answer.len() - 28]));
+    assert!(at_b.is_silent().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broken_connections_break_at_the_other_end() {
+    let open = async || {
+        let [(a, at_a), (b, at_b)] = two_with([ACCELERATED, ""]).await;
+        let (from, to) = (at_a.ipv4(), at_b.ipv4());
+        let (mut at_a, _) = Program::start(at_a, from, to).await;
+        let (mut at_b, _) = Program::accept(at_b).await;
+        tokio::join!(at_a.until(Progress::Open), at_b.until(Progress::Open));
+        ((a, at_a), (b, at_b))
+    };
+    let ((_a, mut at_a), (_b, mut at_b)) = open().await;
+    at_a.tcp.reset();
+    tokio::join!(at_a.turn(), at_b.until(Progress::Reset));
+    let ((_a, mut at_a), (_b, mut at_b)) = open().await;
+    at_b.tcp.reset();
+    tokio::join!(at_b.turn(), at_a.until(Progress::Reset));
+    // The other computer stops.
+    let ((_a, mut at_a), (mut b, _at_b)) = open().await;
+    tokio::join!(b.computer.stop(), at_a.until(Progress::Reset));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ports_can_be_used_again() {
+    let [(_a, at_a), (_b, at_b)] = two_with([ACCELERATED, ""]).await;
+    let (from, to) = (at_a.ipv4(), at_b.ipv4());
+    let (mut a, _) = Program::start(at_a, from, to).await;
+    let (mut b, _) = Program::accept(at_b).await;
+    tokio::join!(a.until(Progress::Open), b.until(Progress::Open));
+    // The computer has forgotten the first one.
+    let (mut a, _) = Program::start(a.port, from, to).await;
+    b.until(Progress::Reset).await;
+    let (mut b, _) = Program::accept(b.port).await;
+    let (at_a, at_b) = tokio::join!(a.exchange(b"question"), b.exchange(b"answer"));
+    assert_eq!((&at_a[..], &at_b[..]), (&b"answer"[..], &b"question"[..]));
 }

@@ -37,6 +37,8 @@ const TRUST: Duration = Duration::from_secs(15);
 /// The same for a node that is not known at all, and for how many at the same time.
 const STRANGER: Duration = Duration::from_secs(5);
 const MAX_STRANGERS: usize = 64;
+/// The other side may only not be ready yet.
+const ONLY_PACKETS: Duration = Duration::from_secs(60);
 
 /// A connection to another client.
 #[derive(Clone)]
@@ -56,6 +58,8 @@ pub struct Link {
     networks: Arc<watch::Sender<Arc<HashSet<NetworkId>>>>,
     /// Puts packets of all networks into datagrams.
     pub packer: Arc<Mutex<Packer>>,
+    /// Until then, the other side does not take TCP connections as streams.
+    packets_until: Arc<Mutex<Option<Instant>>>,
     usage: Arc<Usage>,
 }
 
@@ -108,6 +112,7 @@ impl Link {
             news: Arc::new(watch::Sender::new(())),
             networks: Arc::default(),
             packer: Arc::default(),
+            packets_until: Arc::default(),
             usage: Arc::new(Usage { streams: AtomicUsize::new(0), last: Instant::now().into() }),
         }
     }
@@ -116,6 +121,15 @@ impl Link {
     pub fn hold(&self) -> InUse {
         self.usage.streams.fetch_add(1, Ordering::Relaxed);
         InUse(self.usage.clone())
+    }
+
+    /// TCP connections do not work as streams at the moment.
+    pub fn prefer_packets(&self) {
+        *lock(&self.packets_until) = Some(Instant::now() + ONLY_PACKETS);
+    }
+
+    pub fn prefers_packets(&self) -> bool {
+        lock(&self.packets_until).is_some_and(|until| Instant::now() < until)
     }
 
     fn is_held(&self) -> bool {
