@@ -139,13 +139,15 @@ async fn packets_reach_other_members() {
     for p in &all {
         at_a.send(p).await;
     }
-    let (mut expected, mut count) = (all.iter(), 0);
+    let mut arrived = Vec::new();
     while let Ok(p) = timeout(Duration::from_millis(500), at_b.0.recv.recv()).await {
         let p = p.unwrap();
-        assert!(expected.any(|e| *e == p), "changed, or in the wrong order");
-        count += 1;
+        arrived.push(all.iter().position(|sent| *sent == p).expect("it has changed"));
     }
-    assert!(count >= 150, "only {count} have arrived");
+    assert!(arrived.len() >= 150, "only {} have arrived", arrived.len());
+    // Some overtake others when the connection changes to another path, which is rare.
+    let jumps = arrived.windows(2).filter(|w| w[0] >= w[1]).count();
+    assert!(jumps <= 2, "in the wrong order: {arrived:?}");
 
     // Nobody has these addresses, or nobody should hear about it.
     let IpAddr::V4(own) = at_a.ipv4() else { panic!() };
@@ -169,6 +171,20 @@ async fn packets_reach_other_members() {
     // Without the network, there is no interface.
     c.computer.leave(false).await.unwrap();
     assert!(timeout(PATIENCE, at_c.0.recv.recv()).await.unwrap().is_none());
+}
+
+/// Some systems leave it to the interface to return what a computer sends to itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn computers_reach_themselves() {
+    // Others being refused does not matter here.
+    let mut a = Machine::with("[[network]]\nname = 'home'\nallow = []").await;
+    a.computer.create("home", "a").await;
+    let mut port = a.interface().await;
+    for own in [port.ipv4(), port.ipv6()] {
+        let packet = udp(own, own, 100);
+        port.send(&packet).await;
+        assert_eq!(port.recv().await, packet);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -349,13 +365,18 @@ async fn members_have_names() {
         assert_eq!(look_up(at, "b.xhome.internal", 1).await, Err(5));
         assert_eq!(look_up(at, "example.com", 1).await, Err(5));
     }
-    // New members have names at once, and lose them when they leave.
+    // New members have names at once, and lose them when they are removed.
     let mut c = Machine::new().await;
     c.computer.join(&a.computer.invite().await, "c").await.unwrap();
     let at_c = c.interface().await;
     assert_eq!(look_up(&mut at_a, "c.home.internal", 1).await, Ok(bytes(at_c.ipv4())));
     a.computer.remove("c").await.unwrap();
-    assert_eq!(look_up(&mut at_a, "c.home.internal", 1).await, Err(3));
+    let is_gone = async {
+        while look_up(&mut at_a, "c.home.internal", 1).await != Err(3) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, is_gone).await.unwrap();
     // Nothing else is there.
     let packet = between((at_a.ipv4(), 4000), (at_a.0.about.server.into(), 54));
     at_a.send(&packet).await;

@@ -112,10 +112,14 @@ impl Link {
         }
     }
 
-    /// For a stream of an application.
+    /// For a stream of an application, or something else that must be completed.
     pub fn hold(&self) -> InUse {
         self.usage.streams.fetch_add(1, Ordering::Relaxed);
         InUse(self.usage.clone())
+    }
+
+    fn is_held(&self) -> bool {
+        self.usage.streams.load(Ordering::Relaxed) > 0
     }
 
     /// Something was sent or has arrived.
@@ -137,10 +141,7 @@ impl Link {
 
     /// Nobody needs the connection since then.
     fn unused_since(&self) -> Instant {
-        match self.usage.streams.load(Ordering::Relaxed) {
-            0 => *lock(&self.usage.last),
-            _ => Instant::now(),
-        }
+        if self.is_held() { Instant::now() } else { *lock(&self.usage.last) }
     }
 
     pub fn is_trusted(&self) -> bool {
@@ -513,7 +514,7 @@ async fn meet(link: Link, incoming: mpsc::Sender<Incoming>) {
     let time = async {
         sleep(STRANGER).await;
         // Now it only has to complete what it has begun.
-        if link.seen.lock().is_ok_and(|s| !s.is_empty()) {
+        if link.is_held() || link.seen.lock().is_ok_and(|s| !s.is_empty()) {
             sleep(TRUST).await;
         }
     };

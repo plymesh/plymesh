@@ -1036,6 +1036,8 @@ impl Networks {
     ) -> io::Result<()> {
         let peer = link.connection.peer();
         let Some((msg::JOIN, body)) = msg::read(recv, false).await? else { return Ok(()) };
+        // A slow disk may need seconds for the new member, and it must hear about it.
+        let _in_use = link.hold();
         let (proof, name) =
             body.split_first_chunk().ok_or_else(|| wrong("the proof is missing"))?;
         let name = String::from_utf8_lossy(name);

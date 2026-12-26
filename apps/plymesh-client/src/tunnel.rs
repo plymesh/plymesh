@@ -383,6 +383,11 @@ impl Tunnel {
                 if !a.plan.own.contains(&p.source()) || p.destination().is_multicast() {
                     continue;
                 }
+                if a.plan.own.contains(&p.destination()) {
+                    // macOS leaves these to the interface.
+                    answers.push(p.bytes());
+                    continue;
+                }
                 let Some(node) = a.by_address.get(&p.destination()) else {
                     if a.plan.gateway(p.source()) == Some(p.destination())
                         && let Some(answer) = dns::answer(&p, |name| a.find(name))

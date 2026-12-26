@@ -308,7 +308,11 @@ async fn both_sides_learn_how_a_stream_ends() {
     a.write_all(b"half of").await.unwrap();
     apps.on_a.reset(a.ticket(), 7).await.unwrap();
     assert_eq!(next(&mut apps.events_b).await, closed(b.ticket(), Some(7)));
-    assert_eq!(read_all(&mut a).await, b"");
+    // Not every system calls it a proper end if something was not read yet.
+    match timeout(PATIENCE, a.read(&mut [0])).await.expect("no end") {
+        Ok(len) => assert_eq!(len, 0),
+        Err(e) => assert_eq!(e.kind(), ErrorKind::ConnectionReset),
+    }
     // That was wanted.
     apps.on_a.check_end(a.ticket()).await.unwrap();
 
