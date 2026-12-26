@@ -13,7 +13,7 @@ use plymesh::{Endpoint, NodeId};
 use plymesh_local::Code;
 use plymesh_netstack::dns::{self, Name};
 use plymesh_netstack::{
-    Packer, Packet, Segment, Unpacker, Unreachable, limit_segments, unreachable,
+    Filter, Packer, Packet, Segment, Unpacker, Unreachable, limit_segments, unreachable,
 };
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -21,7 +21,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tracing::{info, warn};
 
 use crate::acceleration::{self, Connections, Ends, Sorted};
-use crate::config::{AllNetworkSettings, NetworkSettings};
+use crate::config::{Acceleration, Filters};
 use crate::interface::{About, Interface, Interfaces, Reader, Writer, is_taken};
 use crate::peers::{Incoming, Link, Peers};
 use crate::{lock, names, wire};
@@ -96,13 +96,14 @@ struct Active {
     plan: Plan,
     by_address: HashMap<IpAddr, NodeId>,
     interface: Arc<Interface>,
-    settings: NetworkSettings,
+    /// If others cannot connect to everything.
+    filter: Option<Arc<Filter>>,
 }
 
 impl Active {
-    fn new(plan: Plan, interface: Arc<Interface>, settings: NetworkSettings) -> Self {
+    fn new(plan: Plan, interface: Arc<Interface>, filter: Option<Arc<Filter>>) -> Self {
         let each = plan.others.iter().flat_map(|(node, all)| all.iter().map(|ip| (*ip, *node)));
-        Self { by_address: each.collect(), plan, interface, settings }
+        Self { by_address: each.collect(), plan, interface, filter }
     }
 }
 
@@ -129,17 +130,18 @@ pub struct Switch {
     dropped: AtomicU64,
     connections: Arc<Connections>,
     /// Of networks that may not exist.
-    settings: AllNetworkSettings,
+    filters: Filters,
+    acceleration: Acceleration,
 }
 
 impl Switch {
-    pub fn new(settings: AllNetworkSettings) -> Self {
-        Self { settings, ..Self::default() }
+    pub fn new(filters: Filters, acceleration: Acceleration) -> Self {
+        Self { filters, acceleration, ..Self::default() }
     }
 
     /// The names of networks that have settings.
     pub fn configured(&self) -> Vec<String> {
-        let mut all: Vec<_> = self.settings.keys().cloned().collect();
+        let mut all: Vec<_> = self.filters.keys().cloned().collect();
         all.sort();
         all
     }
@@ -179,7 +181,7 @@ impl Switch {
                     // For the system, this would be another connection with the same ports.
                     return;
                 }
-                match &active[i].settings.filter {
+                match &active[i].filter {
                     Some(filter) if !filter.lets_in(&p, now) => {
                         // So that the other side does not have to wait.
                         refused.extend(unreachable(&p, Unreachable::Prohibited, p.destination()));
@@ -218,7 +220,7 @@ impl Switch {
             if !is_right {
                 return Err(Code::Denied);
             }
-            let filter = a.settings.filter.as_ref();
+            let filter = a.filter.as_ref();
             let is_open = filter.is_none_or(|f| f.accepts_tcp(ends.here.port()));
             Ok(is_open.then(|| (id, ends, a.interface.clone())))
         };
@@ -241,7 +243,7 @@ impl Switch {
     /// The ports that others can connect to, if these are not all.
     pub fn open(&self, network: &NetworkId) -> Option<Vec<String>> {
         let active = self.active();
-        let filter = active.iter().find(|a| a.plan.id == *network)?.settings.filter.as_ref()?;
+        let filter = active.iter().find(|a| a.plan.id == *network)?.filter.as_ref()?;
         Some(filter.open().iter().map(ToString::to_string).collect())
     }
 
@@ -324,7 +326,7 @@ impl Tunnel {
             return;
         }
         let mut running: HashMap<NetworkId, Running> = HashMap::new();
-        let mut unknown: HashSet<_> = self.switch.settings.keys().collect();
+        let mut unknown: HashSet<_> = self.switch.filters.keys().collect();
         loop {
             let wanted = plans.borrow_and_update().clone();
             for name in unknown.extract_if(|name| !wanted.iter().any(|p| p.name == **name)) {
@@ -375,8 +377,8 @@ impl Tunnel {
     fn publish(&self, plans: &[Plan], running: &HashMap<NetworkId, Running>) {
         let active = plans.iter().filter_map(|p| {
             let r = running.get(&p.id)?;
-            let settings = self.switch.settings.get(&p.name).cloned().unwrap_or_default();
-            Some(Active::new(p.clone(), r.interface.clone(), settings))
+            let filter = self.switch.filters.get(&p.name).cloned().flatten();
+            Some(Active::new(p.clone(), r.interface.clone(), filter))
         });
         let active: Vec<_> = active.collect();
         // Connections must not go through what they carry.
@@ -447,7 +449,7 @@ impl Tunnel {
                     self.refuse(&a.plan, &p, &mut answers);
                     continue;
                 };
-                if let Some(filter) = &a.settings.filter {
+                if let Some(filter) = &a.filter {
                     filter.sent(&p, now);
                 }
                 let segment = Segment::of(&p);
@@ -484,10 +486,9 @@ impl Tunnel {
 
     /// Makes a stream out of a connection if it begins with this packet and the user wants it.
     fn accelerate(&self, a: &Active, link: &Link, packet: &Packet<'_>) -> bool {
-        a.settings.accelerate
-            && Segment::of(packet).filter(Segment::is_start).is_some_and(|s| {
-                self.switch.connections.start(a.plan.id, &a.interface, link, &s, packet)
-            })
+        let Some(s) = Segment::of(packet).filter(Segment::is_start) else { return false };
+        self.switch.acceleration.includes(s.destination.port())
+            && self.switch.connections.start(a.plan.id, &a.interface, link, &s, packet)
     }
 
     /// Tells a program on this computer that nobody gets its packet.

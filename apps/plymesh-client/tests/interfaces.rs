@@ -468,7 +468,7 @@ struct Program {
     port: Port,
 }
 
-const ACCELERATED: &str = "[[network]]\nname = 'home'\naccelerate = true";
+const NOT_ACCELERATED: &str = "[accelerate]\ndefault = false";
 
 impl Program {
     /// Starts to connect. The answer may be anything.
@@ -543,7 +543,7 @@ impl Program {
 #[tokio::test(flavor = "multi_thread")]
 async fn tcp_connections_become_streams() {
     for kind in [0, 1] {
-        let [(_a, at_a), (_b, at_b)] = two_with([ACCELERATED, ""]).await;
+        let [(_a, at_a), (_b, at_b)] = two_with(["", ""]).await;
         let ends = [(at_a.ipv4(), at_b.ipv4()), (at_a.ipv6(), at_b.ipv6())][kind];
         let (mut a, first) = Program::start(at_a, ends.0, ends.1).await;
         let (mut b, arrived) = Program::accept(at_b).await;
@@ -563,8 +563,21 @@ async fn tcp_connections_become_streams() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tcp_connections_can_stay_packets() {
+    let [(_a, at_a), (_b, mut at_b)] = two_with([NOT_ACCELERATED, ""]).await;
+    let (from, to) = (at_a.ipv4(), at_b.ipv4());
+    let (mut a, first) = Program::start(at_a, from, to).await;
+    let packet = at_b.recv().await;
+    // Only the size of its segments is smaller, so that packets do not have to be split.
+    let number = |p: &[u8]| Segment::of(&Packet::parse(p).unwrap()).unwrap().number;
+    assert_eq!(number(&packet), number(&first));
+    at_b.send(&refusal(&Packet::parse(&packet).unwrap()).unwrap()).await;
+    a.until(Progress::Reset).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn refusals_arrive_at_once() {
-    let [(_a, at_a), (_b, mut at_b)] = two_with([ACCELERATED, ""]).await;
+    let [(_a, at_a), (_b, mut at_b)] = two_with(["", ""]).await;
     let (from, to) = (at_a.ipv4(), at_b.ipv4());
     let (mut a, _) = Program::start(at_a, from, to).await;
     // Nobody has answered yet.
@@ -574,7 +587,7 @@ async fn refusals_arrive_at_once() {
     a.until(Progress::Reset).await;
 
     let [(_a, at_a), (_b, mut at_b)] =
-        two_with([ACCELERATED, "[[network]]\nname = 'home'\nallow = ['tcp:22']"]).await;
+        two_with(["", "[[network]]\nname = 'home'\nallow = ['tcp:22']"]).await;
     let (from, to) = (at_a.ipv4(), at_b.ipv4());
     let (mut a, first) = Program::start(at_a, from, to).await;
     let answer = a.port.recv().await;
@@ -585,7 +598,7 @@ async fn refusals_arrive_at_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn broken_connections_break_at_the_other_end() {
     let open = async || {
-        let [(a, at_a), (b, at_b)] = two_with([ACCELERATED, ""]).await;
+        let [(a, at_a), (b, at_b)] = two_with(["", ""]).await;
         let (from, to) = (at_a.ipv4(), at_b.ipv4());
         let (mut at_a, _) = Program::start(at_a, from, to).await;
         let (mut at_b, _) = Program::accept(at_b).await;
@@ -605,7 +618,7 @@ async fn broken_connections_break_at_the_other_end() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ports_can_be_used_again() {
-    let [(_a, at_a), (_b, at_b)] = two_with([ACCELERATED, ""]).await;
+    let [(_a, at_a), (_b, at_b)] = two_with(["", ""]).await;
     let (from, to) = (at_a.ipv4(), at_b.ipv4());
     let (mut a, _) = Program::start(at_a, from, to).await;
     let (mut b, _) = Program::accept(at_b).await;

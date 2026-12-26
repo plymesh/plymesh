@@ -1,7 +1,7 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::{env, io};
+use std::{env, fs, io};
 
 use plymesh_client::admin::{Command, Reply};
 use plymesh_client::client::{Client, Local};
@@ -425,6 +425,8 @@ async fn work(directory: &Path, args: &[&str]) -> io::Result<bool> {
 }
 
 async fn run(directory: &Path, interfaces: Interfaces) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    Config::prepare(directory);
     let config = Config::load(directory)?;
     logging::to_stderr(&config.log)?;
     let stopped = stopped()?;

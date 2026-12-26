@@ -1,4 +1,5 @@
-# plymesh-client 示例配置，改名为 config.toml 放进客户端的目录，见 docs/app/client.md。
+# plymesh-client 示例配置，第一次运行时自动写入客户端的目录，名为 config.toml，见 docs/app/client.md。
+# 修改后重新启动 run，或者再运行一次 service install。
 # 所有设置都可以省略。没有中继时，只能与同一局域网的节点通信。
 
 # 只经中继通信，对方因此不会得知本机的 IP 地址。
@@ -16,13 +17,22 @@
 # 日志级别：error、warn、info、debug。
 # log = "info"
 
+# TCP 加速：本机的程序经虚拟网卡连接其他成员时，线路丢包或有几条线路时会快很多。
+# 代价是与对方失联超过 60 秒或任何一方重启客户端时，加速的连接会断开。
+# 可以按协议（http https mongodb mysql nfs postgres rdp redis smb sqlserver ssh vnc，按常用端口识别）
+# 或按端口分别设置，没有列出的使用 default。
+[accelerate]
+default = true
+ssh = false
+rdp = false
+# smb = true
+# 5000-5010 = false
+
 # 对组网的设置，只对虚拟网卡有效。
 # allow：只允许其他成员连接本机的这些端口。省略时允许全部，[] 表示都不允许。
-# accelerate：加速本机发起的 TCP 连接，适合会丢包或有几条线路的网络。默认关闭。
 # [[network]]
 # name = "home"
 # allow = ["tcp:22", "udp:5000-5010"]
-# accelerate = true
 
 # 可以有几个中继。token、credential、certificate（文件名）取决于中继的接入方式，公开的中继都不需要。
 # [[relay]]

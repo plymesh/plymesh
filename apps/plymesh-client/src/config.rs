@@ -1,7 +1,7 @@
 //! The configuration, which the user writes. Nothing in it is needed for nodes in the same
 //! network.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,14 +13,19 @@ use plymesh_netstack::{Filter, Ports};
 use serde::Deserialize;
 use serde::de::Error;
 
+use crate::state::write;
+
 pub const CONFIG_FILE: &str = "config.toml";
 const POLICY_FILE: &str = "policy.toml";
+/// The same as without a file.
+const EXAMPLE: &str = include_str!("../../../deploy/plymesh-client.toml");
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     relay: Vec<Relay>,
     network: Vec<Network>,
+    pub accelerate: Acceleration,
     /// All data goes through relays, so that others do not learn the address of this node.
     relay_only: bool,
     /// For UDP. Otherwise, it is the one of the last time, as long as nobody else has it.
@@ -45,6 +50,7 @@ impl Default for Config {
         Self {
             relay,
             network: Vec::new(),
+            accelerate: Acceleration::default(),
             relay_only: false,
             port: None,
             listen_tcp,
@@ -79,10 +85,6 @@ struct Network {
     /// is everything.
     #[serde(default, deserialize_with = "ports")]
     allow: Option<Vec<Ports>>,
-    /// Whether TCP connections to other members become streams, which are faster if packets get
-    /// lost or there are several paths. The others can always do that.
-    #[serde(default)]
-    accelerate: bool,
 }
 
 fn ports<'a, D: serde::Deserializer<'a>>(d: D) -> Result<Option<Vec<Ports>>, D::Error> {
@@ -90,16 +92,87 @@ fn ports<'a, D: serde::Deserializer<'a>>(d: D) -> Result<Option<Vec<Ports>>, D::
     all.iter().map(|p| p.parse().map_err(D::Error::custom)).collect::<Result<_, _>>().map(Some)
 }
 
-/// For a network that this computer is in.
-#[derive(Debug, Clone, Default)]
-pub struct NetworkSettings {
-    /// If not everything is allowed.
-    pub filter: Option<Arc<Filter>>,
-    pub accelerate: bool,
+/// For networks that this computer is in, by name. Nothing if everything is allowed.
+pub type Filters = HashMap<String, Option<Arc<Filter>>>;
+
+/// Which TCP connections of programs on this computer become streams. These are faster if
+/// packets get lost or there are several paths, but do not survive the connection between the
+/// two computers. The other side can always do it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "BTreeMap<String, bool>")]
+pub struct Acceleration {
+    default: bool,
+    /// Those with fewer ports come first.
+    rules: Vec<(Range, bool)>,
 }
 
-/// By name.
-pub type AllNetworkSettings = HashMap<String, NetworkSettings>;
+/// The first and the last port.
+type Range = (u16, u16);
+
+/// The usual ports of protocols. Nobody looks into the connections.
+const PROTOCOLS: [(&str, &[Range]); 12] = [
+    ("http", &[(80, 80), (8000, 8000), (8080, 8080)]),
+    ("https", &[(443, 443), (8443, 8443)]),
+    ("mongodb", &[(27017, 27017)]),
+    ("mysql", &[(3306, 3306)]),
+    ("nfs", &[(2049, 2049)]),
+    ("postgres", &[(5432, 5432)]),
+    ("rdp", &[(3389, 3389)]),
+    ("redis", &[(6379, 6379)]),
+    ("smb", &[(445, 445), (139, 139)]),
+    ("sqlserver", &[(1433, 1433)]),
+    ("ssh", &[(22, 22)]),
+    ("vnc", &[(5900, 5999)]),
+];
+/// They stay open for long, and it is a nuisance if they end.
+const LASTING: [&str; 2] = ["ssh", "rdp"];
+
+impl Default for Acceleration {
+    fn default() -> Self {
+        Self::try_from(BTreeMap::new()).expect("there are no mistakes")
+    }
+}
+
+impl TryFrom<BTreeMap<String, bool>> for Acceleration {
+    type Error = String;
+
+    fn try_from(all: BTreeMap<String, bool>) -> Result<Self, String> {
+        let (mut ports, mut named) = (Vec::new(), Vec::new());
+        for (name, is_on) in &all {
+            let port = |s: &str| s.parse::<u16>().ok().filter(|p| *p > 0);
+            let (first, last) = name.split_once('-').unwrap_or((name, name));
+            if let (Some(first), Some(last)) = (port(first), port(last))
+                && first <= last
+            {
+                ports.push(((first, last), *is_on));
+            } else if let Some((_, ranges)) = PROTOCOLS.iter().find(|(n, _)| n == name) {
+                named.extend(ranges.iter().map(|r| (*r, *is_on)));
+            } else if name != "default" {
+                let known = PROTOCOLS.map(|(n, _)| n).join(", ");
+                return Err(format!(
+                    "{name:?} is neither \"default\", nor ports like \"8000-8100\", nor one of {known}"
+                ));
+            }
+        }
+        for (name, ranges) in PROTOCOLS {
+            if LASTING.contains(&name) && !all.contains_key(name) {
+                named.extend(ranges.iter().map(|r| (*r, false)));
+            }
+        }
+        // Ports win over names if there are equally many.
+        ports.extend(named);
+        ports.sort_by_key(|((first, last), _)| last - first);
+        Ok(Self { default: all.get("default").copied().unwrap_or(true), rules: ports })
+    }
+}
+
+impl Acceleration {
+    /// Whether to do it for connections to this port.
+    pub fn includes(&self, port: u16) -> bool {
+        let rule = self.rules.iter().find(|((first, last), _)| (*first..=*last).contains(&port));
+        rule.map_or(self.default, |(_, is_on)| *is_on)
+    }
+}
 
 /// A relay from the configuration.
 pub struct ConfiguredRelay {
@@ -125,6 +198,15 @@ fn read(path: &Path) -> io::Result<Option<String>> {
 }
 
 impl Config {
+    /// If there is no file, the user gets one with explanations. It does not matter if that
+    /// fails.
+    pub fn prepare(directory: &Path) {
+        let path = directory.join(CONFIG_FILE);
+        if let Ok(false) = path.try_exists() {
+            let _ = write(&path, EXAMPLE.as_bytes());
+        }
+    }
+
     pub fn load(directory: &Path) -> io::Result<Self> {
         let path = directory.join(CONFIG_FILE);
         let Some(text) = read(&path)? else { return Ok(Self::default()) };
@@ -159,12 +241,11 @@ impl Config {
         self.relay.iter().map(read).collect()
     }
 
-    pub fn networks(&self, directory: &Path) -> io::Result<AllNetworkSettings> {
-        let mut all = AllNetworkSettings::new();
+    pub fn filters(&self, directory: &Path) -> io::Result<Filters> {
+        let mut all = Filters::new();
         for n in &self.network {
             let filter = n.allow.as_ref().map(|open| Arc::new(Filter::new(open.clone())));
-            let settings = NetworkSettings { filter, accelerate: n.accelerate };
-            if all.insert(n.name.clone(), settings).is_some() {
+            if all.insert(n.name.clone(), filter).is_some() {
                 let text = format!("the network {:?} is there twice", n.name);
                 return Err(invalid(&directory.join(CONFIG_FILE), text));
             }
@@ -207,37 +288,37 @@ mod tests {
 
     #[test]
     fn the_example_is_valid() {
-        let text = include_str!("../../../deploy/plymesh-client.toml");
-        assert!(!toml::from_str::<Config>(text).unwrap().has_relays());
+        let config: Config = toml::from_str(EXAMPLE).unwrap();
+        assert!(!config.has_relays() && config.network.is_empty());
+        assert_eq!(config.accelerate, Acceleration::default());
         // With everything that is only a comment.
         let is_setting = |l: &&str| l.strip_prefix("# ").is_some_and(|l| l.contains(" = "));
-        let all: Vec<_> = text
+        let all: Vec<_> = EXAMPLE
             .lines()
-            .filter(|l| is_setting(l) || l.starts_with("# [["))
+            .filter(|l| is_setting(l) || l.starts_with("# [[") || !l.starts_with('#'))
             .map(|l| l.trim_start_matches("# "))
             .collect();
         let config: Config = toml::from_str(&all.join("\n")).unwrap();
         assert!(config.has_relays() && !config.listen_tcp.is_empty() && config.proxy.is_some());
-        let networks = config.networks(Path::new("")).unwrap();
-        assert!(networks["home"].filter.is_some() && networks["home"].accelerate);
+        assert!(config.filters(Path::new("")).unwrap()["home"].is_some());
+        assert!(!config.accelerate.includes(5005));
     }
 
     #[test]
     fn networks_have_settings() {
         let networks = |text: &str| {
             let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
-            config.networks(Path::new("")).map_err(|e| e.to_string())
+            config.filters(Path::new("")).map_err(|e| e.to_string())
         };
         let all = networks(
             "[[network]]\nname = 'a'\nallow = ['tcp:22', 'udp:9-10']\n[[network]]\nname = 'b'",
         );
         let all = all.unwrap();
-        let open = |n: &NetworkSettings| n.filter.as_ref().map(|f| f.open().len());
+        let open = |n: &Option<Arc<Filter>>| n.as_ref().map(|f| f.open().len());
         assert_eq!(open(&all["a"]), Some(2));
         // Without a list, everything is allowed.
         assert_eq!(open(&all["b"]), None);
-        let all = networks("[[network]]\nname = 'a'\nallow = []\naccelerate = true").unwrap();
-        assert!(open(&all["a"]) == Some(0) && all["a"].accelerate);
+        assert_eq!(open(&networks("[[network]]\nname = 'a'\nallow = []").unwrap()["a"]), Some(0));
         let e = networks("[[network]]\nname = 'a'\nallow = ['ssh']").unwrap_err();
         assert!(e.contains("tcp:22"), "{e}");
         let one = "[[network]]\nname = 'a'\nallow = []\n";
@@ -245,6 +326,45 @@ mod tests {
         // A mistake must not leave everything open.
         assert!(networks("[[network]]\nname = 'a'\nalow = []").is_err());
         assert!(networks("[[network]]\nallow = []").is_err());
+    }
+
+    #[test]
+    fn protocols_are_accelerated_if_the_user_wants_it() {
+        let read = |text: &str| {
+            let config = toml::from_str::<Config>(&format!("[accelerate]\n{text}"));
+            config.map(|c| c.accelerate).map_err(|e| e.message().to_owned())
+        };
+        let on = |text: &str| {
+            let a = read(text).unwrap();
+            let ports = [22, 80, 443, 445, 3389, 5901, 9000];
+            ports.into_iter().filter(|p| a.includes(*p)).collect::<Vec<_>>()
+        };
+        assert_eq!(on(""), [80, 443, 445, 5901, 9000]);
+        assert_eq!(on("ssh = true\nvnc = false"), [22, 80, 443, 445, 9000]);
+        assert!(on("default = false").is_empty());
+        assert_eq!(on("default = false\nsmb = true\n9000 = true"), [445, 9000]);
+        // Whatever is more specific matters.
+        assert_eq!(on("1-10000 = false\nhttp = true\n443 = true"), [80, 443]);
+        assert_eq!(on("ssh = false\n22 = true\n5900-5999 = false\n5901 = true"), {
+            [22, 80, 443, 445, 5901, 9000]
+        });
+        for bad in ["shh = true", "0 = true", "9-8 = true", "70000 = true", "http = 'yes'"] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+        assert!(read("shh = true").unwrap_err().contains("ssh"));
+    }
+
+    #[test]
+    fn users_get_a_file() {
+        let dir = std::env::temp_dir().join(format!("plymesh-client-new-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Config::prepare(&dir);
+        assert_eq!(Config::load(&dir).unwrap().accelerate, Acceleration::default());
+        // What is there stays.
+        fs::write(dir.join(CONFIG_FILE), "port = 7").unwrap();
+        Config::prepare(&dir);
+        assert_eq!(Config::load(&dir).unwrap().port, Some(7));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

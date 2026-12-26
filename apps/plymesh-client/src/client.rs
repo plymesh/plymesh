@@ -171,8 +171,8 @@ impl Client {
 
         let (sender, mut incoming) = mpsc::channel(64);
         let (connected, mut links) = mpsc::unbounded_channel();
-        let settings = config.networks(directory)?;
-        let switch = Arc::new(Switch::new(settings));
+        let filters = config.filters(directory)?;
+        let switch = Arc::new(Switch::new(filters, config.accelerate.clone()));
         let (e, s, idle) = (endpoint.clone(), switch.clone(), config.idle);
         let peers = Peers::new(e, known, sender, connected, s, &state, idle);
         let peers = Arc::new(peers);

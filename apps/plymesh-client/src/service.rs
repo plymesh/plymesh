@@ -76,6 +76,7 @@ pub fn uninstall() -> io::Result<PathBuf> {
 async fn serve(users: Vec<u32>, stopped: impl Future<Output = ()>) -> io::Result<()> {
     let directory = system::directory()?;
     fs::create_dir_all(&directory)?;
+    Config::prepare(&directory);
     let config = Config::load(&directory);
     // Mistakes in it should be in the log.
     let level = config.as_ref().map_or("info", |c| &c.log);
