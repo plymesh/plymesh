@@ -29,8 +29,12 @@ struct Machine {
 
 impl Machine {
     async fn new() -> Self {
+        Self::with("").await
+    }
+
+    async fn with(config: &str) -> Self {
         let (sender, interfaces) = mpsc::unbounded_channel();
-        let computer = Computer::with("", Interfaces::Memory(sender)).await;
+        let computer = Computer::with(config, Interfaces::Memory(sender)).await;
         Self { computer, interfaces }
     }
 
@@ -107,7 +111,12 @@ fn is_refusal(answer: &[u8], packet: &[u8]) -> bool {
 
 /// A network of `a` and `b`, which `a` manages.
 async fn two() -> [(Machine, Port); 2] {
-    let (mut a, mut b) = tokio::join!(Machine::new(), Machine::new());
+    two_with("").await
+}
+
+/// With this configuration for `b`.
+async fn two_with(config: &str) -> [(Machine, Port); 2] {
+    let (mut a, mut b) = tokio::join!(Machine::new(), Machine::with(config));
     a.computer.create("home", "a").await;
     b.computer.join(&a.computer.invite().await, "b").await.unwrap();
     let (at_a, at_b) = tokio::join!(a.interface(), b.interface());
@@ -244,6 +253,46 @@ async fn forged_packets_are_dropped() {
     send(right.clone());
     assert_eq!(at_a.recv().await, right);
     assert!(at_a.is_silent().await);
+}
+
+/// A UDP packet with these ports.
+fn between(from: (IpAddr, u16), to: (IpAddr, u16)) -> Vec<u8> {
+    let mut p = udp(from.0, to.0, 100);
+    let start = if from.0.is_ipv4() { 20 } else { 40 };
+    p[start..][..4].copy_from_slice(&[from.1.to_be_bytes(), to.1.to_be_bytes()].concat());
+    p
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn computers_can_refuse_connections() {
+    let config = "[[network]]\nname = 'home'\nallow = ['udp:53', 'tcp:22']";
+    let [(a, mut at_a), (b, mut at_b)] = two_with(config).await;
+    let open = b.computer.network().await.open;
+    assert_eq!(open.unwrap(), ["udp:53", "tcp:22"]);
+    assert_eq!(a.computer.network().await.open, None);
+    for (a, b) in [(at_a.ipv4(), at_b.ipv4()), (at_a.ipv6(), at_b.ipv6())] {
+        let packet = between((a, 4000), (b, 53));
+        at_a.send(&packet).await;
+        assert_eq!(at_b.recv().await, packet);
+
+        // The other side learns at once that it must not do this.
+        let packet = between((a, 4000), (b, 54));
+        at_a.send(&packet).await;
+        let answer = at_a.recv().await;
+        let answer = Packet::parse(&answer).unwrap();
+        assert_eq!((answer.source(), answer.destination()), (b, a));
+        assert!(answer.bytes().ends_with(&packet));
+        let content = &answer.bytes()[if a.is_ipv4() { 20 } else { 40 }..];
+        assert_eq!(content[..2], if a.is_ipv4() { [3, 13] } else { [1, 1] });
+        assert!(at_b.is_silent().await);
+
+        // Until this one asks for it.
+        let question = between((b, 54), (a, 4000));
+        at_b.send(&question).await;
+        assert_eq!(at_a.recv().await, question);
+        at_a.send(&packet).await;
+        assert_eq!(at_b.recv().await, packet);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -123,6 +123,18 @@ impl Link {
         *lock(&self.usage.last) = Instant::now();
     }
 
+    /// Sends IP packets, each with a number for its flow. If the connection has just ended, they
+    /// are lost.
+    pub fn send<'a>(&self, packets: impl Iterator<Item = (u64, &'a [u8])>) {
+        let mut out = Vec::new();
+        let mut packer = lock(&self.packer);
+        packets.for_each(|(flow, p)| packer.push(flow, p, |f, d| out.push((f, d))));
+        packer.flush(|f, d| out.push((f, d)));
+        drop(packer);
+        self.touch();
+        let _ = self.connection.send_datagrams(out);
+    }
+
     /// Nobody needs the connection since then.
     fn unused_since(&self) -> Instant {
         match self.usage.streams.load(Ordering::Relaxed) {

@@ -179,7 +179,7 @@ impl Client {
         let (e2, p2, s) = (e.clone(), p.clone(), switch.clone());
         let networks = Networks::load(e2, p2, state.clone(), relays, config.many, s)?;
         let networks = Arc::new(networks);
-        let tunnel = Arc::new(Tunnel::new(interfaces, e, p, switch));
+        let tunnel = Arc::new(Tunnel::new(interfaces, config.filters(directory)?, e, p, switch));
         let (secret, own) = (new_secret()?, new_secret()?);
         let sessions = Sessions::new(
             state.clone(),

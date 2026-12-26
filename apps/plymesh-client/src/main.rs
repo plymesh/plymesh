@@ -278,6 +278,11 @@ fn show_networks(reply: &Reply) {
         if let Some(error) = &n.interface_error {
             println!("  no interface: {error}");
         }
+        match n.open.as_deref() {
+            None => {}
+            Some([]) => println!("  others cannot connect to this computer"),
+            Some(open) => println!("  others can only connect to {}", open.join(", ")),
+        }
         if n.days_left < 60 && !n.is_removed && !n.is_admin {
             println!("  this computer has to reach the managing one within {} days", n.days_left);
         }

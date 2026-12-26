@@ -1,13 +1,17 @@
 //! The configuration, which the user writes. Nothing in it is needed for nodes in the same
 //! network.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, io};
 
 use plymesh::{Access, Builder, Endpoint, NodeId, Policy, Proxy, RelayAddr};
+use plymesh_netstack::{Filter, Ports};
 use serde::Deserialize;
+use serde::de::Error;
 
 pub const CONFIG_FILE: &str = "config.toml";
 const POLICY_FILE: &str = "policy.toml";
@@ -16,6 +20,7 @@ const POLICY_FILE: &str = "policy.toml";
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     relay: Vec<Relay>,
+    network: Vec<Network>,
     /// All data goes through relays, so that others do not learn the address of this node.
     relay_only: bool,
     /// For UDP. Otherwise, it is the one of the last time, as long as nobody else has it.
@@ -39,6 +44,7 @@ impl Default for Config {
         let (relay, listen_tcp) = (Vec::new(), Vec::new());
         Self {
             relay,
+            network: Vec::new(),
             relay_only: false,
             port: None,
             listen_tcp,
@@ -63,6 +69,25 @@ struct Relay {
     /// The relay lets the members of this network in.
     network: Option<String>,
 }
+
+/// Settings for a network that this computer is in.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Network {
+    name: String,
+    /// What other members can connect to through the virtual interface. If it is not there, this
+    /// is everything.
+    #[serde(default, deserialize_with = "ports")]
+    allow: Option<Vec<Ports>>,
+}
+
+fn ports<'a, D: serde::Deserializer<'a>>(d: D) -> Result<Option<Vec<Ports>>, D::Error> {
+    let all = Vec::<String>::deserialize(d)?;
+    all.iter().map(|p| p.parse().map_err(D::Error::custom)).collect::<Result<_, _>>().map(Some)
+}
+
+/// For networks where not everything is allowed, by name.
+pub type Filters = HashMap<String, Arc<Filter>>;
 
 /// A relay from the configuration.
 pub struct ConfiguredRelay {
@@ -122,6 +147,18 @@ impl Config {
         self.relay.iter().map(read).collect()
     }
 
+    pub fn filters(&self, directory: &Path) -> io::Result<Filters> {
+        let mut all = Filters::new();
+        for n in &self.network {
+            let Some(open) = &n.allow else { continue };
+            if all.insert(n.name.clone(), Arc::new(Filter::new(open.clone()))).is_some() {
+                let text = format!("the network {:?} is there twice", n.name);
+                return Err(invalid(&directory.join(CONFIG_FILE), text));
+            }
+        }
+        Ok(all)
+    }
+
     pub fn builder(&self, directory: &Path) -> io::Result<Builder> {
         let path = directory.join(CONFIG_FILE);
         let mut builder = Endpoint::builder();
@@ -168,6 +205,30 @@ mod tests {
             .collect();
         let config: Config = toml::from_str(&all.join("\n")).unwrap();
         assert!(config.has_relays() && !config.listen_tcp.is_empty() && config.proxy.is_some());
+        assert_eq!(config.filters(Path::new("")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn networks_can_be_restricted() {
+        let filters = |text: &str| {
+            let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+            config.filters(Path::new("")).map_err(|e| e.to_string())
+        };
+        let all = filters(
+            "[[network]]\nname = 'a'\nallow = ['tcp:22', 'udp:9-10']\n[[network]]\nname = 'b'",
+        );
+        let all = all.unwrap();
+        assert_eq!(all["a"].open().len(), 2);
+        // Without a list, everything is allowed.
+        assert!(!all.contains_key("b"));
+        assert!(filters("[[network]]\nname = 'a'\nallow = []").unwrap()["a"].open().is_empty());
+        let e = filters("[[network]]\nname = 'a'\nallow = ['ssh']").unwrap_err();
+        assert!(e.contains("tcp:22"), "{e}");
+        let one = "[[network]]\nname = 'a'\nallow = []\n";
+        assert!(filters(&one.repeat(2)).unwrap_err().contains("twice"));
+        // A mistake must not leave everything open.
+        assert!(filters("[[network]]\nname = 'a'\nalow = []").is_err());
+        assert!(filters("[[network]]\nallow = []").is_err());
     }
 
     #[test]

@@ -104,6 +104,8 @@ pub struct Overview {
     pub members: Vec<plymesh::proto::roster::Entry>,
     /// If there should be one.
     pub interface: Option<tunnel::State>,
+    /// Ports that others can connect to, if these are not all.
+    pub open: Option<Vec<String>>,
 }
 
 pub struct Networks {
@@ -420,6 +422,7 @@ impl Networks {
             invitations: n.invitations(now()),
             members: n.roster.members.clone(),
             interface: self.switch.state(&n.id),
+            open: self.switch.open(&n.id),
         };
         lock(&self.all).iter().map(show).collect()
     }

@@ -2,14 +2,18 @@
 
 use std::hash::{BuildHasherDefault, DefaultHasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Instant;
 
 use plymesh_netstack::{
-    MAX_DATAGRAM, MTU, Packer, Packet, Unpacker, Unreachable, limit_segments, unreachable,
+    Filter, MAX_DATAGRAM, MTU, Packer, Packet, Unpacker, Unreachable, limit_segments, unreachable,
 };
 
 fn look_at(bytes: &[u8]) {
     let Ok(p) = Packet::parse(bytes) else { return };
     p.flow(&BuildHasherDefault::<DefaultHasher>::default());
+    let filter = Filter::new(vec!["tcp:22".parse().expect("valid")]);
+    filter.lets_in(&p, Instant::now());
+    filter.sent(&p, Instant::now());
     let from = match p.source() {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),

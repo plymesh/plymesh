@@ -6,10 +6,12 @@
 #![forbid(unsafe_code)]
 
 mod checksum;
+mod filter;
 mod icmp;
 mod pack;
 mod packet;
 
+pub use filter::{Filter, InvalidPorts, Ports};
 pub use icmp::{Unreachable, unreachable};
 pub use pack::{MAX_DATAGRAM, Packer, Unpacker, is_packed};
 pub use packet::{Invalid, Packet, limit_segments};

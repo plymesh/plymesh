@@ -136,6 +136,9 @@ pub struct NetworkStatus {
     pub interface: Option<String>,
     /// Why there is none, although there should be.
     pub interface_error: Option<String>,
+    /// Ports that others can connect to through the interface, if these are not all.
+    #[serde(default)]
+    pub open: Option<Vec<String>>,
     pub members: Vec<MemberStatus>,
 }
 
@@ -312,6 +315,7 @@ fn show(sessions: &Sessions, n: Overview) -> NetworkStatus {
     NetworkStatus {
         interface,
         interface_error,
+        open: n.open,
         name: n.name,
         id: n.id.to_string(),
         range: format!("{}/{}", n.range.addr(), n.range.prefix()),
