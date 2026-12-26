@@ -359,7 +359,7 @@ async fn run(directory: &Path) -> io::Result<()> {
     start_logging(&config.log)?;
     let stopped = stopped()?;
     let client = Client::start(directory, &config, Local::Usual).await?;
-    if !client.has_relays() {
+    if !config.has_relays() && !client.has_relays() {
         let path = directory.join(CONFIG_FILE);
         warn!(
             "without a relay in {}, only nodes in the same network are reachable",
