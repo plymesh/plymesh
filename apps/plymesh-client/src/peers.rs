@@ -1,18 +1,21 @@
-//! Keeps a connection to every node that the user has added, as far as they can be reached.
+//! Keeps a connection to every node that the user has added and to all members of networks, as far
+//! as they can be reached.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
+use plymesh::proto::membership::NetworkId;
 use plymesh::{Connection, Endpoint, NodeAddr, NodeId, RecvStream, SendStream};
 use plymesh_local::Peer;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{debug, info};
 
+use crate::networks::{MEMBERS, Seen};
 use crate::state::State;
 use crate::wire::PROTOCOL;
 use crate::{lock, wire};
@@ -25,12 +28,26 @@ const MAX_WAITING: usize = 256;
 const ONLINE: Duration = Duration::from_secs(5);
 /// For a header.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// For showing that the other side is a member of a network.
+const TRUST: Duration = Duration::from_secs(15);
+/// The same for a node that is not known at all, and for how many at the same time.
+const STRANGER: Duration = Duration::from_secs(5);
+const MAX_STRANGERS: usize = 64;
 
 /// A connection to another client.
 #[derive(Clone)]
 pub struct Link {
+    /// Different for each.
+    number: u64,
     pub connection: Connection,
     channels: Arc<Channels>,
+    /// The user has added the node.
+    pub is_manual: bool,
+    trusted: Arc<watch::Sender<bool>>,
+    /// What the other side has shown for each network.
+    pub seen: Arc<Mutex<HashMap<NetworkId, Seen>>>,
+    /// Whenever that changes.
+    pub news: Arc<watch::Sender<()>>,
 }
 
 /// Where the datagrams of a connection go. Each starts with the number of its channel.
@@ -54,8 +71,35 @@ impl Drop for Channel {
 }
 
 impl Link {
-    fn new(connection: Connection) -> Self {
-        Self { connection, channels: Arc::default() }
+    fn new(connection: Connection, is_manual: bool) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            number: NEXT.fetch_add(1, Ordering::Relaxed),
+            connection,
+            channels: Arc::default(),
+            is_manual,
+            trusted: Arc::new(watch::Sender::new(is_manual)),
+            seen: Arc::default(),
+            news: Arc::new(watch::Sender::new(())),
+        }
+    }
+
+    pub fn is_trusted(&self) -> bool {
+        *self.trusted.borrow()
+    }
+
+    /// From now on, applications can use the connection.
+    pub fn trust(&self) {
+        self.trusted.send_replace(true);
+    }
+
+    async fn trusted(&self) {
+        let _ = self.trusted.subscribe().wait_for(|t| *t).await;
+    }
+
+    pub fn see(&self, network: NetworkId, change: impl FnOnce(&mut Seen)) {
+        change(lock(&self.seen).entry(network).or_default());
+        self.news.send_replace(());
     }
 
     pub fn channel(&self) -> Channel {
@@ -74,11 +118,19 @@ pub struct Incoming {
     pub recv: RecvStream,
 }
 
+/// A member of a network, which the user has not added.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Wanted {
+    pub name: String,
+    pub address: NodeAddr,
+}
+
 /// The task for one node.
 struct Kept {
-    name: String,
+    about: Arc<Mutex<Wanted>>,
+    is_manual: bool,
     link: watch::Receiver<Option<Link>>,
-    arrived: mpsc::Sender<Connection>,
+    arrived: mpsc::Sender<Link>,
     /// Someone waits for the connection.
     wake: Arc<Notify>,
     task: AbortHandle,
@@ -93,43 +145,145 @@ impl Drop for Kept {
     }
 }
 
-pub struct Peers {
-    endpoint: Endpoint,
-    /// Others are refused before they learn anything.
-    known: Arc<RwLock<HashSet<NodeId>>>,
-    kept: Mutex<HashMap<NodeId, Kept>>,
-    changes: broadcast::Sender<Peer>,
-    incoming: mpsc::Sender<Incoming>,
+/// A connection to a node that is not known yet. It may become a member of a network.
+struct Stranger {
+    link: Link,
+    /// Listens to it, if it was the other side that has started.
+    task: Option<AbortHandle>,
 }
 
-/// For [`Builder::filter`](plymesh::Builder::filter).
-pub type Known = Arc<RwLock<HashSet<NodeId>>>;
+impl Drop for Stranger {
+    fn drop(&mut self) {
+        self.task.iter().for_each(AbortHandle::abort);
+    }
+}
 
-pub fn is_known(known: &Known, node: &NodeId) -> bool {
-    known.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(node)
+/// Whose connections are accepted. Others are refused before they learn anything.
+#[derive(Default)]
+pub struct Known {
+    nodes: HashSet<NodeId>,
+    /// Others may show that they are members of a network.
+    strangers: bool,
+}
+
+pub fn is_known(known: &RwLock<Known>, node: &NodeId) -> bool {
+    let known = known.read().unwrap_or_else(PoisonError::into_inner);
+    known.strangers || known.nodes.contains(node)
+}
+
+pub struct Peers {
+    endpoint: Endpoint,
+    known: Arc<RwLock<Known>>,
+    kept: Mutex<HashMap<NodeId, Kept>>,
+    /// Only locked alone or after `kept`.
+    strangers: Arc<Mutex<HashMap<NodeId, Stranger>>>,
+    changes: broadcast::Sender<Peer>,
+    incoming: mpsc::Sender<Incoming>,
+    connected: mpsc::UnboundedSender<Link>,
 }
 
 impl Peers {
+    /// `connected` gets every new connection.
     pub fn new(
         endpoint: Endpoint,
-        known: Known,
+        known: Arc<RwLock<Known>>,
         incoming: mpsc::Sender<Incoming>,
+        connected: mpsc::UnboundedSender<Link>,
         state: &State,
     ) -> Self {
         let (changes, _) = broadcast::channel(1024);
-        let this = Self { endpoint, known, kept: Mutex::default(), changes, incoming };
+        let (kept, strangers) = (Mutex::default(), Arc::default());
+        let this = Self { endpoint, known, kept, strangers, changes, incoming, connected };
         state.peers().into_iter().for_each(|p| this.add(&p.name, p.address()));
         this
+    }
+
+    fn known(&self) -> std::sync::RwLockWriteGuard<'_, Known> {
+        self.known.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Hands over connections that other nodes start. Ends with the endpoint.
     pub async fn accept(&self) {
         while let Some(connection) = self.endpoint.accept().await {
-            if let Some(k) = lock(&self.kept).get(&connection.peer()) {
+            let node = connection.peer();
+            let kept = lock(&self.kept);
+            if let Some(k) = kept.get(&node) {
+                let link = Link::new(connection, k.is_manual);
+                let _ = self.connected.send(link.clone());
                 // If it is full, there is a newer one already.
-                let _ = k.arrived.try_send(connection);
+                let _ = k.arrived.try_send(link);
+                continue;
             }
+            let mut strangers = lock(&self.strangers);
+            strangers.retain(|_, s| s.task.as_ref().is_none_or(|t| !t.is_finished()));
+            if strangers.len() >= MAX_STRANGERS {
+                debug!(%node, "too many nodes that are not known");
+                continue;
+            }
+            let link = Link::new(connection, false);
+            let _ = self.connected.send(link.clone());
+            let task = tokio::spawn(meet(link.clone(), self.incoming.clone())).abort_handle();
+            strangers.insert(node, Stranger { link, task: Some(task) });
         }
+    }
+
+    /// Whether nodes that are not known can connect, to show that they are members of a network.
+    pub fn accept_strangers(&self, is_open: bool) {
+        self.known().strangers = is_open;
+    }
+
+    /// For a connection that this node has started with a node that is not known.
+    pub fn introduce(&self, connection: Connection) -> Link {
+        let node = connection.peer();
+        let link = Link::new(connection, false);
+        let _ = self.connected.send(link.clone());
+        let kept = lock(&self.kept);
+        if !kept.contains_key(&node) {
+            lock(&self.strangers).insert(node, Stranger { link: link.clone(), task: None });
+        }
+        link
+    }
+
+    /// Ends such a connection, if the node has not become known.
+    pub fn forget_stranger(&self, link: &Link) {
+        let mut strangers = lock(&self.strangers);
+        let node = link.connection.peer();
+        if strangers.get(&node).is_some_and(|s| s.link.number == link.number) {
+            strangers.remove(&node);
+            link.connection.close(0);
+        }
+    }
+
+    /// All members of networks. Returns those that are neither that any more nor added by the
+    /// user.
+    pub fn set_members(&self, mut members: HashMap<NodeId, Wanted>) -> Vec<NodeId> {
+        let mut kept = lock(&self.kept);
+        let is_gone = |(node, k): (&NodeId, &Kept)| {
+            (!k.is_manual && !members.contains_key(node)).then_some(*node)
+        };
+        let gone: Vec<_> = kept.iter().filter_map(is_gone).collect();
+        for node in &gone {
+            self.end(&mut kept, node);
+        }
+        for (node, k) in kept.iter() {
+            let Some(new) = members.remove(node) else { continue };
+            let mut about = lock(&k.about);
+            if k.is_manual || *about == new {
+                continue;
+            }
+            let is_renamed = about.name != new.name;
+            *about = new;
+            if is_renamed {
+                let (name, online) = (about.name.clone(), k.link.borrow().is_some());
+                let node = node.to_string();
+                let _ = self.changes.send(Peer { node, name, online, removed: false });
+            }
+            k.wake.notify_one();
+        }
+        for new in members.into_values() {
+            self.keep(&mut kept, new, false);
+        }
+        gone
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Peer> {
@@ -140,7 +294,8 @@ impl Peers {
         let kept = lock(&self.kept);
         let all = kept.iter().map(|(node, k)| {
             let online = k.link.borrow().is_some();
-            Peer { node: node.to_string(), name: k.name.clone(), online, removed: false }
+            let name = lock(&k.about).name.clone();
+            Peer { node: node.to_string(), name, online, removed: false }
         });
         let mut all: Vec<_> = all.collect();
         all.sort_by(|a, b| a.name.cmp(&b.name));
@@ -164,37 +319,51 @@ impl Peers {
 
     /// Adds a node, or changes its address.
     pub fn add(&self, name: &str, address: NodeAddr) {
-        let node = address.node;
+        let name = name.to_owned();
+        self.keep(&mut lock(&self.kept), Wanted { name, address }, true);
+    }
+
+    fn keep(&self, kept: &mut HashMap<NodeId, Kept>, about: Wanted, is_manual: bool) {
+        let (node, name) = (about.address.node, about.name.clone());
+        let about = Arc::new(Mutex::new(about));
         let (sender, link) = watch::channel(None);
         let (arrived, connections) = mpsc::channel(4);
         let wake = Arc::new(Notify::new());
+        // It has just shown that it is a member.
+        let stranger = lock(&self.strangers).remove(&node).map(|s| s.link.clone());
+        if is_manual && let Some(link) = &stranger {
+            link.connection.close(0);
+        }
         let keeper = Keeper {
             endpoint: self.endpoint.clone(),
-            name: name.to_owned(),
-            address,
+            node,
+            about: about.clone(),
+            is_manual,
+            is_online: false,
             link: sender,
             arrived: connections,
             wake: wake.clone(),
             changes: self.changes.clone(),
             incoming: self.incoming.clone(),
+            connected: self.connected.clone(),
         };
-        self.known.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(node);
-        let task = tokio::spawn(keeper.run()).abort_handle();
-        let kept = Kept { name: name.to_owned(), link, arrived, wake, task };
-        lock(&self.kept).insert(node, kept);
-        let _ = self.changes.send(Peer {
-            node: node.to_string(),
-            name: name.to_owned(),
-            online: false,
-            removed: false,
-        });
+        self.known().nodes.insert(node);
+        let first = stranger.filter(|_| !is_manual);
+        let task = tokio::spawn(keeper.run(first)).abort_handle();
+        kept.insert(node, Kept { about, is_manual, link, arrived, wake, task });
+        let node = node.to_string();
+        let _ = self.changes.send(Peer { node, name, online: false, removed: false });
     }
 
     /// Ends the connection, too.
     pub fn remove(&self, node: &NodeId) {
-        self.known.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(node);
-        let Some(k) = lock(&self.kept).remove(node) else { return };
-        let (node, name) = (node.to_string(), k.name.clone());
+        self.end(&mut lock(&self.kept), node);
+    }
+
+    fn end(&self, kept: &mut HashMap<NodeId, Kept>, node: &NodeId) {
+        self.known().nodes.remove(node);
+        let Some(k) = kept.remove(node) else { return };
+        let (node, name) = (node.to_string(), lock(&k.about).name.clone());
         let _ = self.changes.send(Peer { node, name, online: false, removed: true });
     }
 
@@ -211,78 +380,170 @@ impl Peers {
     }
 }
 
+/// Reads what a stream is for. If that fails, dropping the stream tells the other side.
+async fn receive(
+    link: Link,
+    incoming: mpsc::Sender<Incoming>,
+    send: SendStream,
+    mut recv: RecvStream,
+) {
+    let Ok(Ok(header)) = timeout(PATIENCE, wire::Header::read(&mut recv)).await else { return };
+    // The certificate may still be on its way.
+    if header.app != MEMBERS && timeout(TRUST, link.trusted()).await.is_err() {
+        return;
+    }
+    let _ = incoming.send(Incoming { header, link, send, recv }).await;
+}
+
+/// A node that is not known can only show that it is a member of a network, or has an invitation.
+/// This ends when it has become known, because then there is somebody else for it.
+async fn meet(link: Link, incoming: mpsc::Sender<Incoming>) {
+    let listen = async {
+        while let Ok((send, recv)) = link.connection.accept_bi().await {
+            tokio::spawn(receive(link.clone(), incoming.clone(), send, recv));
+        }
+    };
+    let time = async {
+        sleep(STRANGER).await;
+        // Now it only has to complete what it has begun.
+        if link.seen.lock().is_ok_and(|s| !s.is_empty()) {
+            sleep(TRUST).await;
+        }
+    };
+    tokio::select! {
+        () = listen => {}
+        () = time => {}
+    }
+    link.connection.close(0);
+}
+
+/// Closes the connection when it is dropped.
+struct Closing<'a>(&'a Connection);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.0.close(0);
+    }
+}
+
 struct Keeper {
     endpoint: Endpoint,
-    name: String,
-    address: NodeAddr,
+    node: NodeId,
+    about: Arc<Mutex<Wanted>>,
+    is_manual: bool,
+    /// What applications have heard.
+    is_online: bool,
     link: watch::Sender<Option<Link>>,
-    arrived: mpsc::Receiver<Connection>,
+    arrived: mpsc::Receiver<Link>,
     wake: Arc<Notify>,
     changes: broadcast::Sender<Peer>,
     incoming: mpsc::Sender<Incoming>,
+    connected: mpsc::UnboundedSender<Link>,
 }
 
 impl Keeper {
-    async fn run(mut self) {
+    fn name(&self) -> String {
+        lock(&self.about).name.clone()
+    }
+
+    async fn run(mut self, mut next: Option<Link>) {
         let mut delay = RETRY[0];
-        let mut next = None;
         loop {
-            let connection = match next.take() {
-                Some(c) => c,
+            let address = lock(&self.about).address.clone();
+            let link = match next.take() {
+                Some(link) => link,
                 None => tokio::select! {
-                    Some(c) = self.arrived.recv() => c,
-                    r = self.endpoint.connect(self.address.clone(), PROTOCOL) => match r {
-                        Ok(c) => c,
+                    Some(link) = self.arrived.recv() => link,
+                    r = self.endpoint.connect(address, PROTOCOL) => match r {
+                        Ok(connection) => {
+                            let link = Link::new(connection, self.is_manual);
+                            let _ = self.connected.send(link.clone());
+                            link
+                        }
                         Err(error) => {
-                            debug!(name = self.name, %error, "cannot reach the node");
-                            tokio::select! {
-                                () = sleep(delay) => {}
-                                () = self.wake.notified() => {}
-                                Some(c) = self.arrived.recv() => next = Some(c),
-                            }
-                            delay = (2 * delay).min(RETRY[1]);
+                            debug!(name = self.name(), %error, "cannot reach the node");
+                            next = self.pause(&mut delay).await;
                             continue;
                         }
                     },
                 },
             };
-            delay = RETRY[0];
-            let link = Link::new(connection);
-            info!(name = self.name, route = ?link.connection.route(), "connected");
-            self.link.send_replace(Some(link.clone()));
-            self.report(true);
-            next = self.serve(&link).await;
+            let was_trusted;
+            // Others may still have the link.
+            let end = Closing(&link.connection);
+            (next, was_trusted) = self.serve(&link).await;
+            drop(end);
             self.link.send_replace(None);
+            if was_trusted {
+                delay = RETRY[0];
+            }
             // Otherwise the node has started again, and is there.
             if next.is_none() {
-                info!(name = self.name, "disconnected");
-                self.report(false);
+                self.report_offline();
+                if !was_trusted {
+                    next = self.pause(&mut delay).await;
+                }
             }
         }
     }
 
-    fn report(&self, online: bool) {
-        let (node, name) = (self.address.node.to_string(), self.name.clone());
+    /// Waits before the next attempt, or until the node connects.
+    async fn pause(&mut self, delay: &mut Duration) -> Option<Link> {
+        let next = tokio::select! {
+            () = sleep(*delay) => None,
+            () = self.wake.notified() => None,
+            Some(link) = self.arrived.recv() => Some(link),
+        };
+        *delay = (2 * *delay).min(RETRY[1]);
+        next
+    }
+
+    fn report(&mut self, online: bool) {
+        self.is_online = online;
+        let (node, name) = (self.node.to_string(), self.name());
         let _ = self.changes.send(Peer { node, name, online, removed: false });
     }
 
-    /// Until the connection ends, or there is a new one, which is returned.
-    async fn serve(&mut self, link: &Link) -> Option<Connection> {
+    fn report_offline(&mut self) {
+        if self.is_online {
+            info!(name = self.name(), "disconnected");
+            self.report(false);
+        }
+    }
+
+    /// Applications can use the connection.
+    fn publish(&mut self, link: &Link) {
+        info!(name = self.name(), route = ?link.connection.route(), "connected");
+        self.link.send_replace(Some(link.clone()));
+        self.report(true);
+    }
+
+    /// Until the connection ends, or there is a new one, which is returned. The other result is
+    /// whether applications could use this one.
+    async fn serve(&mut self, link: &Link) -> (Option<Link>, bool) {
+        let mut is_public = link.is_trusted();
+        if is_public {
+            self.publish(link);
+        }
+        let end = Instant::now() + TRUST;
         loop {
             tokio::select! {
-                Some(c) = self.arrived.recv() => return Some(c),
+                Some(new) = self.arrived.recv() => return (Some(new), is_public),
+                () = link.trusted(), if !is_public => {
+                    is_public = true;
+                    self.publish(link);
+                }
+                () = sleep_until(end), if !is_public => {
+                    debug!(name = self.name(), "the node does not show that it is a member");
+                    link.connection.close(0);
+                    return (None, false);
+                }
                 stream = link.connection.accept_bi() => {
-                    let (send, mut recv) = stream.ok()?;
-                    let (link, incoming) = (link.clone(), self.incoming.clone());
-                    tokio::spawn(async move {
-                        // If this fails, dropping the stream tells the other side.
-                        if let Ok(Ok(header)) = timeout(PATIENCE, wire::Header::read(&mut recv)).await {
-                            let _ = incoming.send(Incoming { header, link, send, recv }).await;
-                        }
-                    });
+                    let Ok((send, recv)) = stream else { return (None, is_public) };
+                    tokio::spawn(receive(link.clone(), self.incoming.clone(), send, recv));
                 }
                 datagram = link.connection.read_datagram() => {
-                    let datagram = datagram.ok()?;
+                    let Ok(datagram) = datagram else { return (None, is_public) };
                     let Some((number, data)) = datagram.split_first_chunk() else { continue };
                     let open = lock(&link.channels.open);
                     if let Some(sender) = open.get(&u32::from_be_bytes(*number)) {

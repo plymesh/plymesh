@@ -43,6 +43,18 @@ struct Relay {
     credential: Option<String>,
     /// The file with a certificate, relative to the directory.
     certificate: Option<String>,
+    /// The relay lets the members of this network in.
+    network: Option<String>,
+}
+
+/// A relay from the configuration.
+pub struct ConfiguredRelay {
+    pub addr: RelayAddr,
+    /// Empty if only a network gives access.
+    pub access: Vec<Access>,
+    /// Members of a network of this computer can use the relay with it, too.
+    pub token: Option<String>,
+    pub network: Option<String>,
 }
 
 fn invalid(path: &Path, e: impl std::fmt::Display) -> io::Error {
@@ -73,13 +85,10 @@ impl Config {
         !self.relay.is_empty()
     }
 
-    pub fn builder(&self, directory: &Path) -> io::Result<Builder> {
+    pub fn relays(&self, directory: &Path) -> io::Result<Vec<ConfiguredRelay>> {
         let path = directory.join(CONFIG_FILE);
-        let mut builder = Endpoint::builder();
-        let mut names: Vec<(&str, NodeId)> = Vec::new();
-        for r in &self.relay {
+        let read = |r: &Relay| {
             let addr: RelayAddr = r.address.parse().map_err(|e| invalid(&path, e))?;
-            names.extend(r.name.as_deref().map(|name| (name, addr.node)));
             let mut access = Vec::new();
             access.extend(r.token.clone().map(Access::Token));
             access.extend(r.credential.clone().map(Access::Credential));
@@ -87,10 +96,24 @@ impl Config {
                 let file = directory.join(file);
                 access.push(Access::Certificate(fs::read(&file).map_err(|e| invalid(&file, e))?));
             }
-            if access.is_empty() {
+            if access.is_empty() && r.network.is_none() {
                 access.push(Access::Listed);
             }
-            builder = access.into_iter().fold(builder, |b, a| b.relay(addr.clone(), a));
+            let (token, network) = (r.token.clone(), r.network.clone());
+            Ok(ConfiguredRelay { addr, access, token, network })
+        };
+        self.relay.iter().map(read).collect()
+    }
+
+    pub fn builder(&self, directory: &Path) -> io::Result<Builder> {
+        let path = directory.join(CONFIG_FILE);
+        let mut builder = Endpoint::builder();
+        let relays = self.relays(directory)?;
+        let named = self.relay.iter().zip(&relays);
+        let names: Vec<(&str, NodeId)> =
+            named.filter_map(|(r, c)| Some((r.name.as_deref()?, c.addr.node))).collect();
+        for ConfiguredRelay { addr, access, .. } in &relays {
+            builder = access.iter().fold(builder, |b, a| b.relay(addr.clone(), a.clone()));
         }
         builder = self.listen_tcp.iter().fold(builder, |b, addr| b.listen_tcp(*addr));
         if self.relay_only {

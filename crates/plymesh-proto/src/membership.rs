@@ -280,6 +280,16 @@ impl Member {
         Ok(Self { node, serial, not_before, not_after, addresses, subnets })
     }
 
+    /// Like [`verify`](Self::verify), but the certificate may have expired or been revoked. This
+    /// is for a node's own one, and for renewing those of others.
+    pub fn open(certificate: &[u8], network: &NetworkId, holder: &NodeId) -> Result<Self, Error> {
+        let member = Self::decode(network.open(CERTIFICATE, certificate)?)?;
+        match member.node == *holder {
+            true => Ok(member),
+            false => Err(Error::Certificate(Invalid::OtherNode)),
+        }
+    }
+
     /// Whether the certificate is within its period of validity.
     pub fn check_time(&self, now: u64) -> Result<(), Error> {
         if now.saturating_add(CLOCK_SKEW) < self.not_before {
@@ -306,10 +316,7 @@ impl Member {
         revoked: Option<&RevocationList>,
         now: u64,
     ) -> Result<Self, Error> {
-        let member = Self::decode(network.open(CERTIFICATE, certificate)?)?;
-        if member.node != *holder {
-            return Err(Error::Certificate(Invalid::OtherNode));
-        }
+        let member = Self::open(certificate, network, holder)?;
         member.check_time(now)?;
         if revoked.is_some_and(|list| list.covers(&member.node, member.serial)) {
             return Err(Error::Certificate(Invalid::Revoked));

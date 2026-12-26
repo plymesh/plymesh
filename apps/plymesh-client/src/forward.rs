@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, warn};
 
+use crate::admin::Command;
 use crate::own::{Own, stopped};
 
 const APP: &str = "plymesh/forward";
@@ -100,12 +101,9 @@ pub async fn forward(
     node: String,
     name: String,
 ) -> io::Result<impl Future<Output = io::Error> + use<>> {
-    let (app, mut events) = own.start(APP, Vec::new()).await?;
     // Tell the user about mistakes now, and not with the first connection.
-    let peers = app.peers().await?;
-    if !peers.iter().any(|p| p.name == node || p.node == node) {
-        return Err(io::Error::other(format!("there is no node {node:?} in the list")));
-    }
+    own.ask(Command::Find { node: node.clone() }).await?;
+    let (app, mut events) = own.start(APP, Vec::new()).await?;
     let app = Arc::new(app);
     let accept = async move {
         loop {

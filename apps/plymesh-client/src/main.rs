@@ -24,6 +24,21 @@ Usage: plymesh-client [--dir <directory>] <command>
   peer add <name> <address>          Add a node. Both sides have to add each other
   peer remove <name>
 
+  network create <name> [--range <ip>/<bits>] [--computer <name>]
+                                     Create a network, which this computer manages
+  network invite [<network>] [--minutes <n>]
+                                     Print a code that another computer can join with, once
+                                     and within an hour
+  network join <code> [--computer <name>]
+  network list                       Show the networks and their members
+  network remove <member> [<network>]
+                                     Remove a member. It has to be done where the network was
+                                     created
+  network leave [<network>] [--destroy]
+  network backup <file> [<network>]  Save what is needed to manage the network from another
+                                     computer. Whoever has the file can add members
+  network restore <file> [--computer <name>]
+
   app approve <app>                  Let an application use this node
   app remove <app>
   app allow <app> <peer>             Let a node reach an application
@@ -90,6 +105,7 @@ async fn execute(directory: &Path, args: &[&str]) -> io::Result<bool> {
         ["app", action @ ("allow" | "deny"), app, peer] => {
             Command::Allow { app: text(app), peer: text(peer), is_allowed: action == "allow" }
         }
+        ["network", ref args @ ..] => return network(directory, args).await,
         _ => return service(directory, args).await,
     };
     let is_address = matches!(command, Command::Address);
@@ -111,7 +127,7 @@ fn show(reply: &Reply) {
         println!("  {:<20} {}", p.name, p.route.as_deref().unwrap_or("offline"));
     }
     if reply.peers.is_empty() {
-        println!("  none, see \"peer add\"");
+        println!("  none, see \"peer add\" and \"network join\"");
     }
     println!("\napplications");
     for a in &reply.apps {
@@ -125,6 +141,121 @@ fn show(reply: &Reply) {
     }
     if reply.apps.is_empty() {
         println!("  none");
+    }
+}
+
+/// Takes `--name <value>` from anywhere.
+fn take_option(name: &str, args: &mut Vec<&str>) -> io::Result<Option<String>> {
+    let Some(i) = args.iter().position(|a| *a == name) else { return Ok(None) };
+    if i + 1 == args.len() {
+        return Err(io::Error::other(format!("{name} needs a value")));
+    }
+    args.remove(i);
+    Ok(Some(args.remove(i).to_owned()))
+}
+
+/// Returns `false` if there is no such command.
+async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
+    let mut args = args.to_vec();
+    let computer = take_option("--computer", &mut args)?;
+    let range = take_option("--range", &mut args)?;
+    let minutes = take_option("--minutes", &mut args)?;
+    let destroy = args.iter().position(|a| *a == "--destroy").map(|i| args.remove(i)).is_some();
+    if args.iter().any(|a| a.starts_with("--")) {
+        return Ok(false);
+    }
+    let text = |s: &&str| (*s).to_owned();
+    // Everybody could read what the file contains otherwise, and an old one is not replaced.
+    let mut backup = None;
+    let command = match (args.first(), &args[1.min(args.len())..]) {
+        (Some(&"create"), [name]) => Command::CreateNetwork { name: text(name), computer, range },
+        (Some(&"invite"), rest @ ([] | [_])) => {
+            let minutes = minutes.map_or(Ok(60), |m| m.parse()).map_err(io::Error::other)?;
+            Command::Invite { network: rest.first().map(text), minutes }
+        }
+        // A long code may have been copied with line breaks.
+        (Some(&"join"), code @ [_, ..]) => Command::Join { code: code.concat(), computer },
+        (Some(&"list"), []) => Command::Networks,
+        (Some(&"remove"), [member, rest @ ..]) if rest.len() < 2 => {
+            Command::RemoveMember { member: text(member), network: rest.first().map(text) }
+        }
+        (Some(&"leave"), rest @ ([] | [_])) => {
+            Command::LeaveNetwork { network: rest.first().map(text), destroy }
+        }
+        (Some(&"backup"), [file, rest @ ..]) if rest.len() < 2 => {
+            backup = Some(*file);
+            Command::BackupNetwork { network: rest.first().map(text) }
+        }
+        (Some(&"restore"), [file]) => {
+            let named = |e: io::Error| io::Error::new(e.kind(), format!("{file}: {e}"));
+            let backup = std::fs::read_to_string(file).map_err(named)?;
+            Command::RestoreNetwork { backup, computer }
+        }
+        _ => return Ok(false),
+    };
+    let own = Own::load(directory)?;
+    let reply = own.ask(command).await?;
+    for note in &reply.notes {
+        eprintln!("note: {note}");
+    }
+    let answer = reply.text.as_deref().unwrap_or_default();
+    match args[0] {
+        "create" => println!("created, the ID is {answer}"),
+        "invite" => println!("{answer}"),
+        "join" => println!("joined, this computer is {answer}"),
+        "leave" => println!("left {answer}"),
+        "restore" => println!("this computer manages {answer} now"),
+        "backup" => save(Path::new(backup.unwrap_or_default()), answer)?,
+        "list" => show_networks(&reply),
+        _ => {}
+    }
+    Ok(true)
+}
+
+/// Only the user can read the file. On Windows, the directory decides about that.
+fn save(path: &Path, text: &str) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let result = options.open(path).and_then(|mut file| {
+        io::Write::write_all(&mut file, text.as_bytes())?;
+        file.sync_all()
+    });
+    result.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+fn show_networks(reply: &Reply) {
+    for (i, n) in reply.networks.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        let role = match (n.is_removed, n.is_admin) {
+            (true, _) => ", this computer has been removed",
+            (_, true) => ", managed by this computer",
+            _ => "",
+        };
+        println!("{}  {}{role}", n.name, n.range);
+        println!("  ID {}", n.id);
+        if n.days_left < 60 && !n.is_removed && !n.is_admin {
+            println!("  this computer has to reach the managing one within {} days", n.days_left);
+        }
+        if n.invitations > 0 {
+            println!("  {} open invitations", n.invitations);
+        }
+        for m in &n.members {
+            let route = match &m.route {
+                _ if m.is_own => "this computer",
+                Some(route) => route,
+                None => "offline",
+            };
+            let address = m.addresses.first().map_or("", String::as_str);
+            let role = if m.is_admin { ", manages the network" } else { "" };
+            println!("  {:<20} {address:<15} {route}{role}", m.name);
+        }
+    }
+    if reply.networks.is_empty() {
+        println!("this computer is in no network, see \"network create\" and \"network join\"");
     }
 }
 
@@ -228,7 +359,7 @@ async fn run(directory: &Path) -> io::Result<()> {
     start_logging(&config.log)?;
     let stopped = stopped()?;
     let client = Client::start(directory, &config, Local::Usual).await?;
-    if !config.has_relays() {
+    if !client.has_relays() {
         let path = directory.join(CONFIG_FILE);
         warn!(
             "without a relay in {}, only nodes in the same network are reachable",

@@ -1,6 +1,5 @@
 //! The running client.
 
-use std::collections::HashSet;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -18,7 +17,8 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::peers::{Peers, is_known};
+use crate::networks::{MEMBERS, Networks};
+use crate::peers::{Known, Peers, is_known};
 use crate::sessions::Sessions;
 use crate::state::{State, new_secret, write};
 use crate::wire::PROTOCOL;
@@ -121,6 +121,7 @@ pub struct Client {
     state: Arc<State>,
     endpoint: Endpoint,
     peers: Arc<Peers>,
+    networks: Arc<Networks>,
     tasks: JoinSet<()>,
 }
 
@@ -128,17 +129,28 @@ impl Client {
     /// Starts the client with its files in `directory`, which is created if necessary.
     pub async fn start(directory: &Path, config: &Config, local: Local) -> io::Result<Self> {
         let state = Arc::new(State::open(directory)?);
-        let known = Arc::new(RwLock::new(HashSet::new()));
+        let known = Arc::new(RwLock::new(Known::default()));
         let filter = known.clone();
         let endpoint = start_endpoint(&state, config, move |node| is_known(&filter, node))?;
         let node = endpoint.node_id();
         info!(%node, "started");
 
         let (sender, mut incoming) = mpsc::channel(64);
-        let peers = Arc::new(Peers::new(endpoint.clone(), known, sender, &state));
+        let (connected, mut links) = mpsc::unbounded_channel();
+        let peers = Peers::new(endpoint.clone(), known, sender, connected, &state);
+        let peers = Arc::new(peers);
+        let relays = config.relays(directory)?;
+        let networks = Networks::load(endpoint.clone(), peers.clone(), state.clone(), relays)?;
+        let networks = Arc::new(networks);
         let (secret, own) = (new_secret()?, new_secret()?);
-        let sessions =
-            Sessions::new(state.clone(), peers.clone(), node, secret.clone(), own.clone());
+        let sessions = Sessions::new(
+            state.clone(),
+            peers.clone(),
+            networks.clone(),
+            node,
+            secret.clone(),
+            own.clone(),
+        );
         let sessions = Arc::new(sessions);
         let (listener, address) = Listener::new(directory, local).await?;
         debug!(address, "applications can connect");
@@ -150,11 +162,24 @@ impl Client {
         let mut tasks = JoinSet::new();
         let (p, s) = (peers.clone(), sessions.clone());
         tasks.spawn(async move { p.accept().await });
+        let n = networks.clone();
         tasks.spawn(async move {
             while let Some(stream) = incoming.recv().await {
-                tokio::spawn(s.clone().dispatch(stream));
+                if stream.header.app == MEMBERS {
+                    tokio::spawn(n.clone().serve(stream));
+                } else {
+                    tokio::spawn(s.clone().dispatch(stream));
+                }
             }
         });
+        let n = networks.clone();
+        tasks.spawn(async move {
+            while let Some(link) = links.recv().await {
+                tokio::spawn(n.clone().attend(link));
+            }
+        });
+        let n = networks.clone();
+        tasks.spawn(async move { n.keep_current().await });
         tasks.spawn(async move {
             // They end with the client.
             let mut connections = JoinSet::new();
@@ -169,12 +194,17 @@ impl Client {
                 }
             }
         });
-        Ok(Self { state, endpoint, peers, tasks })
+        Ok(Self { state, endpoint, peers, networks, tasks })
     }
 
     /// How others can reach this node at the moment.
     pub fn address(&self) -> NodeAddr {
         self.peers.address()
+    }
+
+    /// Whether other nodes can only be reached in the same local network.
+    pub fn has_relays(&self) -> bool {
+        self.networks.has_relays() || !self.address().relays.is_empty()
     }
 
     /// Tells other nodes and applications.

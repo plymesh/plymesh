@@ -2,24 +2,76 @@
 //! change with every version.
 
 use std::io;
+use std::time::Duration;
 
 use plymesh::{NodeAddr, NodeId, Route};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::networks::{Overview, now};
 use crate::sessions::Sessions;
 use crate::state::wrong;
+
+/// In minutes.
+const MAX_INVITATION: u32 = 7 * 24 * 60;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
     Status,
     Address,
-    AddPeer { name: String, address: String },
-    RemovePeer { name: String },
-    Approve { app: String },
-    RemoveApp { app: String },
-    Allow { app: String, peer: String, is_allowed: bool },
+    AddPeer {
+        name: String,
+        address: String,
+    },
+    RemovePeer {
+        name: String,
+    },
+    Approve {
+        app: String,
+    },
+    RemoveApp {
+        app: String,
+    },
+    Allow {
+        app: String,
+        peer: String,
+        is_allowed: bool,
+    },
+    /// Tells the ID of a node.
+    Find {
+        node: String,
+    },
+    Networks,
+    /// `computer` is the name of this one in the network.
+    CreateNetwork {
+        name: String,
+        computer: Option<String>,
+        range: Option<String>,
+    },
+    Invite {
+        network: Option<String>,
+        minutes: u32,
+    },
+    Join {
+        code: String,
+        computer: Option<String>,
+    },
+    RemoveMember {
+        member: String,
+        network: Option<String>,
+    },
+    LeaveNetwork {
+        network: Option<String>,
+        destroy: bool,
+    },
+    BackupNetwork {
+        network: Option<String>,
+    },
+    RestoreNetwork {
+        backup: String,
+        computer: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,6 +102,11 @@ pub struct Reply {
     pub address: Option<String>,
     pub peers: Vec<PeerStatus>,
     pub apps: Vec<AppStatus>,
+    pub networks: Vec<NetworkStatus>,
+    /// What the user has asked for.
+    pub text: Option<String>,
+    /// What the user should know, too.
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,6 +114,34 @@ pub struct PeerStatus {
     pub name: String,
     pub node: String,
     /// How the data gets there, or nothing if there is no connection.
+    pub route: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NetworkStatus {
+    pub name: String,
+    pub id: String,
+    /// The addresses of the members are from there.
+    pub range: String,
+    /// This computer manages the network.
+    pub is_admin: bool,
+    /// This computer has been removed from it.
+    pub is_removed: bool,
+    /// When this computer needs a new certificate, in days.
+    pub days_left: u64,
+    /// How many can still be used.
+    pub invitations: usize,
+    pub members: Vec<MemberStatus>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MemberStatus {
+    pub name: String,
+    pub node: String,
+    pub addresses: Vec<String>,
+    pub is_admin: bool,
+    /// It is this computer.
+    pub is_own: bool,
     pub route: Option<String>,
 }
 
@@ -74,22 +159,57 @@ impl Reply {
     pub fn error(text: impl Into<String>) -> Self {
         Self { error: Some(text.into()), ..Self::default() }
     }
+
+    fn text(text: impl Into<String>) -> Self {
+        Self { text: Some(text.into()), ..Self::default() }
+    }
 }
 
 pub async fn run(sessions: &Sessions, command: Command) -> Reply {
-    if matches!(command, Command::Address) {
-        // Without its relays, the address would be of little use.
-        sessions.peers.online().await;
+    let result = match command {
+        Command::Address => {
+            // Without its relays, the address would be of little use.
+            sessions.peers.online().await;
+            execute(sessions, command)
+        }
+        Command::Invite { network, minutes } => invite(sessions, network, minutes).await,
+        Command::Join { code, computer } => {
+            let joined = sessions.networks.join(&code, computer).await;
+            joined.map(|(network, own)| Reply::text(format!("{own}.{network}")))
+        }
+        Command::LeaveNetwork { network, destroy } => {
+            let left = sessions.networks.leave(network.as_deref(), destroy).await;
+            left.map(|(name, is_told)| {
+                let note = "the computer that manages the network could not be told. It still \
+                            lists this one until somebody removes it there";
+                let notes = if is_told { Vec::new() } else { vec![note.to_owned()] };
+                Reply { notes, ..Reply::text(name) }
+            })
+        }
+        Command::RemoveMember { member, network } => {
+            let removed = sessions.networks.remove(&member, network.as_deref()).await;
+            removed.map(|()| Reply::default())
+        }
+        command => execute(sessions, command),
+    };
+    result.unwrap_or_else(|e| Reply::error(e.to_string()))
+}
+
+async fn invite(sessions: &Sessions, network: Option<String>, minutes: u32) -> io::Result<Reply> {
+    if !(1..=MAX_INVITATION).contains(&minutes) {
+        return Err(wrong("an invitation is valid for at least a minute and at most 7 days"));
     }
-    execute(sessions, command).unwrap_or_else(|e| Reply::error(e.to_string()))
+    let lifetime = Duration::from_secs(60 * u64::from(minutes));
+    let (code, notes) = sessions.networks.invite(network.as_deref(), lifetime).await?;
+    Ok(Reply { notes, ..Reply::text(code) })
 }
 
 fn find(sessions: &Sessions, peer: &str) -> io::Result<NodeId> {
-    sessions.state.find(peer).ok_or_else(|| wrong(format!("there is no node {peer:?}")))
+    sessions.find_node(peer).ok_or_else(|| wrong(format!("there is no node {peer:?}")))
 }
 
 fn execute(sessions: &Sessions, command: Command) -> io::Result<Reply> {
-    let Sessions { state, peers, .. } = sessions;
+    let Sessions { state, peers, networks, .. } = sessions;
     match command {
         Command::Status => return Ok(status(sessions)),
         Command::Address => {
@@ -102,10 +222,13 @@ fn execute(sessions: &Sessions, command: Command) -> io::Result<Reply> {
             peers.add(&name, address);
         }
         Command::RemovePeer { name } => {
-            let node = find(sessions, &name)?;
+            let node = state.find(&name);
+            let node = node.ok_or_else(|| wrong(format!("{name:?} has not been added")))?;
             state.remove_peer(&node)?;
             // This ends everything between the nodes.
             peers.remove(&node);
+            // It may still be a member of a network.
+            networks.refresh();
         }
         Command::Approve { app } => {
             if !sessions.approve(&app)? {
@@ -125,25 +248,71 @@ fn execute(sessions: &Sessions, command: Command) -> io::Result<Reply> {
                 sessions.cut(&app, Some(&node));
             }
         }
+        Command::Find { node } => return Ok(Reply::text(find(sessions, &node)?.to_string())),
+        Command::Networks => {
+            let networks = networks.overview().into_iter().map(|n| show(sessions, n)).collect();
+            return Ok(Reply { networks, ..Reply::default() });
+        }
+        Command::CreateNetwork { name, computer, range } => {
+            let id = networks.create(&name, computer, range.as_deref())?;
+            return Ok(Reply::text(id.to_string()));
+        }
+        Command::BackupNetwork { network } => {
+            return Ok(Reply::text(networks.backup(network.as_deref())?));
+        }
+        Command::RestoreNetwork { backup, computer } => {
+            return Ok(Reply::text(networks.restore(&backup, computer)?));
+        }
+        Command::Invite { .. }
+        | Command::Join { .. }
+        | Command::RemoveMember { .. }
+        | Command::LeaveNetwork { .. } => unreachable!("they take a while"),
     }
     Ok(Reply::default())
 }
 
+fn route(sessions: &Sessions, node: &NodeId) -> Option<String> {
+    let link = sessions.peers.link(node)?;
+    let rtt = link.connection.stats().round_trip_time;
+    let through = match link.connection.route() {
+        Route::Direct(addr) => format!("direct, {addr}"),
+        Route::DirectTcp(addr) => format!("direct over TCP, {addr}"),
+        Route::Relay(relay) => format!("through relay {}", short(&relay)),
+        other => format!("{other:?}"),
+    };
+    Some(format!("{through}, {} ms", rtt.as_millis()))
+}
+
+fn show(sessions: &Sessions, n: Overview) -> NetworkStatus {
+    let own = sessions.peers.address().node;
+    let member = |m: plymesh::proto::roster::Entry| MemberStatus {
+        addresses: m.addresses.iter().map(ToString::to_string).collect(),
+        is_admin: m.node == n.admin,
+        is_own: m.node == own,
+        route: route(sessions, &m.node),
+        node: m.node.to_string(),
+        name: m.name,
+    };
+    let mut members: Vec<_> = n.members.into_iter().map(member).collect();
+    members.sort_by(|a, b| a.name.cmp(&b.name));
+    NetworkStatus {
+        name: n.name,
+        id: n.id.to_string(),
+        range: format!("{}/{}", n.range.addr(), n.range.prefix()),
+        is_admin: n.admin == own,
+        is_removed: n.is_removed,
+        days_left: n.not_after.saturating_sub(now()) / (24 * 3600),
+        invitations: n.invitations,
+        members,
+    }
+}
+
 fn status(sessions: &Sessions) -> Reply {
     let Sessions { state, peers, .. } = sessions;
-    let route = |node: &str| {
-        let link = peers.link(&node.parse().ok()?)?;
-        let rtt = link.connection.stats().round_trip_time;
-        let through = match link.connection.route() {
-            Route::Direct(addr) => format!("direct, {addr}"),
-            Route::DirectTcp(addr) => format!("direct over TCP, {addr}"),
-            Route::Relay(relay) => format!("through relay {}", short(&relay)),
-            other => format!("{other:?}"),
-        };
-        Some(format!("{through}, {} ms", rtt.as_millis()))
+    let peer = |p: plymesh_local::Peer| {
+        let route = p.node.parse().ok().and_then(|node| route(sessions, &node));
+        PeerStatus { route, name: p.name, node: p.node }
     };
-    let peer =
-        |p: plymesh_local::Peer| PeerStatus { route: route(&p.node), name: p.name, node: p.node };
     let all: Vec<_> = peers.list().into_iter().map(peer).collect();
     let name = |node: &String| {
         all.iter().find(|p| p.node == *node).map_or_else(|| node.clone(), |p| p.name.clone())
@@ -166,7 +335,7 @@ fn status(sessions: &Sessions) -> Reply {
         AppStatus { app, is_running: false, is_waiting: true, nodes }
     }));
     let address = Some(peers.address().to_string());
-    Reply { error: None, address, peers: all, apps }
+    Reply { address, peers: all, apps, ..Reply::default() }
 }
 
 /// Enough of an ID to recognise it.

@@ -3,12 +3,15 @@
 use std::io;
 use std::path::Path;
 
-use plymesh_local::{App, Entry, Event, Hello, read_line, write_line};
-use tokio::io::BufReader;
+use plymesh_local::{App, Entry, Event, Hello, write_line};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::admin::{Command, Reply, Request};
 use crate::client::OWN_FILE;
+
+/// The backup of a network can be long.
+const MAX_LINE: u64 = 8 << 20;
 
 pub struct Own {
     entry: Entry,
@@ -27,7 +30,7 @@ impl Own {
     pub async fn ask(&self, command: Command) -> io::Result<Reply> {
         let mut stream = BufReader::new(self.entry.connect().await?);
         write_line(&mut stream, &Request::new(self.secret.clone(), command)).await?;
-        let line = read_line(&mut stream).await?.ok_or(io::ErrorKind::UnexpectedEof)?;
+        let line = read_long_line(&mut stream).await?.ok_or(io::ErrorKind::UnexpectedEof)?;
         let reply: Reply = serde_json::from_slice(&line)?;
         match reply.error {
             Some(e) => Err(io::Error::other(e)),
@@ -54,6 +57,18 @@ impl Own {
         let all = self.ask(Command::Status).await?.peers;
         Ok(all.into_iter().map(|p| p.name).collect())
     }
+}
+
+/// For commands and their answers.
+pub(crate) async fn read_long_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    if reader.take(MAX_LINE).read_until(b'\n', &mut line).await? == 0 {
+        return Ok(None);
+    }
+    let is_complete = line.pop() == Some(b'\n');
+    is_complete.then_some(Some(line)).ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
 }
 
 pub fn stopped() -> io::Error {

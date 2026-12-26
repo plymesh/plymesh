@@ -429,8 +429,11 @@ name = "plymesh-client"
 version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
+ "if-addrs",
+ "libc",
  "plymesh",
  "plymesh-local",
+ "plymesh-relay",
  "serde",
  "serde_json",
  "tokio",

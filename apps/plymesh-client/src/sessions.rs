@@ -22,6 +22,8 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
+use crate::networks::Networks;
+use crate::own::read_long_line;
 use crate::peers::{Channel, Incoming, Link, Peers, send_datagram};
 use crate::state::{State, is_same, new_secret};
 use crate::{admin, lock, wire};
@@ -60,6 +62,7 @@ type Writer = WriteHalf<Stream>;
 pub struct Sessions {
     pub state: Arc<State>,
     pub peers: Arc<Peers>,
+    pub networks: Arc<Networks>,
     node: NodeId,
     /// What applications must know to be let in.
     secret: String,
@@ -162,19 +165,20 @@ impl Sessions {
     pub fn new(
         state: Arc<State>,
         peers: Arc<Peers>,
+        networks: Arc<Networks>,
         node: NodeId,
         secret: String,
         own: String,
     ) -> Self {
         let (next, registry) = (AtomicU64::new(0), Mutex::default());
-        Self { state, peers, node, secret, own, next, registry }
+        Self { state, peers, networks, node, secret, own, next, registry }
     }
 
     /// Serves a connection of an application.
     pub async fn serve(self: Arc<Self>, stream: Stream) {
         let (reader, mut writer) = split(stream);
         let mut reader = BufReader::with_capacity(BUFFER, reader);
-        let first = timeout(FIRST_LINE, read_line(&mut reader)).await;
+        let first = timeout(FIRST_LINE, read_long_line(&mut reader)).await;
         let Ok(Ok(Some(line))) = first else { return };
         if let Some(request) = admin::Request::parse(&line) {
             let reply = match is_same(&request.own, &self.own) {
@@ -318,9 +322,14 @@ impl Sessions {
         Ok(token.map(|token| (None, Some(token))))
     }
 
+    /// Finds a node by its name or ID. Those that the user has added are the first.
+    pub fn find_node(&self, text: &str) -> Option<NodeId> {
+        self.state.find(text).or_else(|| self.networks.find(text))
+    }
+
     fn find(&self, node: &str) -> Outcome<NodeId> {
         let text = || format!("there is no node {node:?} in the list");
-        self.state.find(node).map_or_else(|| refuse(Code::Invalid, text()), Ok)
+        self.find_node(node).map_or_else(|| refuse(Code::Invalid, text()), Ok)
     }
 
     /// Sends a line to an application.

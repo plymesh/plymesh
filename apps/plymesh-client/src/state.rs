@@ -92,6 +92,13 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digits: Vec<_> =
+        text.chars().map(|c| Some(c.to_digit(16)? as u8)).collect::<Option<_>>()?;
+    let is_even = digits.len().is_multiple_of(2);
+    is_even.then(|| digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect())
+}
+
 /// Something that nobody can guess.
 pub fn new_secret() -> io::Result<String> {
     let mut bytes = [0; 32];
@@ -250,6 +257,18 @@ impl State {
         self.change(|d| {
             d.peers.retain(|p| p.address().node != *node);
             let id = node.to_string();
+            d.apps.iter_mut().for_each(|a| a.nodes.retain(|n| *n != id));
+            Ok(())
+        })
+    }
+
+    /// Nothing is permitted to this node any more.
+    pub fn forget(&self, node: &NodeId) -> io::Result<()> {
+        let id = node.to_string();
+        if !self.read(|d| d.apps.iter().any(|a| a.nodes.contains(&id))) {
+            return Ok(());
+        }
+        self.change(|d| {
             d.apps.iter_mut().for_each(|a| a.nodes.retain(|n| *n != id));
             Ok(())
         })

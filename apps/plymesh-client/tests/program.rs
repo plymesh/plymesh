@@ -164,6 +164,36 @@ fn the_example_works() {
 }
 
 #[test]
+fn networks_can_be_managed() {
+    let (a, b) = (Computer::new("net-a"), Computer::new("net-b"));
+    assert!(a.run(&["network", "list"]).unwrap().contains("in no network"));
+    for bad in [&["network"][..], &["network", "join"], &["network", "list", "--all"]] {
+        assert!(a.run(bad).unwrap_err().starts_with("Usage"), "{bad:?}");
+    }
+    assert!(a.run(&["network", "create", "Not A Name"]).is_err());
+    let create = ["network", "create", "home", "--range", "10.9.0.0/24", "--computer", "nas"];
+    assert!(a.run(&create).unwrap().contains("pn1"));
+    let code = a.run(&["network", "invite", "--minutes", "5"]).unwrap();
+    assert!(code.starts_with("plymesh1") && code.lines().count() == 1, "{code}");
+    // In two parts, like a copy with a line break.
+    let (first, second) = code.split_at(40);
+    let joined = b.run(&["network", "join", first, second, "--computer", "laptop"]).unwrap();
+    assert_eq!(joined, "joined, this computer is laptop.home");
+    let list = b.run(&["network", "list"]).unwrap();
+    assert!(list.contains("home  10.9.0.0/24") && list.contains("10.9.0.3"), "{list}");
+
+    let file = a.dir.join("home.backup");
+    let backup = ["network", "backup", file.to_str().unwrap()];
+    a.run(&backup).unwrap();
+    // It is not replaced.
+    assert!(a.run(&backup).is_err() && b.run(&["network", "backup", "x"]).is_err());
+    let restored = b.run(&["network", "restore", file.to_str().unwrap()]).unwrap();
+    assert_eq!(restored, "this computer manages home now");
+    b.run(&["network", "remove", "nas"]).unwrap();
+    assert_eq!(b.run(&["network", "leave", "--destroy"]).unwrap(), "left home");
+}
+
+#[test]
 fn commands_do_what_they_say() {
     let missing = client(Path::new("/nonexistent/plymesh"), &["status"]).output().unwrap();
     let text = String::from_utf8(missing.stderr).unwrap();
