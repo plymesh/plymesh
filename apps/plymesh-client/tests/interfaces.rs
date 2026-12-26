@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 
 use plymesh::Endpoint;
 use plymesh_client::admin::Command;
+use plymesh_client::forward;
 use plymesh_client::interface::{Interfaces, MemoryInterface};
 use plymesh_client::state::State;
 use plymesh_netstack::{MTU, Packer, Packet};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
@@ -208,8 +210,12 @@ async fn forged_packets_are_dropped() {
         link.send_datagrams(out).unwrap();
     };
     let right = udp(at_b.ipv4(), at_a.ipv4(), 100);
-    // It has not shown its certificate yet.
-    send(right.clone());
+    // It has not shown its certificate yet, so nothing arrives. What it was allowed to send
+    // arrives later.
+    let early = udp(at_b.ipv4(), at_a.ipv4(), 50);
+    send(udp(at_c.ipv4(), at_a.ipv4(), 50));
+    send(early.clone());
+    send(udp(at_b.ipv4(), at_c.ipv4(), 50));
     assert!(at_a.is_silent().await);
 
     let param = |key: u16, value: &str| {
@@ -221,6 +227,8 @@ async fn forged_packets_are_dropped() {
     let (mut stream, _r) = link.open_bi().await.unwrap();
     stream.write_all(&[header, message].concat()).await.unwrap();
     a.computer.sees(&["b.home", "c.home"]).await;
+    assert_eq!(at_a.recv().await, early);
+    assert!(at_a.is_silent().await);
     // Addresses of somebody else, of the network but nobody, and of the Internet.
     let IpAddr::V4(own) = at_b.ipv4() else { panic!() };
     let nobody = Ipv4Addr::from(u32::from(own) + 100).into();
@@ -253,4 +261,57 @@ async fn removed_members_get_nothing() {
     sleep(Duration::from_millis(100)).await;
     let reply = a.computer.ask(Command::Networks).await.unwrap();
     assert_eq!(reply.networks[0].members.len(), 1);
+}
+
+/// In a large network, computers only talk to those they need.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_are_made_on_demand() {
+    let machine = || async {
+        let (sender, interfaces) = mpsc::unbounded_channel();
+        Machine { computer: Computer::in_large(Interfaces::Memory(sender)).await, interfaces }
+    };
+    let (mut a, mut b, mut c) = tokio::join!(machine(), machine(), machine());
+    a.computer.create("home", "a").await;
+    for (m, name) in [(&b, "b"), (&c, "c")] {
+        m.computer.join(&a.computer.invite().await, name).await.unwrap();
+    }
+    let (_at_a, mut at_b, mut at_c) = tokio::join!(a.interface(), b.interface(), c.interface());
+    a.computer.sees(&["b.home", "c.home"]).await;
+    // There may have been a connection before they knew how large the network is.
+    tokio::join!(b.computer.sees(&["a.home"]), c.computer.sees(&["a.home"]));
+    let members = b.computer.network().await.members;
+    let on_demand = members.iter().map(|m| m.is_on_demand);
+    assert_eq!(on_demand.collect::<Vec<_>>(), [false, false, true]);
+
+    at_b.reaches(&mut at_c, 100).await;
+    b.computer.sees(&["a.home", "c.home"]).await;
+    // As long as there is traffic, it stays.
+    let end = Instant::now() + IDLE + Duration::from_secs(1);
+    while Instant::now() < end {
+        at_c.reaches(&mut at_b, 100).await;
+        sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(b.computer.online().await, ["a.home", "c.home"]);
+    tokio::join!(b.computer.sees(&["a.home"]), c.computer.sees(&["a.home"]));
+    // The one who manages the network is never left.
+    a.computer.sees(&["b.home", "c.home"]).await;
+
+    // A stream needs the connection even if nothing is sent.
+    let (at_b, at_c) = (b.computer.own(), c.computer.own());
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = format!("echo={}", echo.local_addr().unwrap()).parse().unwrap();
+    let shared = forward::share(&at_c, vec![service], vec!["b.home".into()]).await.unwrap();
+    tokio::spawn(shared);
+    let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = local.local_addr().unwrap();
+    let end = forward::forward(&at_b, local, "c.home".into(), "echo".into()).await.unwrap();
+    tokio::spawn(end);
+    let mut near = TcpStream::connect(address).await.unwrap();
+    let (mut far, _) = timeout(PATIENCE, echo.accept()).await.unwrap().unwrap();
+    sleep(IDLE + Duration::from_secs(1)).await;
+    near.write_all(b"x").await.unwrap();
+    let mut buf = [0];
+    timeout(PATIENCE, far.read_exact(&mut buf)).await.unwrap().unwrap();
+    drop((near, far));
+    b.computer.sees(&["a.home"]).await;
 }

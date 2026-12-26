@@ -113,6 +113,8 @@ pub struct Networks {
     peers: Arc<Peers>,
     state: Arc<State>,
     configured: Vec<ConfiguredRelay>,
+    /// See [`Config`](crate::config::Config).
+    many: usize,
     /// By name.
     all: Mutex<Vec<Network>>,
     /// Relays that are only needed until this node is a member.
@@ -166,6 +168,7 @@ impl Networks {
         peers: Arc<Peers>,
         state: Arc<State>,
         configured: Vec<ConfiguredRelay>,
+        many: usize,
         switch: Arc<Switch>,
     ) -> io::Result<Self> {
         let (directory, own) = (state.directory().join(DIRECTORY), endpoint.node_id());
@@ -212,6 +215,7 @@ impl Networks {
             peers,
             state,
             configured,
+            many,
             all,
             joining,
             applied,
@@ -296,14 +300,19 @@ impl Networks {
         for network in all {
             let relays: Vec<RelayAddr> =
                 network.relays().iter().filter_map(|r| r.address.parse().ok()).collect();
+            let is_large = network.others().count() >= self.many;
             for member in network.others() {
                 let node = member.node;
                 // It has the name of the first network.
                 let new = || Wanted {
                     name: format!("{}.{}", member.name, network.name()),
                     address: NodeAddr::new(node),
+                    on_demand: true,
                 };
-                let address = &mut wanted.entry(node).or_insert_with(new).address;
+                let wanted = wanted.entry(node).or_insert_with(new);
+                // News of the network come from the one who manages it.
+                wanted.on_demand &= is_large && !network.is_admin() && node != network.roster.admin;
+                let address = &mut wanted.address;
                 address.relays.extend(relays.iter().cloned());
                 address.direct.extend(network.addresses(&node));
             }

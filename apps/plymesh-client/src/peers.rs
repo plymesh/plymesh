@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -26,6 +26,8 @@ use crate::{lock, wire};
 const RETRY: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(60)];
 /// Datagrams that wait for an application. More are dropped.
 const MAX_WAITING: usize = 256;
+/// Datagrams with packets that wait until the other side has shown that it is a member.
+const MAX_EARLY: usize = 64;
 /// For reaching a relay.
 const ONLINE: Duration = Duration::from_secs(5);
 /// For a header.
@@ -54,6 +56,23 @@ pub struct Link {
     networks: Arc<watch::Sender<Arc<HashSet<NetworkId>>>>,
     /// Puts packets of all networks into datagrams.
     pub packer: Arc<Mutex<Packer>>,
+    usage: Arc<Usage>,
+}
+
+/// When applications have used a connection.
+struct Usage {
+    streams: AtomicUsize,
+    last: Mutex<Instant>,
+}
+
+/// The connection is in use as long as this exists.
+pub struct InUse(Arc<Usage>);
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        *lock(&self.0.last) = Instant::now();
+        self.0.streams.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Where the datagrams of a connection go. Each starts with the number of its channel.
@@ -89,6 +108,26 @@ impl Link {
             news: Arc::new(watch::Sender::new(())),
             networks: Arc::default(),
             packer: Arc::default(),
+            usage: Arc::new(Usage { streams: AtomicUsize::new(0), last: Instant::now().into() }),
+        }
+    }
+
+    /// For a stream of an application.
+    pub fn hold(&self) -> InUse {
+        self.usage.streams.fetch_add(1, Ordering::Relaxed);
+        InUse(self.usage.clone())
+    }
+
+    /// Something was sent or has arrived.
+    pub fn touch(&self) {
+        *lock(&self.usage.last) = Instant::now();
+    }
+
+    /// Nobody needs the connection since then.
+    fn unused_since(&self) -> Instant {
+        match self.usage.streams.load(Ordering::Relaxed) {
+            0 => *lock(&self.usage.last),
+            _ => Instant::now(),
         }
     }
 
@@ -160,6 +199,8 @@ pub struct Incoming {
 pub struct Wanted {
     pub name: String,
     pub address: NodeAddr,
+    /// There are many, so there is only a connection as long as it is used.
+    pub on_demand: bool,
 }
 
 /// The task for one node.
@@ -218,6 +259,8 @@ pub struct Peers {
     incoming: mpsc::Sender<Incoming>,
     connected: mpsc::UnboundedSender<Link>,
     switch: Arc<Switch>,
+    /// Then connections on demand end.
+    idle: Duration,
 }
 
 impl Peers {
@@ -229,10 +272,12 @@ impl Peers {
         connected: mpsc::UnboundedSender<Link>,
         switch: Arc<Switch>,
         state: &State,
+        idle: Duration,
     ) -> Self {
         let (changes, _) = broadcast::channel(1024);
         let (kept, strangers) = (Mutex::default(), Arc::default());
-        let this = Self { endpoint, known, kept, strangers, changes, incoming, connected, switch };
+        let this =
+            Self { endpoint, known, kept, strangers, changes, incoming, connected, switch, idle };
         state.peers().into_iter().for_each(|p| this.add(&p.name, p.address()));
         this
     }
@@ -311,13 +356,16 @@ impl Peers {
                 continue;
             }
             let is_renamed = about.name != new.name;
+            let is_needed = !new.on_demand || !about.on_demand || is_awaited(&k.wake);
             *about = new;
             if is_renamed {
                 let (name, online) = (about.name.clone(), k.link.borrow().is_some());
                 let node = node.to_string();
                 let _ = self.changes.send(Peer { node, name, online, removed: false });
             }
-            k.wake.notify_one();
+            if is_needed {
+                k.wake.notify_one();
+            }
         }
         for new in members.into_values() {
             self.keep(&mut kept, new, false);
@@ -351,6 +399,11 @@ impl Peers {
         let _ = timeout(ONLINE, self.endpoint.online()).await;
     }
 
+    /// Whether there is only a connection when something needs it.
+    pub fn is_on_demand(&self, node: &NodeId) -> bool {
+        lock(&self.kept).get(node).is_some_and(|k| !k.is_manual && lock(&k.about).on_demand)
+    }
+
     /// The current connection to a node.
     pub fn link(&self, node: &NodeId) -> Option<Link> {
         lock(&self.kept).get(node)?.link.borrow().clone()
@@ -359,7 +412,8 @@ impl Peers {
     /// Adds a node, or changes its address.
     pub fn add(&self, name: &str, address: NodeAddr) {
         let name = name.to_owned();
-        self.keep(&mut lock(&self.kept), Wanted { name, address }, true);
+        let about = Wanted { name, address, on_demand: false };
+        self.keep(&mut lock(&self.kept), about, true);
     }
 
     fn keep(&self, kept: &mut HashMap<NodeId, Kept>, about: Wanted, is_manual: bool) {
@@ -386,6 +440,7 @@ impl Peers {
             incoming: self.incoming.clone(),
             connected: self.connected.clone(),
             switch: self.switch.clone(),
+            idle: self.idle,
         };
         self.known().nodes.insert(node);
         let first = stranger.filter(|_| !is_manual);
@@ -457,6 +512,11 @@ async fn meet(link: Link, incoming: mpsc::Sender<Incoming>) {
     link.connection.close(0);
 }
 
+/// Whether somebody waits in [`Peers::reach`], who has the third one.
+fn is_awaited(wake: &Arc<Notify>) -> bool {
+    Arc::strong_count(wake) > 2
+}
+
 /// Closes the connection when it is dropped.
 struct Closing<'a>(&'a Connection);
 
@@ -480,9 +540,22 @@ struct Keeper {
     incoming: mpsc::Sender<Incoming>,
     connected: mpsc::UnboundedSender<Link>,
     switch: Arc<Switch>,
+    idle: Duration,
 }
 
 impl Keeper {
+    fn is_on_demand(&self) -> bool {
+        !self.is_manual && lock(&self.about).on_demand
+    }
+
+    /// Until somebody needs the connection, or the other side connects.
+    async fn wait(&mut self) -> Option<Link> {
+        tokio::select! {
+            () = self.wake.notified() => None,
+            Some(link) = self.arrived.recv() => Some(link),
+        }
+    }
+
     fn name(&self) -> String {
         lock(&self.about).name.clone()
     }
@@ -490,6 +563,9 @@ impl Keeper {
     async fn run(mut self, mut next: Option<Link>) {
         let mut delay = RETRY[0];
         loop {
+            if next.is_none() && self.is_on_demand() && !is_awaited(&self.wake) {
+                next = self.wait().await;
+            }
             let address = lock(&self.about).address.clone();
             let link = match next.take() {
                 Some(link) => link,
@@ -503,7 +579,9 @@ impl Keeper {
                         }
                         Err(error) => {
                             debug!(name = self.name(), %error, "cannot reach the node");
-                            next = self.pause(&mut delay).await;
+                            if !self.is_on_demand() || is_awaited(&self.wake) {
+                                next = self.pause(&mut delay).await;
+                            }
                             continue;
                         }
                     },
@@ -521,7 +599,7 @@ impl Keeper {
             // Otherwise the node has started again, and is there.
             if next.is_none() {
                 self.report_offline();
-                if !was_trusted {
+                if !was_trusted && !self.is_on_demand() {
                     next = self.pause(&mut delay).await;
                 }
             }
@@ -568,9 +646,28 @@ impl Keeper {
         }
         let end = Instant::now() + TRUST;
         let (mut unpacker, mut packed) = (Unpacker::default(), Vec::new());
+        let mut networks = link.networks.subscribe();
         loop {
+            // The first packets can arrive before the proof that the other side is a member.
+            match link.networks().is_empty() {
+                true => packed.truncate(MAX_EARLY),
+                false if !packed.is_empty() => {
+                    self.switch.deliver(link, &mut unpacker, &packed).await;
+                    packed.clear();
+                }
+                false => {}
+            }
+            let unused = link.unused_since() + self.idle;
             tokio::select! {
                 Some(new) = self.arrived.recv() => return (Some(new), is_public),
+                // The connection is there. But it may be looked at in another way from now on.
+                () = self.wake.notified() => {}
+                () = sleep_until(unused), if self.is_on_demand() => {
+                    if Instant::now() >= link.unused_since() + self.idle {
+                        debug!(name = self.name(), "nobody uses the connection");
+                        return (None, is_public);
+                    }
+                }
                 () = link.trusted(), if !is_public => {
                     is_public = true;
                     self.publish(link);
@@ -580,22 +677,20 @@ impl Keeper {
                     link.connection.close(0);
                     return (None, false);
                 }
+                Ok(()) = networks.changed() => {}
                 stream = link.connection.accept_bi() => {
                     let Ok((send, recv)) = stream else { return (None, is_public) };
                     tokio::spawn(receive(link.clone(), self.incoming.clone(), send, recv));
                 }
                 datagrams = link.connection.read_datagrams() => {
                     let Ok(datagrams) = datagrams else { return (None, is_public) };
+                    link.touch();
                     for d in datagrams {
                         if is_packed(&d) {
                             packed.push(d);
                         } else {
                             link.receive(&d);
                         }
-                    }
-                    if !packed.is_empty() {
-                        self.switch.deliver(link, &mut unpacker, &packed).await;
-                        packed.clear();
                     }
                 }
             }
@@ -605,6 +700,7 @@ impl Keeper {
 
 /// Sends a datagram to a channel of the other side. Does nothing if it is too large.
 pub fn send_datagram(link: &Link, channel: u32, data: &[u8]) -> io::Result<()> {
+    link.touch();
     let all = [&channel.to_be_bytes(), data].concat();
     // Channels must not wait for each other.
     match link.connection.send_datagrams([(channel.into(), all)]) {

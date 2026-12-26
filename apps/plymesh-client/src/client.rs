@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -33,36 +33,47 @@ const SOCKET_FILE: &str = "local.sock";
 const GOODBYE: Duration = Duration::from_secs(3);
 
 /// Where applications connect to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Local {
     /// A socket in the directory if the system has such, otherwise as below.
     #[default]
     Usual,
     /// A port that only this computer can reach.
     Tcp,
+    /// The client is a service, and the files for applications are in another directory, which
+    /// exists already. If the system has sockets there, only the administrator and these users
+    /// can use the client. Otherwise it depends on who can read the directory.
+    Service { directory: PathBuf, users: Vec<u32> },
 }
 
 enum Listener {
     Tcp(TcpListener),
+    /// With the only users who may connect, if there is a choice.
     #[cfg(unix)]
-    Unix(UnixListener),
+    Unix(UnixListener, Option<Vec<u32>>),
 }
 
 impl Listener {
     /// Returns its address for [`Entry`], too.
-    async fn new(directory: &Path, local: Local) -> io::Result<(Self, String)> {
+    async fn new(directory: &Path, local: &Local) -> io::Result<(Self, String)> {
         #[cfg(unix)]
-        if local == Local::Usual {
+        if *local != Local::Tcp {
             use std::os::unix::fs::PermissionsExt;
             let path = directory.join(SOCKET_FILE);
             // This is the only client with this directory, so the socket is an old one.
             let _ = std::fs::remove_file(&path);
             match (UnixListener::bind(&path), path.to_str()) {
                 (Ok(listener), Some(text)) => {
-                    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600))?;
-                    return Ok((Self::Unix(listener), format!("unix:{text}")));
+                    let users = match local {
+                        Local::Service { users, .. } => Some(users.clone()),
+                        _ => None,
+                    };
+                    let mode = if users.is_some() { 0o666 } else { 0o600 };
+                    std::fs::set_permissions(&path, PermissionsExt::from_mode(mode))?;
+                    return Ok((Self::Unix(listener, users), format!("unix:{text}")));
                 }
                 (Err(e), _) if e.kind() != io::ErrorKind::InvalidInput => return Err(e),
+                _ if *local != Local::Usual => return Err(io::ErrorKind::InvalidFilename.into()),
                 // The path is too long for a socket, or cannot be written to a file.
                 _ => {}
             }
@@ -78,7 +89,15 @@ impl Listener {
         match self {
             Self::Tcp(l) => l.accept().await.map(|(s, _)| s.into()),
             #[cfg(unix)]
-            Self::Unix(l) => l.accept().await.map(|(s, _)| s.into()),
+            Self::Unix(l, users) => loop {
+                let (stream, _) = l.accept().await?;
+                let Some(users) = users else { return Ok(stream.into()) };
+                let user = stream.peer_cred()?.uid();
+                if user == 0 || users.contains(&user) {
+                    return Ok(stream.into());
+                }
+                debug!(user, "a user is not allowed to use the client");
+            },
         }
     }
 }
@@ -124,6 +143,8 @@ pub struct Client {
     endpoint: Endpoint,
     peers: Arc<Peers>,
     networks: Arc<Networks>,
+    /// Where the files for applications are.
+    entry: PathBuf,
     tasks: JoinSet<()>,
 }
 
@@ -150,11 +171,13 @@ impl Client {
         let (sender, mut incoming) = mpsc::channel(64);
         let (connected, mut links) = mpsc::unbounded_channel();
         let switch = Arc::new(Switch::default());
-        let peers = Peers::new(endpoint.clone(), known, sender, connected, switch.clone(), &state);
+        let (e, s, idle) = (endpoint.clone(), switch.clone(), config.idle);
+        let peers = Peers::new(e, known, sender, connected, s, &state, idle);
         let peers = Arc::new(peers);
         let relays = config.relays(directory)?;
         let (e, p) = (endpoint.clone(), peers.clone());
-        let networks = Networks::load(e.clone(), p.clone(), state.clone(), relays, switch.clone())?;
+        let (e2, p2, s) = (e.clone(), p.clone(), switch.clone());
+        let networks = Networks::load(e2, p2, state.clone(), relays, config.many, s)?;
         let networks = Arc::new(networks);
         let tunnel = Arc::new(Tunnel::new(interfaces, e, p, switch));
         let (secret, own) = (new_secret()?, new_secret()?);
@@ -167,12 +190,27 @@ impl Client {
             own.clone(),
         );
         let sessions = Arc::new(sessions);
-        let (listener, address) = Listener::new(directory, local).await?;
+        let directory = match &local {
+            Local::Service { directory, .. } => directory,
+            _ => directory,
+        };
+        let (listener, address) = Listener::new(directory, &local).await?;
         debug!(address, "applications can connect");
-        write(&directory.join(OWN_FILE), own.as_bytes())?;
+        let write = |name: &str, data: &[u8]| {
+            let path = directory.join(name);
+            write(&path, data)?;
+            // Who reads it still has to be one of the users.
+            #[cfg(unix)]
+            if matches!(local, Local::Service { .. }) {
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+                std::fs::set_permissions(&path, mode)?;
+            }
+            io::Result::Ok(())
+        };
+        write(OWN_FILE, own.as_bytes())?;
         // The last, because applications wait for it.
-        let entry = serde_json::to_vec(&Entry { address, secret })?;
-        write(&directory.join(ENTRY_FILE), &entry)?;
+        write(ENTRY_FILE, &serde_json::to_vec(&Entry { address, secret })?)?;
+        let entry = directory.to_owned();
 
         let mut tasks = JoinSet::new();
         tasks.spawn(tunnel.run(networks.plans()));
@@ -210,7 +248,7 @@ impl Client {
                 }
             }
         });
-        Ok(Self { state, endpoint, peers, networks, tasks })
+        Ok(Self { state, endpoint, peers, networks, entry, tasks })
     }
 
     /// How others can reach this node at the moment.
@@ -225,10 +263,10 @@ impl Client {
 
     /// Tells other nodes and applications.
     pub async fn stop(mut self) {
-        let directory = self.state.directory();
-        let _ = std::fs::remove_file(directory.join(ENTRY_FILE));
+        let _ = std::fs::remove_file(self.entry.join(ENTRY_FILE));
+        let _ = std::fs::remove_file(self.entry.join(OWN_FILE));
         #[cfg(unix)]
-        let _ = std::fs::remove_file(directory.join(SOCKET_FILE));
+        let _ = std::fs::remove_file(self.entry.join(SOCKET_FILE));
         self.tasks.shutdown().await;
         let _ = timeout(GOODBYE, self.endpoint.close()).await;
         self.state.unlock();

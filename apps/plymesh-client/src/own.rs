@@ -29,8 +29,19 @@ impl Own {
 
     pub async fn ask(&self, command: Command) -> io::Result<Reply> {
         let mut stream = BufReader::new(self.entry.connect().await?);
-        write_line(&mut stream, &Request::new(self.secret.clone(), command)).await?;
-        let line = read_long_line(&mut stream).await?.ok_or(io::ErrorKind::UnexpectedEof)?;
+        let request = Request::new(self.secret.clone(), command);
+        let line = async {
+            write_line(&mut stream, &request).await?;
+            read_long_line(&mut stream).await?.ok_or(io::ErrorKind::ConnectionReset.into())
+        };
+        let line = line.await.map_err(|e: io::Error| match e.kind() {
+            // It hangs up at once.
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
+                let text = "the client does not take commands from this user";
+                io::Error::new(io::ErrorKind::PermissionDenied, text)
+            }
+            _ => e,
+        })?;
         let reply: Reply = serde_json::from_slice(&line)?;
         match reply.error {
             Some(e) => Err(io::Error::other(e)),

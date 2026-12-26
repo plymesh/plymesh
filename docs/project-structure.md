@@ -24,7 +24,7 @@
 | `crates/plymesh-netstack` | 检查 IP 包，把它们装入数据报。只处理内存中的数据，不碰系统接口，不含 `unsafe` | 开发中 |
 | `crates/plymesh-ffi` | 其他语言的绑定 | 未创建 |
 | `apps/plymesh-relay` | 自建中继服务端 | 开发中 |
-| `apps/plymesh-client` | 开箱即用的客户端：一台机器上的应用共用的节点、端口转发和文件传输。以后的组网功能也在这里 | 开发中 |
+| `apps/plymesh-client` | 开箱即用的客户端：组网和虚拟网卡、一台机器上的应用共用的节点、端口转发和文件传输 | 开发中 |
 
 ## 依赖规则
 

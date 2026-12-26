@@ -39,7 +39,12 @@ pub struct Computer {
     pub dir: TempDir,
     client: Option<Client>,
     interfaces: Interfaces,
+    /// For a network that is large already with few computers.
+    is_large: bool,
 }
+
+/// Then connections that are not used end in such a network.
+pub const IDLE: Duration = Duration::from_secs(2);
 
 impl Computer {
     pub async fn new(config: &str) -> Self {
@@ -47,10 +52,20 @@ impl Computer {
     }
 
     pub async fn with(config: &str, interfaces: Interfaces) -> Self {
-        let mut this = Self { dir: TempDir::new(), client: None, interfaces };
-        this.configure(config);
-        this.start().await;
-        this
+        let this = Self { dir: TempDir::new(), client: None, interfaces, is_large: false };
+        this.started(config).await
+    }
+
+    /// It thinks that a network with two others is large.
+    pub async fn in_large(interfaces: Interfaces) -> Self {
+        let this = Self { dir: TempDir::new(), client: None, interfaces, is_large: true };
+        this.started("").await
+    }
+
+    async fn started(mut self, config: &str) -> Self {
+        self.configure(config);
+        self.start().await;
+        self
     }
 
     pub fn configure(&self, config: &str) {
@@ -58,7 +73,10 @@ impl Computer {
     }
 
     pub async fn start(&mut self) {
-        let config = Config::load(&self.dir.0).unwrap();
+        let mut config = Config::load(&self.dir.0).unwrap();
+        if self.is_large {
+            (config.many, config.idle) = (2, IDLE);
+        }
         let interfaces = self.interfaces.clone();
         let client = Client::start_with(&self.dir.0, &config, Local::Tcp, interfaces).await;
         self.client = Some(client.unwrap());

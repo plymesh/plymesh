@@ -394,6 +394,7 @@ impl Batch {
     fn send(mut self) {
         if let Some(link) = &self.link {
             lock(&link.packer).flush(|f, d| self.out.push((f, d)));
+            link.touch();
             // If the connection has just ended, they are lost.
             let _ = link.connection.send_datagrams(self.out);
         }

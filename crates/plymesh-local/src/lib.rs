@@ -64,9 +64,24 @@ pub const ENTRY_FILE: &str = "local.json";
 /// Another directory, instead of the usual one.
 pub const DIRECTORY_VARIABLE: &str = "PLYMESH_DIR";
 
-/// Where the client of this user keeps its files.
+/// Where the client is that applications of this user should use: the one that the user runs, or
+/// otherwise the one that runs as a service of the system.
 pub fn directory() -> io::Result<PathBuf> {
-    let get = |name: &str| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let user = user_directory();
+    if env::var_os(DIRECTORY_VARIABLE).is_some_and(|v| !v.is_empty())
+        || user.as_ref().is_ok_and(|dir| is_running(dir))
+    {
+        return user;
+    }
+    match service_directory() {
+        // Not everybody may be allowed to use it.
+        Some(dir) if Entry::load(&dir).is_ok() => Ok(dir),
+        _ => user,
+    }
+}
+
+/// Where the client keeps its files if this user runs it.
+pub fn user_directory() -> io::Result<PathBuf> {
     let usual = || {
         if cfg!(windows) {
             return get("LOCALAPPDATA").map(|dir| dir.join("Plymesh"));
@@ -80,6 +95,30 @@ pub fn directory() -> io::Result<PathBuf> {
     get(DIRECTORY_VARIABLE)
         .or_else(usual)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "this user has no home directory"))
+}
+
+/// Where the [`ENTRY_FILE`] is if the client runs as a service. Only administrators can create
+/// this directory, so nobody else can pretend to be the service.
+pub fn service_directory() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return get("ProgramFiles").map(|dir| dir.join("Plymesh").join("run"));
+    }
+    Some(if cfg!(target_os = "macos") { "/var/run/plymesh" } else { "/run/plymesh" }.into())
+}
+
+fn get(name: &str) -> Option<PathBuf> {
+    env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The file stays after a crash.
+fn is_running(directory: &Path) -> bool {
+    let Ok(entry) = Entry::load(directory) else { return false };
+    match entry.address.split_once(':') {
+        Some(("tcp", addr)) => std::net::TcpStream::connect(addr).is_ok(),
+        #[cfg(unix)]
+        Some(("unix", path)) => std::os::unix::net::UnixStream::connect(path).is_ok(),
+        _ => false,
+    }
 }
 
 /// Where the client is, and proof that the application may talk to it. Only the user can read

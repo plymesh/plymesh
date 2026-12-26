@@ -14,17 +14,32 @@ APP = "example.com/chat"
 TOKEN = Path(os.environ.get("CHAT_TOKEN") or Path.home() / ".plymesh-chat-token")
 
 
-def directory():
+def directories():
+    """Where the client of this user may be, and the one that is a service of the system."""
     if os.environ.get("PLYMESH_DIR"):
-        return Path(os.environ["PLYMESH_DIR"])
-    if sys.platform == "win32":
-        return Path(os.environ["LOCALAPPDATA"], "Plymesh")
-    if sys.platform == "darwin":
-        return Path.home() / "Library/Application Support/Plymesh"
-    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config", "plymesh")
+        yield Path(os.environ["PLYMESH_DIR"])
+    elif sys.platform == "win32":
+        yield Path(os.environ["LOCALAPPDATA"], "Plymesh")
+        yield Path(os.environ["ProgramFiles"], "Plymesh", "run")
+    elif sys.platform == "darwin":
+        yield Path.home() / "Library/Application Support/Plymesh"
+        yield Path("/var/run/plymesh")
+    else:
+        yield Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config", "plymesh")
+        yield Path("/run/plymesh")
 
 
-def connect():
+def find():
+    for directory in directories():
+        try:
+            entry = json.loads((directory / "local.json").read_text())
+            return entry, connect(entry)
+        except OSError:
+            pass
+    sys.exit("plymesh-client is not running")
+
+
+def connect(entry):
     kind, address = entry["address"].split(":", 1)
     if kind == "unix":
         connection = socket.socket(socket.AF_UNIX)
@@ -41,7 +56,7 @@ def write(connection, **message):
 
 
 def open_stream(ticket):
-    stream = connect()
+    stream = connect(entry)
     write(stream, do="open", ticket=ticket)
     return stream if json.loads(stream.readline())["ok"] else None
 
@@ -65,8 +80,7 @@ def listen():
 
 
 node = sys.argv[1]
-entry = json.loads((directory() / "local.json").read_text())
-control = connect()
+entry, control = find()
 token = TOKEN.read_text() if TOKEN.exists() else None
 write(control, do="hello", secret=entry["secret"], app=APP, token=token)
 while "ok" not in (answer := json.loads(control.readline())):

@@ -148,6 +148,9 @@ pub struct MemberStatus {
     /// It is this computer.
     pub is_own: bool,
     pub route: Option<String>,
+    /// There is only a connection when something needs it.
+    #[serde(default)]
+    pub is_on_demand: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -295,6 +298,7 @@ fn show(sessions: &Sessions, n: Overview) -> NetworkStatus {
         is_admin: m.node == n.admin,
         is_own: m.node == own,
         route: route(sessions, &m.node),
+        is_on_demand: sessions.peers.is_on_demand(&m.node),
         node: m.node.to_string(),
         name: m.name,
     };

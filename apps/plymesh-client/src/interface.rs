@@ -271,11 +271,28 @@ mod system {
 
 #[cfg(any(target_os = "macos", windows))]
 mod system {
-    use tun_rs::{AsyncDevice, DeviceBuilder};
+    use tun_rs::DeviceBuilder;
 
     use super::*;
 
-    pub type Device = AsyncDevice;
+    #[cfg(not(windows))]
+    pub type Device = tun_rs::AsyncDevice;
+
+    /// The system blocks what arrives from networks that it does not know.
+    #[cfg(windows)]
+    pub struct Device {
+        device: tun_rs::AsyncDevice,
+        _rule: crate::firewall::Rule,
+    }
+
+    #[cfg(windows)]
+    impl std::ops::Deref for Device {
+        type Target = tun_rs::AsyncDevice;
+
+        fn deref(&self) -> &Self::Target {
+            &self.device
+        }
+    }
 
     pub fn create(about: &About) -> io::Result<(Device, String)> {
         let builder = DeviceBuilder::new()
@@ -293,6 +310,8 @@ mod system {
         };
         let device = builder.build_async()?;
         let name = device.name()?;
+        #[cfg(windows)]
+        let device = Device { device, _rule: crate::firewall::Rule::new(about) };
         Ok((device, name))
     }
 

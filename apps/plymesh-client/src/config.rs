@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 use std::{fs, io};
 
 use plymesh::{Access, Builder, Endpoint, NodeId, Policy, Proxy, RelayAddr};
@@ -24,12 +25,28 @@ pub struct Config {
     /// For reaching relays. `env` takes it from the environment.
     proxy: Option<String>,
     pub log: String,
+    /// In a network with this many others, there are only connections that are used, and to who
+    /// manages it. Otherwise each computer would have to keep contact with hundreds.
+    #[serde(skip)]
+    pub many: usize,
+    /// Those that are not used end after this time.
+    #[serde(skip)]
+    pub idle: Duration,
 }
 
 impl Default for Config {
     fn default() -> Self {
         let (relay, listen_tcp) = (Vec::new(), Vec::new());
-        Self { relay, relay_only: false, port: None, listen_tcp, proxy: None, log: "info".into() }
+        Self {
+            relay,
+            relay_only: false,
+            port: None,
+            listen_tcp,
+            proxy: None,
+            log: "info".into(),
+            many: 32,
+            idle: Duration::from_secs(600),
+        }
     }
 }
 

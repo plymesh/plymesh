@@ -1,13 +1,13 @@
 # 使用客户端
 
-`plymesh-client` 让几台电脑直接互通，不需要公网 IP，也不需要管理员权限。它可以：
+`plymesh-client` 让几台电脑直接互通，不需要公网 IP。它可以：
 
 - 把一台电脑上的 TCP 服务（网页、SSH、远程桌面等）变成另一台电脑上的本地端口
 - 传文件，中断后从断点继续
 - 把几台电脑组成网络，用邀请码加入，不需要逐个互相添加
 - 让其他应用共用这个节点，见[编写使用客户端的应用](local.md)
 
-它还不是虚拟网卡：不能直接用对方的 IP 访问所有端口。
+以上都不需要管理员权限。装成[系统服务](#系统服务和虚拟网卡)后，还会有虚拟网卡：任何程序都可以直接用成员的 IP 地址访问它们。
 
 > 协议可能不兼容地修改，请让各台电脑使用同一版本。
 
@@ -55,9 +55,10 @@ plymesh-client network list             # 查看成员和连接
 
 - 名字默认是电脑的主机名，可以用 `--computer <名字>` 指定。重名时自动加上编号。
 - 邀请码相当于密码：用完之前，拿到它的人就能加入。有效时间用 `--minutes` 修改，最长 7 天。
-- 每个成员有一个网络内的 IP 地址，目前只是预先分配，还不能使用。范围自动选择，也可以在创建时用 `--range 10.20.0.0/22` 指定，以后不能修改。
+- 每个成员有一个网络内的 IP 地址，有[虚拟网卡](#系统服务和虚拟网卡)时可以使用。范围自动选择，也可以在创建时用 `--range 10.20.0.0/22` 指定，以后不能修改。
 - 成员证明的有效期是 180 天，自动续期。管理网络的电脑连续关机不超过 60 天，就没有影响。
 - 应用能否被某个成员访问，仍然要用 `app allow` 允许。
+- 超过 32 台电脑的网络中，只与管理网络的电脑保持连接。其他成员在需要时才连接，`network list` 显示 `connects when needed`，10 分钟不用就断开，不影响使用。
 
 ### 中继
 
@@ -88,6 +89,38 @@ plymesh-client network backup home.backup
 管理网络的电脑丢失后，没有备份就不能再增减成员或续期，只能重新组网。**备份中有网络的密钥，拿到它的人可以随意加入网络**，请妥善保管。
 
 `network restore home.backup` 让另一台电脑接着管理。最好在一个现有的成员上恢复，因为它知道备份之后的变化；否则备份之后加入的成员需要重新加入。原来的电脑得知后不再管理网络，但仍是成员，不再需要时用 `remove` 移除它。同时只能由一台电脑管理。
+
+## 系统服务和虚拟网卡
+
+装成系统服务后，客户端开机时自动启动，不需要有人登录，每个网络有一块虚拟网卡：
+
+```sh
+sudo plymesh-client service install     # Windows：在管理员终端中运行，不需要 sudo
+plymesh-client network join plymesh1…   # 与之前一样，命令现在由服务执行
+ping 10.84.52.3                         # network list 显示的地址
+```
+
+两边都有虚拟网卡才能这样访问。TCP 和 UDP 都可以，例如 SSH、网页、远程桌面、游戏。IPv4 和 IPv6 都有。
+
+- **成员可以访问本机的所有端口**，只要服务监听在虚拟网卡或所有地址上。Linux 和 macOS 上系统防火墙的规则仍然有效；Windows 上会自动加一条规则，允许来自这个网络的连接。请只邀请你信任的电脑。
+- 只有这个网络的地址经过虚拟网卡，不影响其他上网流量和 DNS。
+- 对方离线时，程序会立即得到“无法到达”，不会一直等。
+- 本机已经有相同的地址范围时不建立网卡，`network list` 会显示原因。换一个 `--range` 重新创建网络，或停用另一个程序。
+
+服务有自己的目录和身份，与你自己运行的 `run` 无关，之前加入的网络需要重新加入。安装它的用户和管理员可以用命令控制它，其他用户只能使用网络。用 `--user <名字>` 指定用户，可以有几个。
+
+| 系统 | 程序 | 目录 | 日志 |
+|---|---|---|---|
+| Linux，需要 systemd | `/usr/local/bin/plymesh-client` | `/var/lib/plymesh` | `journalctl -u plymesh-client` |
+| macOS | `/Library/Application Support/Plymesh/plymesh-client` | 同一目录的 `data` | `data/client.log` |
+| Windows | `C:\Program Files\Plymesh\plymesh-client.exe` | 同一目录的 `data` | `data\client.log` |
+
+- [配置](#配置)放进这个目录，再运行一次 `service install` 生效。
+- 升级：用新版本的程序再运行一次 `service install`。目录中的内容不变。
+- `service uninstall` 停止并移除服务，保留目录和程序。
+- Windows 上还需要 [Wintun](https://www.wintun.net/) 的 `wintun.dll`（按处理器选择，通常是 `amd64`），与 `plymesh-client.exe` 放在一起再安装。
+
+没有 systemd 的 Linux 可以用 root 运行 `plymesh-client run --interfaces`，由系统自己的方式保持运行。
 
 ## 端口转发
 
@@ -172,7 +205,9 @@ token = "…"
 
 | 现象 | 原因 |
 |---|---|
-| `plymesh-client is not running` | 先运行 `plymesh-client run`，并使用同一个用户和目录 |
+| `plymesh-client is not running` | 先运行 `plymesh-client run`，并使用同一个用户和目录，或安装[系统服务](#系统服务和虚拟网卡) |
+| `the client does not take commands from this user` | 服务只听从安装它的用户和管理员，用 `service install --user <名字>` 重新指定 |
+| `network list` 中没有 `interface` | 客户端没有以系统服务运行 |
 | `status` 中对方是 `offline` | 对方没有运行，没有添加本机，或两边都没有中继又不在同一局域网。重试的间隔最长为 1 分钟 |
 | 加入网络时 `cannot reach the computer that manages the network` | 管理网络的电脑没有运行，邀请码已过期或用过，或者不在同一局域网又没有中继 |
 | 加入网络时 `the clocks … differ` | 两台电脑的时间相差超过 5 分钟，请校准 |

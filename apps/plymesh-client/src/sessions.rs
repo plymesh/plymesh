@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 
 use crate::networks::Networks;
 use crate::own::read_long_line;
-use crate::peers::{Channel, Incoming, Link, Peers, send_datagram};
+use crate::peers::{Channel, InUse, Incoming, Link, Peers, send_datagram};
 use crate::state::{State, is_same, new_secret};
 use crate::{admin, lock, wire};
 
@@ -492,7 +492,7 @@ impl Sessions {
             return refuse(Code::Busy, "too many streams");
         };
         let id = ticket.id.clone();
-        let mut carried = Carried { link, send, recv, channels };
+        let mut carried = Carried { _in_use: link.hold(), link, send, recv, channels };
         tokio::spawn(async move {
             match ticket.taken().await {
                 Taken::Open(reader, writer) => carried.run(session, ticket, reader, writer).await,
@@ -563,7 +563,7 @@ impl Sessions {
         if wire::write_answer(&mut send, Ok(ours)).await.is_err() {
             return self.tell(session, &Event::Closed { ticket: ticket.id.clone(), code: None });
         }
-        let mut carried = Carried { link, send, recv, channels };
+        let mut carried = Carried { _in_use: link.hold(), link, send, recv, channels };
         carried.run(session, ticket, reader, writer).await;
     }
 
@@ -625,6 +625,7 @@ async fn write_lines(mut lines: mpsc::Receiver<Vec<u8>>, mut writer: Writer) {
 
 /// A stream between an application and another node.
 struct Carried {
+    _in_use: InUse,
     link: Link,
     send: SendStream,
     recv: RecvStream,

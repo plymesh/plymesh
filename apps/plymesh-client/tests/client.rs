@@ -57,7 +57,7 @@ impl Computer {
     }
 
     async fn start(&mut self) {
-        let started = Client::start(&self.dir.0, &Config::default(), self.local).await;
+        let started = Client::start(&self.dir.0, &Config::default(), self.local.clone()).await;
         self.client = Some(started.unwrap());
     }
 
@@ -100,7 +100,7 @@ impl Computer {
 
 /// Two that know each other, as `a` and `b`.
 async fn pair(local: Local) -> (Computer, Computer) {
-    let (a, b) = tokio::join!(Computer::new(local), Computer::new(local));
+    let (a, b) = tokio::join!(Computer::new(local.clone()), Computer::new(local));
     a.ask(Command::AddPeer { name: "b".into(), address: b.address() }).await;
     b.ask(Command::AddPeer { name: "a".into(), address: a.address() }).await;
     (a, b)
@@ -573,4 +573,25 @@ async fn files_arrive_and_continue() {
     assert_eq!(files::send(&a.own(), "b", &large).await.unwrap(), "large (1).bin");
     let file = files.recv().await.unwrap().unwrap();
     assert!(std::fs::read(file.path).unwrap() == data);
+}
+
+/// A client that runs as a service lets only some users in.
+#[cfg(unix)]
+#[tokio::test]
+async fn services_have_users() {
+    use std::os::unix::fs::MetadataExt;
+    let (data, entry) = (TempDir::new(), TempDir::new());
+    let user = std::fs::metadata(&entry.0).unwrap().uid();
+    for (users, is_allowed) in [(vec![user], true), (vec![user + 1], user == 0)] {
+        let local = Local::Service { directory: entry.0.clone(), users };
+        let client = Client::start(&data.0, &Config::default(), local).await.unwrap();
+        // The key is not where others can look.
+        assert!(!entry.0.join("key").exists() && !data.0.join("local.json").exists());
+        let result = Own::load(&entry.0).unwrap().ask(Command::Status).await;
+        let error = result.err().map(|e| e.kind());
+        let expected = (!is_allowed).then_some(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(error, expected);
+        client.stop().await;
+        assert!(Own::load(&entry.0).is_err());
+    }
 }

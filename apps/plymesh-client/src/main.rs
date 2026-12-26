@@ -1,4 +1,3 @@
-use std::io::IsTerminal;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,9 +10,9 @@ use plymesh_client::files::{self, format_size};
 use plymesh_client::forward::{self, Service};
 use plymesh_client::interface::Interfaces;
 use plymesh_client::own::Own;
+use plymesh_client::{logging, service, stopped};
 use tokio::net::TcpListener;
 use tracing::warn;
-use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "\
 Usage: plymesh-client [--dir <directory>] <command>
@@ -21,6 +20,11 @@ Usage: plymesh-client [--dir <directory>] <command>
   run [--interfaces]                 Run the client. The others need it. With virtual network
                                      interfaces, which need administrator rights, all programs
                                      can use the addresses in the networks
+  service install [--user <name>]... Run the client with interfaces as a service of the system from
+                                     now on. The users can control it, or you if none are given.
+                                     To be used again for a new version
+  service uninstall
+
   status                             Show this node, the others and the applications
   address                            Print what others need to add this node
 
@@ -74,6 +78,10 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(true)
         }
+        ["service", ref args @ ..] => system_service(args),
+        ["run", ..] => directory
+            .map_or_else(plymesh_local::user_directory, Ok)
+            .and_then(|d| execute(&d, &args)),
         _ => directory.map_or_else(plymesh_local::directory, Ok).and_then(|d| execute(&d, &args)),
     };
     match result {
@@ -87,6 +95,26 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Returns `false` if there is no such command.
+fn system_service(args: &[&str]) -> io::Result<bool> {
+    let [command, args @ ..] = args else { return Ok(false) };
+    let (users, []) = take_options("--user", args) else { return Ok(false) };
+    match *command {
+        "install" => {
+            let directory = service::install(&users)?;
+            println!("the service runs, its files are in {}", directory.display());
+        }
+        "uninstall" if users.is_empty() => {
+            let directory = service::uninstall()?;
+            println!("removed. Its key and its networks are still in {}", directory.display());
+        }
+        // Only the system does this.
+        "run" => service::run(&users)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// Returns `false` if there is no such command.
@@ -113,7 +141,7 @@ async fn execute(directory: &Path, args: &[&str]) -> io::Result<bool> {
             Command::Allow { app: text(app), peer: text(peer), is_allowed: action == "allow" }
         }
         ["network", ref args @ ..] => return network(directory, args).await,
-        _ => return service(directory, args).await,
+        _ => return work(directory, args).await,
     };
     let is_address = matches!(command, Command::Address);
     let is_status = matches!(command, Command::Status);
@@ -260,6 +288,7 @@ fn show_networks(reply: &Reply) {
             let route = match &m.route {
                 _ if m.is_own => "this computer",
                 Some(route) => route,
+                None if m.is_on_demand => "connects when needed",
                 None => "offline",
             };
             let address = m.addresses.first().map_or("", String::as_str);
@@ -285,7 +314,7 @@ fn take_options<'a>(name: &str, mut args: &'a [&'a str]) -> (Vec<String>, &'a [&
 }
 
 /// Commands that run for a while.
-async fn service(directory: &Path, args: &[&str]) -> io::Result<bool> {
+async fn work(directory: &Path, args: &[&str]) -> io::Result<bool> {
     let stopped = stopped()?;
     let work = async {
         match args {
@@ -297,7 +326,7 @@ async fn service(directory: &Path, args: &[&str]) -> io::Result<bool> {
                 let services =
                     services.iter().map(|s| s.parse()).collect::<Result<Vec<Service>, _>>();
                 let services = services.map_err(io::Error::other)?;
-                start_logging("warn")?;
+                logging::to_stderr("warn")?;
                 let own = Own::load(directory)?;
                 let nodes = own.or_all(nodes).await?;
                 let text = nodes.join(", ");
@@ -312,7 +341,7 @@ async fn service(directory: &Path, args: &[&str]) -> io::Result<bool> {
                 };
                 let named = |e: io::Error| io::Error::new(e.kind(), format!("{local}: {e}"));
                 let listener = listener.map_err(named)?;
-                start_logging("warn")?;
+                logging::to_stderr("warn")?;
                 eprintln!("listening on {}", listener.local_addr()?);
                 let own = Own::load(directory)?;
                 let (node, name) = ((*node).to_owned(), (*name).to_owned());
@@ -357,19 +386,9 @@ async fn service(directory: &Path, args: &[&str]) -> io::Result<bool> {
     }
 }
 
-fn start_logging(filter: &str) -> io::Result<()> {
-    let filter = EnvFilter::try_new(filter).map_err(io::Error::other)?;
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(io::stderr)
-        .with_ansi(io::stderr().is_terminal())
-        .init();
-    Ok(())
-}
-
 async fn run(directory: &Path, interfaces: Interfaces) -> io::Result<()> {
     let config = Config::load(directory)?;
-    start_logging(&config.log)?;
+    logging::to_stderr(&config.log)?;
     let stopped = stopped()?;
     let client = Client::start_with(directory, &config, Local::Usual, interfaces).await?;
     if !config.has_relays() && !client.has_relays() {
@@ -382,34 +401,4 @@ async fn run(directory: &Path, interfaces: Interfaces) -> io::Result<()> {
     stopped.await;
     client.stop().await;
     Ok(())
-}
-
-/// Completes when the system or the user asks the program to stop.
-#[cfg(unix)]
-fn stopped() -> io::Result<impl Future<Output = ()>> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    Ok(async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-    })
-}
-
-/// Completes when the system or the user asks the program to stop.
-#[cfg(windows)]
-fn stopped() -> io::Result<impl Future<Output = ()>> {
-    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
-    let (mut c, mut b) = (ctrl_c()?, ctrl_break()?);
-    let (mut close, mut shutdown) = (ctrl_close()?, ctrl_shutdown()?);
-    Ok(async move {
-        tokio::select! {
-            _ = c.recv() => {}
-            _ = b.recv() => {}
-            _ = close.recv() => {}
-            _ = shutdown.recv() => {}
-        }
-    })
 }
