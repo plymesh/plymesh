@@ -135,7 +135,11 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
     let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", to.display()));
     let temporary = to.with_extension("new");
     let _ = fs::remove_file(&temporary);
-    fs::copy(from, &temporary).map_err(named)?;
+    // On macOS, `fs::copy` also copies the owner. This user could then replace what the service
+    // runs with all privileges.
+    let mut new = fs::File::create_new(&temporary).map_err(named)?;
+    io::copy(&mut fs::File::open(from)?, &mut new).map_err(named)?;
+    drop(new);
     #[cfg(unix)]
     fs::set_permissions(&temporary, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     fs::rename(&temporary, to).map_err(named)
