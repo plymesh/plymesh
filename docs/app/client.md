@@ -230,6 +230,7 @@ token = "…"
 | 名字用不了，`network list` 显示 `names do not work` | 后面是原因。Linux 上通常是没有使用 `systemd-resolved`；公司管理的 Windows 可能由组策略决定。请改用地址 |
 | 名字在浏览器中用不了，`ping` 可以 | 浏览器自己加密查询域名（DoH），请在浏览器中关闭，或把 `internal` 设为例外 |
 | 连接成员时立即得到“不允许”或“无法到达” | 对方用 `allow` 限制了端口，或对方离线 |
+| 连接 Windows 上的某个程序一直没有回应，其他端口正常 | Windows 防火墙可能有阻止这个程序的规则，它优先于放行的规则，通常是第一次询问时选了取消。在“高级安全 Windows Defender 防火墙”的入站规则中删除它 |
 | `network list` 中没有 `interface` | 客户端没有以系统服务运行 |
 | `status` 中对方是 `offline` | 对方没有运行，没有添加本机，或两边都没有中继又不在同一局域网。重试的间隔最长为 1 分钟 |
 | 加入网络时 `cannot reach the computer that manages the network` | 管理网络的电脑没有运行，邀请码已过期或用过，或者不在同一局域网又没有中继 |
