@@ -18,6 +18,7 @@ use super::super::path::Path;
 use super::Connection;
 use super::classes::{HIGH, PERIOD};
 use super::copies::{Allowance, Copy, Protection};
+use super::datagrams::FlowId;
 use super::paths::rank;
 use crate::policy::{LineSet, Mode, Rule, Rules};
 
@@ -84,6 +85,10 @@ pub(super) struct Selection {
 pub(super) struct Flow {
     /// Streams that have something to send.
     pub ready: VecDeque<u64>,
+    /// Datagrams, too.
+    pub datagrams: VecDeque<FlowId>,
+    /// Which of both had the last packet, if there are both.
+    pub streams_next: bool,
     pub copies: VecDeque<Copy>,
     pub extra: Allowance,
     /// New data sent in the current period.
@@ -125,6 +130,8 @@ impl Flow {
     pub fn new(now: Time) -> Self {
         Self {
             ready: VecDeque::new(),
+            datagrams: VecDeque::new(),
+            streams_next: false,
             copies: VecDeque::new(),
             extra: Allowance::new(now),
             bytes: 0,
@@ -196,7 +203,11 @@ impl Connection {
                 }
             }
         }
-        let loads = self.streams.values().map(|s| &s.load).chain([&self.datagram_load]);
+        for (id, q) in self.datagrams.iter().filter(|(_, q)| !q.is_empty()) {
+            flows[q.load.class].datagrams.push_back(*id);
+        }
+        let loads = self.streams.values().map(|s| &s.load);
+        let loads = loads.chain(self.datagrams.values().map(|q| &q.load));
         loads.for_each(|l| flows[l.class].rate += l.rate);
         for (new, class) in flows.iter_mut().zip(&rules.classes) {
             let mut before = old.rules.classes.iter().zip(&self.flows);

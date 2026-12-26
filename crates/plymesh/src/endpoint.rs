@@ -1,13 +1,15 @@
 //! The interface for applications.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
+use plymesh_proto::Time;
 use plymesh_proto::control::Refusal;
 use plymesh_proto::identity::{NodeId, SecretKey};
 use tokio::time::timeout;
@@ -438,7 +440,11 @@ pub(crate) struct Handle {
 
 impl Handle {
     pub fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        let out = self.endpoint.shared.with(|e, _| e.with(self.id, f));
+        self.with_time(|c, _| f(c))
+    }
+
+    fn with_time<T>(&self, f: impl FnOnce(&mut State, Time) -> T) -> T {
+        let out = self.endpoint.shared.with(|e, now| e.with(self.id, |c| f(c, now)));
         out.expect("connections stay while they are in use")
     }
 }
@@ -456,6 +462,17 @@ pub enum DatagramError {
     /// It has more than [`MAX_DATAGRAM`] bytes.
     TooLarge,
     Connection(ConnectionError),
+}
+
+impl DatagramError {
+    /// With `false` if one was too large.
+    fn of(sent: Result<bool, ConnectionError>) -> Result<(), Self> {
+        match sent {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Self::TooLarge),
+            Err(e) => Err(Self::Connection(e)),
+        }
+    }
 }
 
 impl fmt::Display for DatagramError {
@@ -513,11 +530,21 @@ impl Connection {
     /// Sends a message of at most [`MAX_DATAGRAM`] bytes that may get lost or arrive out of
     /// order. If too many are waiting, the oldest one is dropped.
     pub fn send_datagram(&self, data: &[u8]) -> Result<(), DatagramError> {
-        match self.0.with(|c| c.send_datagram(data)) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(DatagramError::TooLarge),
-            Err(e) => Err(DatagramError::Connection(e)),
-        }
+        DatagramError::of(self.0.with(|c| c.send_datagram(data)))
+    }
+
+    /// Sends datagrams that belong to several flows, for example those of a network that is
+    /// carried through this connection. Each comes with a number that the application chooses
+    /// for its flow. The peer does not learn it.
+    ///
+    /// Flows take turns, and whether one has much to send does not change how others are
+    /// treated. If datagrams wait for too long some are dropped, so that senders like TCP
+    /// slow down before the delay grows. Those that are too large are left out.
+    pub fn send_datagrams(
+        &self,
+        datagrams: impl IntoIterator<Item = (u64, Vec<u8>)>,
+    ) -> Result<(), DatagramError> {
+        DatagramError::of(self.0.with_time(|c, now| c.send_datagrams(datagrams, now)))
     }
 
     /// The class of all datagrams of this connection in the [`Policy`], like
@@ -527,7 +554,21 @@ impl Connection {
     }
 
     pub async fn read_datagram(&self) -> Result<Vec<u8>, ConnectionError> {
-        poll_fn(|cx| match self.0.with(|c| c.recv_datagram(cx.waker())) {
+        self.read(State::recv_datagram).await
+    }
+
+    /// Waits for a datagram, and returns all that have arrived.
+    pub async fn read_datagrams(
+        &self,
+    ) -> Result<impl ExactSizeIterator<Item = Vec<u8>> + Send + use<>, ConnectionError> {
+        self.read(State::recv_datagrams).await.map(VecDeque::into_iter)
+    }
+
+    async fn read<T>(
+        &self,
+        read: fn(&mut State, &Waker) -> Result<T, ReadError>,
+    ) -> Result<T, ConnectionError> {
+        poll_fn(|cx| match self.0.with(|c| read(c, cx.waker())) {
             Ok(d) => Poll::Ready(Ok(d)),
             Err(ReadError::Connection(e)) => Poll::Ready(Err(e)),
             Err(_) => Poll::Pending,

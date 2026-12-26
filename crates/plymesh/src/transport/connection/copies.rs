@@ -12,6 +12,7 @@ use plymesh_proto::{MAX_PACKET, Time};
 
 use super::super::frame::{Frame, put_stream_header};
 use super::super::path::{Content, PacketId};
+use super::datagrams::Sent;
 use super::{Connection, End};
 use crate::policy::Relays;
 
@@ -142,7 +143,7 @@ impl Connection {
         on: PathId,
         of: PacketId,
         content: &[Content],
-        datagrams: Vec<(u32, Vec<u8>)>,
+        datagrams: Vec<Sent>,
         now: Time,
     ) {
         let flow = &mut self.flows[class];
@@ -160,8 +161,8 @@ impl Connection {
                 Content::Datagram | Content::Ack { .. } | Content::Repair(_) => {}
             }
         }
-        for (number, data) in datagrams {
-            if flow.extra.is_enough(self.datagram_load.rate) {
+        for Sent { number, data, rate } in datagrams {
+            if flow.extra.is_enough(rate) {
                 size += data.len();
                 parts.push(Part::Datagram { number, data });
             }

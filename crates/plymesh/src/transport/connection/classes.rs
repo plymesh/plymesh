@@ -1,7 +1,7 @@
 //! Classes of traffic: small amounts come first and are sent twice, large ones are not.
 //!
-//! What a stream is used for is not known, only how much is sent on it. All datagrams of a
-//! connection together are treated like a stream.
+//! What a stream is used for is not known, only how much is sent on it. The datagrams of each
+//! flow are treated like a stream.
 
 use std::time::Duration;
 
@@ -34,15 +34,27 @@ pub(super) struct Load {
     pub rate: f64,
     /// Since when the rate is low.
     low: Option<Time>,
+    /// For how long nothing was sent.
+    quiet: Duration,
 }
 
 impl Load {
-    pub fn new(rules: &Rules) -> Self {
-        Self { class: rules.class_of(None, false), ..Self::default() }
+    /// The name is what the application has chosen, if it has.
+    pub fn new(rules: &Rules, name: Option<Box<str>>) -> Self {
+        Self { class: rules.class_of(name.as_deref(), false), name, ..Self::default() }
+    }
+
+    pub fn is_bulk(&self) -> bool {
+        self.is_bulk
+    }
+
+    /// Whether nothing was sent for some time.
+    pub fn is_over(&self) -> bool {
+        !self.is_bulk && self.quiet >= DELAY
     }
 
     /// Returns whether the class changes.
-    fn choose(&mut self, rules: &Rules) -> bool {
+    pub fn choose(&mut self, rules: &Rules) -> bool {
         let new = rules.class_of(self.name.as_deref(), self.is_bulk);
         std::mem::replace(&mut self.class, new) != new
     }
@@ -60,7 +72,8 @@ impl Load {
     }
 
     /// A period of this length is over.
-    fn on_period(&mut self, waiting: u64, time: Duration, now: Time) {
+    pub fn on_period(&mut self, waiting: u64, time: Duration, now: Time) {
+        self.quiet = if self.bytes == 0 { self.quiet + time } else { Duration::ZERO };
         self.rate = std::mem::take(&mut self.bytes) as f64 / time.as_secs_f64();
         if !self.is_bulk {
             return;
@@ -80,22 +93,23 @@ impl Load {
 impl Connection {
     /// Chooses the class of a stream, or of all datagrams, instead of finding out what it is.
     pub fn set_class(&mut self, id: Option<u64>, name: &str) {
-        let load = match id {
-            Some(id) => self.streams.get_mut(&id).map(|s| &mut s.load),
-            None => Some(&mut self.datagram_load),
-        };
-        if let Some(load) = load {
-            load.name = Some(name.into());
-            self.classify(id);
+        if let Some(id) = id {
+            if let Some(s) = self.streams.get_mut(&id) {
+                s.load.name = Some(name.into());
+                self.classify(id);
+            }
+            return;
         }
+        self.datagram_class = Some(name.into());
+        for q in self.datagrams.values_mut() {
+            q.load.name = Some(name.into());
+        }
+        let flows: Vec<_> = self.datagrams.keys().copied().collect();
+        flows.into_iter().for_each(|id| self.classify_datagrams(id));
     }
 
     /// Moves a stream to another class if necessary.
-    pub(super) fn classify(&mut self, id: Option<u64>) {
-        let Some(id) = id else {
-            self.datagram_load.choose(&self.selection.rules);
-            return;
-        };
+    pub(super) fn classify(&mut self, id: u64) {
         let Some(s) = self.streams.get_mut(&id) else { return };
         let old = s.load.class;
         if s.load.choose(&self.selection.rules) {
@@ -110,7 +124,9 @@ impl Connection {
     /// The policy is another one.
     pub(super) fn classify_all(&mut self) {
         let rules = &self.selection.rules;
-        self.datagram_load.choose(rules);
+        for q in self.datagrams.values_mut() {
+            q.load.choose(rules);
+        }
         for s in self.streams.values_mut() {
             s.load.choose(rules);
         }
@@ -119,9 +135,7 @@ impl Connection {
 
     /// Measures how much is sent, and finds out which streams have become large or small.
     pub(super) fn measure_loads(&mut self, time: Duration, now: Time) {
-        let waiting = self.datagrams_out.iter().map(|d| d.len() as u64).sum();
-        self.datagram_load.on_period(waiting, time, now);
-        self.classify(None);
+        self.measure_datagrams(time, now);
         let mut changed = Vec::new();
         for (id, s) in &mut self.streams {
             let was_bulk = s.load.is_bulk;
@@ -130,12 +144,7 @@ impl Connection {
                 changed.push(*id);
             }
         }
-        changed.into_iter().for_each(|id| self.classify(Some(id)));
-    }
-
-    /// Whether the class has datagrams to send.
-    pub(super) fn has_datagrams(&self, class: usize) -> bool {
-        self.datagram_load.class == class && !self.datagrams_out.is_empty()
+        changed.into_iter().for_each(|id| self.classify(id));
     }
 
     /// Whether the class has something to send, unless the peer does not allow it.

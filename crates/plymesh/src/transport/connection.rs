@@ -16,7 +16,7 @@ use super::buffer::{RecvBuffer, SendBuffer};
 use super::congestion::Congestion;
 use super::datagrams::Seen;
 use super::frame::{
-    self, Ack, Frame, MAX_NUMBER, Violation, number_len, put_ack, put_number, put_stream_header,
+    self, Ack, Frame, MAX_NUMBER, Violation, put_ack, put_number, put_stream_header,
     stream_overhead,
 };
 use super::path::{Answer, Content, Control, Outcome, Path, Receiving};
@@ -25,6 +25,7 @@ use crate::nics::Nics;
 use crate::policy::Rules;
 use classes::Load;
 use coding::{CodeHash, Coding, MAX_PEER_CODES};
+use datagrams::{FlowId, Queue, Sent};
 use paths::{Punching, Role, TcpTarget, Turn};
 use traffic::{Carriers, Flow, Selection};
 use trials::Trial;
@@ -32,6 +33,7 @@ use trials::Trial;
 mod classes;
 mod coding;
 mod copies;
+mod datagrams;
 mod paths;
 mod traffic;
 mod trials;
@@ -48,8 +50,6 @@ const NUMBERED_OVERHEAD: usize = 7;
 
 /// Paths of the peer whose packets are acknowledged at the same time.
 const MAX_PEER_PATHS: usize = 64;
-/// Datagrams that wait for being sent, or for being read. The oldest are dropped.
-const MAX_WAITING_DATAGRAMS: usize = 1024;
 /// Do not add a frame with less data than this to a packet that has others.
 const MIN_FRAGMENT: usize = 32;
 
@@ -418,14 +418,18 @@ pub struct Connection {
     buffered: usize,
 
     controls: BTreeSet<Control>,
-    datagrams_out: VecDeque<Vec<u8>>,
-    datagram_load: Load,
+    /// Those that wait for being sent.
+    datagrams: BTreeMap<FlowId, Queue>,
+    /// How many of them belong to a flow.
+    waiting_in_flows: usize,
+    /// The class the application has chosen for them.
+    datagram_class: Option<Box<str>>,
     datagrams_in: VecDeque<Vec<u8>>,
     datagrams_seen: Seen,
     /// Those in the packet that is being built, if they might be sent again.
-    copied: Vec<(u32, Vec<u8>)>,
-    /// Number of the next one, if the peer understands numbers.
-    next_datagram: Option<u32>,
+    copied: Vec<Sent>,
+    /// Of the next one, if the peer understands numbers.
+    next_number: Option<u32>,
     coding: Coding,
 
     last_received: Time,
@@ -477,7 +481,6 @@ impl Connection {
             chosen_at: now,
             trial: None,
             flows: rules.classes.iter().map(|_| Flow::new(now)).collect(),
-            datagram_load: Load::new(&rules),
             selection: Selection::new(rules, now),
             is_lost: false,
             relay_only: false,
@@ -500,11 +503,13 @@ impl Connection {
             buffered: 0,
             // To know how fast the path is when others are found.
             controls: BTreeSet::from([Control::Ping]),
-            datagrams_out: VecDeque::new(),
+            datagrams: BTreeMap::new(),
+            waiting_in_flows: 0,
+            datagram_class: None,
             datagrams_in: VecDeque::new(),
             datagrams_seen: Seen::default(),
             copied: Vec::new(),
-            next_datagram: (params.features & NUMBERED != 0).then_some(0),
+            next_number: (params.features & NUMBERED != 0).then_some(0),
             coding: Coding::new(codes, &params.codes),
             last_received: now,
             last_activity: now,
@@ -619,10 +624,12 @@ impl Connection {
             wake(&mut s.recv.waker);
         }
         // The other end of the buffers is gone.
-        self.datagrams_out.clear();
+        self.datagrams.clear();
+        self.waiting_in_flows = 0;
         self.answers.clear();
         for f in &mut self.flows {
             f.ready.clear();
+            f.datagrams.clear();
             f.copies.clear();
         }
         self.coding.forget_waiting();
@@ -686,7 +693,7 @@ impl Connection {
             finished: false,
             waker: None,
         };
-        let load = Load::new(&self.selection.rules);
+        let load = Load::new(&self.selection.rules, None);
         self.streams.insert(id, Stream { send, recv, queued: false, load });
     }
 
@@ -726,7 +733,7 @@ impl Connection {
         let is_large = s.load.on_waiting(s.send.buffer.unsent(u64::MAX));
         self.buffered += n;
         if is_large {
-            self.classify(Some(id));
+            self.classify(id);
         }
         self.queue(id);
         Ok(n)
@@ -877,31 +884,6 @@ impl Connection {
         }
     }
 
-    // Datagrams
-
-    /// Queues a datagram, which may get lost. If too many are waiting, the oldest is
-    /// dropped. Returns `false` if it is too large.
-    pub fn send_datagram(&mut self, data: &[u8]) -> Result<bool, ConnectionError> {
-        self.error.map_or(Ok(()), Err)?;
-        if data.len() > MAX_DATAGRAM {
-            return Ok(false);
-        }
-        if self.datagrams_out.len() == MAX_WAITING_DATAGRAMS {
-            self.datagrams_out.pop_front();
-        }
-        self.datagrams_out.push_back(data.to_vec());
-        Ok(true)
-    }
-
-    pub fn recv_datagram(&mut self, waker: &Waker) -> Result<Vec<u8>, ReadError> {
-        if let Some(d) = self.datagrams_in.pop_front() {
-            return Ok(d);
-        }
-        self.error.map_or(Ok(()), |e| Err(ReadError::Connection(e)))?;
-        self.reading_datagrams.add(waker);
-        Err(ReadError::Blocked)
-    }
-
     // Receiving
 
     /// Processes a packet for this session. Returns a signal for the
@@ -1044,15 +1026,6 @@ impl Connection {
             }
             _ => Err(Violation("a unit contains only data")),
         }
-    }
-
-    fn on_datagram(&mut self, data: &[u8], now: Time) {
-        self.last_data = now;
-        if self.datagrams_in.len() == MAX_WAITING_DATAGRAMS {
-            self.datagrams_in.pop_front();
-        }
-        self.datagrams_in.push_back(data.to_vec());
-        self.reading_datagrams.wake();
     }
 
     /// Finds a stream, opening it if the peer just did. Returns `None` for streams
@@ -1538,12 +1511,22 @@ impl Connection {
             if let Some(class) = class.filter(|_| protects && has_data) {
                 self.start_unit(class, &mut out);
             }
-            if has_data && matches!(role, Role::Lead | Role::Data) {
-                self.put_datagrams(class, &mut out, &mut content);
-            }
             if let Some(class) = class.filter(|_| has_data || role == Role::Probe) {
                 let only_new = role == Role::Help { only_new: true };
-                self.put_streams(class, only_new, &mut out, &mut content);
+                let has_datagrams = has_data && matches!(role, Role::Lead | Role::Data);
+                // They take turns if there is much of both.
+                let streams_first = has_datagrams && self.flows[class].streams_next;
+                if streams_first {
+                    self.put_streams(class, only_new, &mut out, &mut content);
+                }
+                if has_datagrams {
+                    self.put_datagrams(class, &mut out, &mut content, now);
+                    let flow = &mut self.flows[class];
+                    flow.streams_next = !streams_first && !flow.datagrams.is_empty();
+                }
+                if !streams_first {
+                    self.put_streams(class, only_new, &mut out, &mut content);
+                }
             }
             self.cancel_empty_unit(before, &mut out);
             if content.len() == acks {
@@ -1667,39 +1650,6 @@ impl Connection {
         }
     }
 
-    fn put_datagrams(
-        &mut self,
-        class: Option<usize>,
-        out: &mut Vec<u8>,
-        content: &mut Vec<Content>,
-    ) {
-        let Some(class) = class.filter(|c| self.has_datagrams(*c)) else { return };
-        let twice = self.sends_twice(class);
-        let end = self.end_of_packet();
-        let mut is_large = false;
-        while let Some(d) = self.datagrams_out.front()
-            && out.len() + 5 + number_len(d.len() as u64) + d.len() <= end
-        {
-            self.flows[class].bytes += d.len() as u64;
-            is_large |= self.datagram_load.count(d.len() as u64);
-            match &mut self.next_datagram {
-                Some(number) => {
-                    Frame::Numbered { number: *number, data: d }.encode(out);
-                    if twice {
-                        self.copied.push((*number, d.clone()));
-                    }
-                    *number = number.wrapping_add(1);
-                }
-                None => Frame::Datagram(d).encode(out),
-            }
-            self.datagrams_out.pop_front();
-            content.push(Content::Datagram);
-        }
-        if is_large {
-            self.classify(None);
-        }
-    }
-
     fn put_streams(
         &mut self,
         class: usize,
@@ -1769,7 +1719,7 @@ impl Connection {
             }
             content.push(Content::Stream { id, range, fin });
         }
-        large.into_iter().for_each(|id| self.classify(Some(id)));
+        large.into_iter().for_each(|id| self.classify(id));
     }
 
     /// When to call [`poll`](Self::poll) next.

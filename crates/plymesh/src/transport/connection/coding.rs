@@ -285,11 +285,11 @@ impl Connection {
 
     /// Whether to protect the data that is sent next on a path.
     pub(super) fn protects(&self, class: usize, i: usize, role: Role, carriers: &Carriers) -> bool {
-        let is_small = |d: &Vec<u8>| d.len() + NUMBERED_OVERHEAD <= MAX_UNIT;
-        let first = self.datagrams_out.front().filter(|_| self.has_datagrams(class));
+        let is_small = |size: usize| size + NUMBERED_OVERHEAD <= MAX_UNIT;
+        let first = self.next_datagram(class);
         let stream = self.flows[class].ready.front().and_then(|id| self.streams.get(id));
         let rate = match first {
-            Some(_) => self.datagram_load.rate,
+            Some((_, rate)) => rate,
             None => stream.map_or(0.0, |s| s.load.rate),
         };
         self.coding.code.is_some()
@@ -297,7 +297,7 @@ impl Connection {
             && class < MAX_CHANNELS.into()
             && matches!(role, Role::Lead | Role::Data)
             && (carriers.paths.len() > 1 || self.paths[i].is_lossy())
-            && first.is_none_or(is_small)
+            && first.is_none_or(|(size, _)| is_small(size))
             && self.flows[class].extra.is_enough(rate)
     }
 

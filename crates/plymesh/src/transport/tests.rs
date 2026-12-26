@@ -24,6 +24,7 @@ use plymesh_proto::control::{Candidate, Candidates, Transport};
 
 mod coding;
 mod duplicate;
+mod flows;
 mod multipath;
 mod policy;
 mod shared;

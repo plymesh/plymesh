@@ -558,7 +558,8 @@ impl Keeper {
 /// Sends a datagram to a channel of the other side. Does nothing if it is too large.
 pub fn send_datagram(link: &Link, channel: u32, data: &[u8]) -> io::Result<()> {
     let all = [&channel.to_be_bytes(), data].concat();
-    match link.connection.send_datagram(&all) {
+    // Channels must not wait for each other.
+    match link.connection.send_datagrams([(channel.into(), all)]) {
         Ok(()) | Err(plymesh::DatagramError::TooLarge) => Ok(()),
         Err(e) => Err(io::Error::new(io::ErrorKind::ConnectionAborted, e)),
     }
