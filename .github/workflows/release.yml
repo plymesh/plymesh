@@ -138,6 +138,6 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "the tag does not fit to version $version"; exit 1; }
           cd files
-          sha256sum * > SHA256SUMS
+          sha256sum -- * > SHA256SUMS
           case "$version" in *-*) set -- --prerelease ;; esac
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" "$@" *
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" "$@" ./*
