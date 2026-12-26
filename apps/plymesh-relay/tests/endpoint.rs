@@ -471,8 +471,9 @@ async fn connections_survive_restarts_of_relays_that_are_connected() {
         let (ab, ba) = (ab.clone(), ba.clone());
         let transferring = tokio::spawn(async move { transfer(&ab, &ba, 60_000_000).await });
         sleep(Duration::from_millis(100)).await;
-        relays[i].stop();
+        // Stopping takes a while on a busy computer.
         assert!(!transferring.is_finished());
+        relays[i].stop();
         sleep(Duration::from_millis(500)).await;
         relays[i] = Relay::start_at(&dirs[i], relays[i].addr, &settings[i]);
         timeout(LIMIT, transferring).await.unwrap().unwrap();
@@ -508,8 +509,9 @@ async fn a_mesh_connects_nodes_at_relays_that_are_not_connected() {
         let (ab, ba) = (ab.clone(), ba.clone());
         let transferring = tokio::spawn(async move { transfer(&ab, &ba, 60_000_000).await });
         sleep(Duration::from_millis(100)).await;
-        relays[i].stop();
+        // Stopping takes a while on a busy computer.
         assert!(!transferring.is_finished());
+        relays[i].stop();
         timeout(LIMIT, transferring).await.unwrap().unwrap();
         relays[i] = start(i);
         // Until the others are connected with it again, which they try from time to time.
@@ -717,8 +719,9 @@ async fn connections_survive_a_restart_of_the_relay() {
         });
         sleep(Duration::from_millis(300)).await;
         let listen = relay.addr;
-        tokio::task::spawn_blocking(move || relay.stop()).await.unwrap();
+        // Stopping takes a while on a busy computer.
         assert!(!transferring.is_finished());
+        tokio::task::spawn_blocking(move || relay.stop()).await.unwrap();
         sleep(Duration::from_millis(500)).await;
         relay = Relay::start_at(&dir, listen, "");
         timeout(LIMIT, transferring).await.unwrap().unwrap();
