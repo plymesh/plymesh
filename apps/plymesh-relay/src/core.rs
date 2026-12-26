@@ -115,16 +115,24 @@ pub struct Settings {
     pub controller: Option<ControllerSettings>,
 }
 
+/// Why two relays cannot be told apart.
+fn too_similar(a: &NodeId, b: &NodeId) -> &'static str {
+    match a == b {
+        true => "they have the same ID",
+        false => "by chance, their IDs begin in the same way. One needs a new key",
+    }
+}
+
 impl Settings {
     /// Finds mistakes that depend on the ID of the relay.
     pub fn check(&self, own: &NodeId) -> Result<(), String> {
-        let mut known = HashMap::from([(RelayTag::from(own), "this relay")]);
+        let mut known = HashMap::from([(RelayTag::from(own), ("this relay", *own))]);
         for p in &self.peers {
             if p.node == *own {
                 return Err(format!("the peer {:?} has the ID of this relay itself", p.name));
             }
-            if let Some(other) = known.insert((&p.node).into(), &p.name) {
-                let text = "by chance, their IDs begin in the same way. One needs a new key";
+            if let Some((other, node)) = known.insert((&p.node).into(), (&p.name, p.node)) {
+                let text = too_similar(&node, &p.node);
                 return Err(format!("cannot tell {:?} from {other:?}: {text}", p.name));
             }
         }
@@ -140,9 +148,9 @@ impl Settings {
             (mesh, Some(c)) => {
                 let mut tags = HashMap::new();
                 for r in &c.relays {
-                    if let Some(other) = tags.insert(RelayTag::from(&r.node), &r.name) {
-                        let text =
-                            "by chance, their IDs begin in the same way. One needs a new key";
+                    let old = tags.insert(RelayTag::from(&r.node), (&r.name, r.node));
+                    if let Some((other, node)) = old {
+                        let text = too_similar(&node, &r.node);
                         return Err(format!("cannot tell {:?} from {other:?}: {text}", r.name));
                     }
                 }

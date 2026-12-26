@@ -15,7 +15,7 @@ use plymesh_proto::listener::Limits;
 use plymesh_proto::membership::{NetworkKey, RevocationList};
 use plymesh_proto::peering::Message;
 use plymesh_proto::session::{Event, PathId, Session, destination};
-use plymesh_proto::{Forwarded, MAX_DATAGRAM, MAX_PACKET, RelayAddress, Relayed, Time};
+use plymesh_proto::{Forwarded, MAX_DATAGRAM, MAX_PACKET, RelayAddress, RelayTag, Relayed, Time};
 use plymesh_relay::core::{
     Core, Group, GroupLimits, PeerSettings, Settings, Target, Task, hash_token,
 };
@@ -108,8 +108,18 @@ pub fn group(network: &NetworkKey) -> Group {
 impl World {
     pub fn new(count: usize, networks: &[&NetworkKey]) -> Self {
         let now = 1000 * SECOND;
+        let mut tags = HashSet::new();
+        let mut new_key = || {
+            loop {
+                let key = key();
+                // With so many tests, some IDs do begin in the same way.
+                if tags.insert(RelayTag::from(&key.node_id())) {
+                    return key;
+                }
+            }
+        };
         let relays = (0..count).map(|_| {
-            let (key, settings) = (key(), settings(networks));
+            let (key, settings) = (new_key(), settings(networks));
             let core = Core::new(key.clone(), settings.clone(), Limits::default(), now).unwrap();
             RelayHost {
                 key,

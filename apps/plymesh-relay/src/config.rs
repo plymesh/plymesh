@@ -805,6 +805,12 @@ mod tests {
         let both = |mesh: &Settings| Settings { controller: s.controller.clone(), ..mesh.clone() };
         let stranger = NetworkKey::generate().map(|_| SecretKey::generate().unwrap().node_id());
         let stranger = stranger.unwrap();
+        // Copied, but only the name was changed.
+        let (mut twice, mut similar) = (s.clone(), s.clone());
+        twice.controller.as_mut().unwrap().relays[1].node = ids[0];
+        let mut id = *ids[0].as_bytes();
+        id[31] ^= 1;
+        similar.controller.as_mut().unwrap().relays[1].node = NodeId::from_bytes(id);
         for (settings, id, problem) in [
             (&s, stranger, ""),
             (&member, b, ""),
@@ -814,6 +820,8 @@ mod tests {
             (&own, a, "needs a controller"),
             (&both(&member), b, "although this relay is one itself"),
             (&both(&own), stranger, "does not list this relay"),
+            (&twice, stranger, "they have the same ID"),
+            (&similar, stranger, "begin in the same way"),
         ] {
             let result = settings.check(&id).err().unwrap_or_default();
             assert!(
