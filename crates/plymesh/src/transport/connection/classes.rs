@@ -9,6 +9,7 @@ use plymesh_proto::Time;
 
 use super::Connection;
 use crate::policy::Rules;
+use crate::transport::path::Path;
 
 /// More than this waiting for being sent is a large amount, however slow the path is.
 const WAITING: u64 = 64 * 1024;
@@ -97,9 +98,12 @@ impl Connection {
         };
         let Some(s) = self.streams.get_mut(&id) else { return };
         let old = s.load.class;
-        if s.load.choose(&self.selection.rules) && s.queued {
-            self.flows[old].ready.retain(|r| *r != id);
-            self.flows[s.load.class].ready.push_back(id);
+        if s.load.choose(&self.selection.rules) {
+            if s.queued {
+                self.flows[old].ready.retain(|r| *r != id);
+                self.flows[s.load.class].ready.push_back(id);
+            }
+            self.paths.iter_mut().for_each(Path::on_classes_changed);
         }
     }
 
@@ -110,6 +114,7 @@ impl Connection {
         for s in self.streams.values_mut() {
             s.load.choose(rules);
         }
+        self.paths.iter_mut().for_each(Path::on_classes_changed);
     }
 
     /// Measures how much is sent, and finds out which streams have become large or small.

@@ -17,7 +17,7 @@ pub fn parsers(data: &[u8]) {
         assert_eq!(p.encode(), data);
     }
     if let Ok((h, head, _)) = DataHeader::decode(data) {
-        assert_eq!(h.encode(), head);
+        assert_eq!(h.encode(0), head);
     }
     if let Ok(r) = Reset::decode(data) {
         assert_eq!(r.encode(), data);

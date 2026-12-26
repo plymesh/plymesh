@@ -10,36 +10,93 @@ use super::ranges::RangeSet;
 /// fits the window.
 const MAX_GAPS: usize = 8192;
 
-fn copy_out(data: &VecDeque<u8>, at: usize, out: &mut [u8]) {
-    let (a, b) = data.as_slices();
-    let from_a = a.get(at..).unwrap_or_default();
-    let n = from_a.len().min(out.len());
-    out[..n].copy_from_slice(&from_a[..n]);
-    let rest = &mut out[n..];
-    if !rest.is_empty() {
-        let at = (at + n) - a.len();
-        rest.copy_from_slice(&b[at..at + rest.len()]);
-    }
+/// Size of the pieces in which data is stored.
+const CHUNK: usize = 16 * 1024;
+
+/// A queue of bytes that never moves them, however much it holds, and that does not keep
+/// memory it no longer needs.
+#[derive(Debug, Default)]
+struct Bytes {
+    /// All but the last one have the full size.
+    chunks: VecDeque<Vec<u8>>,
+    /// What was already removed from the first one.
+    skipped: usize,
+    len: usize,
 }
 
-fn copy_in(data: &mut VecDeque<u8>, at: usize, input: &[u8]) {
-    let (a, b) = data.as_mut_slices();
-    let split = a.len();
-    let n = split.saturating_sub(at).min(input.len());
-    if n > 0 {
-        a[at..at + n].copy_from_slice(&input[..n]);
+impl Bytes {
+    fn len(&self) -> usize {
+        self.len
     }
-    let rest = &input[n..];
-    if !rest.is_empty() {
-        let at = at + n - split;
-        b[at..at + rest.len()].copy_from_slice(rest);
+
+    /// Where the next bytes go, at most this many.
+    fn grow(&mut self, wanted: usize) -> (&mut Vec<u8>, usize) {
+        if self.chunks.back().is_none_or(|c| c.len() == CHUNK) {
+            self.chunks.push_back(Vec::new());
+        }
+        let last = self.chunks.len() - 1;
+        let chunk = &mut self.chunks[last];
+        let n = wanted.min(CHUNK - chunk.len());
+        self.len += n;
+        (chunk, n)
+    }
+
+    fn push(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let (chunk, n) = self.grow(data.len());
+            chunk.extend_from_slice(&data[..n]);
+            data = &data[n..];
+        }
+    }
+
+    fn push_zeros(&mut self, mut count: usize) {
+        while count > 0 {
+            let (chunk, n) = self.grow(count);
+            chunk.resize(chunk.len() + n, 0);
+            count -= n;
+        }
+    }
+
+    /// Calls `f` with each piece of a range.
+    fn read(&self, at: usize, mut len: usize, mut f: impl FnMut(&[u8])) {
+        let at = at + self.skipped;
+        let (mut i, mut from) = (at / CHUNK, at % CHUNK);
+        while len > 0 {
+            let n = len.min(CHUNK - from);
+            f(&self.chunks[i][from..from + n]);
+            (i, from, len) = (i + 1, 0, len - n);
+        }
+    }
+
+    /// Writes to a place that exists.
+    fn replace(&mut self, at: usize, mut data: &[u8]) {
+        let at = at + self.skipped;
+        let (mut i, mut from) = (at / CHUNK, at % CHUNK);
+        while !data.is_empty() {
+            let n = data.len().min(CHUNK - from);
+            self.chunks[i][from..from + n].copy_from_slice(&data[..n]);
+            (i, from, data) = (i + 1, 0, &data[n..]);
+        }
+    }
+
+    /// Removes bytes from the beginning.
+    fn skip(&mut self, count: usize) {
+        self.len -= count;
+        self.skipped += count;
+        if self.len == 0 {
+            *self = Self::default();
+        }
+        while self.skipped >= CHUNK {
+            self.chunks.pop_front();
+            self.skipped -= CHUNK;
+        }
     }
 }
 
 /// Data until the peer has acknowledged it.
 #[derive(Debug, Default)]
 pub struct SendBuffer {
-    data: VecDeque<u8>,
+    data: Bytes,
     /// Offset of the first byte in `data`.
     start: u64,
     /// Acknowledged beyond `start`.
@@ -66,7 +123,7 @@ impl SendBuffer {
     }
 
     pub fn write(&mut self, data: &[u8]) {
-        self.data.extend(data);
+        self.data.push(data);
     }
 
     /// Where [`next`](Self::next) would start, if there is anything below `limit`.
@@ -116,9 +173,8 @@ impl SendBuffer {
 
     /// Appends data returned by [`next`](Self::next) to a packet.
     pub fn copy(&self, r: Range<u64>, out: &mut Vec<u8>) {
-        let old = out.len();
-        out.resize(old + (r.end - r.start) as usize, 0);
-        copy_out(&self.data, (r.start - self.start) as usize, &mut out[old..]);
+        let (at, len) = (r.start - self.start, r.end - r.start);
+        self.data.read(at as usize, len as usize, |piece| out.extend_from_slice(piece));
     }
 
     /// The part of a range that the peer may not have. It may have something in the middle.
@@ -142,11 +198,8 @@ impl SendBuffer {
         let Some(first) = self.acked.first().filter(|f| f.start <= self.start) else { return 0 };
         self.acked.pop_first();
         let freed = (first.end - self.start) as usize;
-        self.data.drain(..freed);
+        self.data.skip(freed);
         self.start = first.end;
-        if self.data.capacity() > 4 * self.data.len() + 65_536 {
-            self.data.shrink_to(2 * self.data.len());
-        }
         freed
     }
 
@@ -172,7 +225,7 @@ impl SendBuffer {
 #[derive(Debug, Default)]
 pub struct RecvBuffer {
     /// From `start` to `highest`, with undefined content where nothing arrived.
-    data: VecDeque<u8>,
+    data: Bytes,
     /// Everything below was read by the application.
     start: u64,
     received: RangeSet,
@@ -224,11 +277,11 @@ impl RecvBuffer {
         let skip = self.start.saturating_sub(offset);
         let (offset, data) = (offset + skip, &data[skip as usize..]);
         let at = (offset - self.start) as usize;
-        if self.data.len() < at + data.len() {
-            self.data.resize(at + data.len(), 0);
-        }
         // Different data for the same place would only hurt the peer's own stream.
-        copy_in(&mut self.data, at, data);
+        self.data.push_zeros(at.saturating_sub(self.data.len()));
+        let (old, new) = data.split_at(data.len().min(self.data.len() - at));
+        self.data.replace(at, old);
+        self.data.push(new);
         self.received.insert(offset..end);
         if self.received.len() > MAX_GAPS {
             return Err(Violation("too many gaps"));
@@ -261,13 +314,15 @@ impl RecvBuffer {
     pub fn read(&mut self, out: &mut [u8]) -> usize {
         let n = self.available().min(out.len());
         if n > 0 {
-            copy_out(&self.data, 0, &mut out[..n]);
-            self.data.drain(..n);
+            let mut rest = &mut *out;
+            self.data.read(0, n, |piece| {
+                let (now, later) = std::mem::take(&mut rest).split_at_mut(piece.len());
+                now.copy_from_slice(piece);
+                rest = later;
+            });
+            self.data.skip(n);
             self.received.remove(self.start..self.start + n as u64);
             self.start += n as u64;
-            if self.data.capacity() > 4 * self.data.len() + 65_536 {
-                self.data.shrink_to(2 * self.data.len());
-            }
         }
         n
     }
@@ -277,7 +332,7 @@ impl RecvBuffer {
     pub fn discard(&mut self) -> u64 {
         let freed = self.highest - self.start;
         self.start = self.highest;
-        self.data = VecDeque::new();
+        self.data = Bytes::default();
         self.received = RangeSet::default();
         freed
     }
@@ -290,6 +345,46 @@ mod tests {
     fn below(seed: &mut u64, n: u64) -> u64 {
         *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         (*seed >> 33) % n
+    }
+
+    #[test]
+    fn bytes_are_stored_in_pieces() {
+        for seed in 1..20 {
+            let rng = &mut (seed * 7919);
+            let (mut bytes, mut expected) = (Bytes::default(), Vec::new());
+            for _ in 0..200 {
+                let data: Vec<u8> = (0..below(rng, 40_000)).map(|i| (i % 251) as u8).collect();
+                match below(rng, 4) {
+                    0 => {
+                        let zeros = below(rng, 20_000) as usize;
+                        bytes.push_zeros(zeros);
+                        expected.resize(expected.len() + zeros, 0);
+                    }
+                    1 if data.len() <= expected.len() => {
+                        let at = below(rng, (expected.len() - data.len()) as u64 + 1) as usize;
+                        bytes.replace(at, &data);
+                        expected[at..at + data.len()].copy_from_slice(&data);
+                    }
+                    2 => {
+                        let n = below(rng, expected.len() as u64 + 1) as usize;
+                        bytes.skip(n);
+                        expected.drain(..n);
+                    }
+                    _ => {
+                        bytes.push(&data);
+                        expected.extend(&data);
+                    }
+                }
+                assert_eq!(bytes.len(), expected.len());
+                assert!(bytes.chunks.len() <= expected.len() / CHUNK + 2, "keeps memory");
+                let from = below(rng, expected.len() as u64 + 1) as usize;
+                let mut out = Vec::new();
+                bytes.read(from, expected.len() - from, |piece| out.extend_from_slice(piece));
+                assert!(out == expected[from..]);
+            }
+            bytes.skip(expected.len());
+            assert!(bytes.chunks.is_empty(), "keeps memory");
+        }
     }
 
     #[test]

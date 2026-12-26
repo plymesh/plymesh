@@ -3,7 +3,7 @@
 //! The main path of a connection is always the best one that works. Control frames use it even
 //! if the policy sends all data elsewhere.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -119,10 +119,6 @@ impl Selection {
     pub fn new(rules: Arc<Rules>, now: Time) -> Self {
         Self { rules, known: RefCell::default(), period: now }
     }
-
-    pub fn forget_lines(&mut self) {
-        self.known.get_mut().clear();
-    }
 }
 
 impl Flow {
@@ -189,6 +185,7 @@ impl Connection {
     pub fn set_policy(&mut self, rules: Arc<Rules>, now: Time) {
         let old = std::mem::replace(&mut self.selection, Selection::new(rules, now));
         self.selection.period = old.period;
+        self.forget_lines();
         self.classify_all();
         let rules = self.selection.rules.clone();
         let mut flows: Vec<_> = rules.classes.iter().map(|_| Flow::new(now)).collect();
@@ -224,7 +221,22 @@ impl Connection {
         self.selection.rules.seeks_exit
     }
 
-    pub(super) fn lines_of(&self, remote: &Remote) -> LineSet {
+    /// Must be called when paths may belong to other lines now.
+    pub(super) fn forget_lines(&mut self) {
+        self.selection.known.get_mut().clear();
+        self.paths.iter_mut().for_each(|p| p.lines = Cell::default());
+    }
+
+    /// The lines of a path. This is needed several times for each packet.
+    fn lines(&self, p: &Path) -> LineSet {
+        p.lines.get().unwrap_or_else(|| {
+            let lines = self.lines_of(&p.remote);
+            p.lines.set(Some(lines));
+            lines
+        })
+    }
+
+    fn lines_of(&self, remote: &Remote) -> LineSet {
         let mut known = self.selection.known.borrow_mut();
         if let Some(lines) = known.get(remote) {
             return *lines;
@@ -244,7 +256,7 @@ impl Connection {
             return false;
         }
         let lines = self.lines_of(remote);
-        let has = |p: &Path| if p.usable { self.lines_of(&p.remote) } else { 0 };
+        let has = |p: &Path| if p.usable { self.lines(p) } else { 0 };
         lines & self.selection.rules.denied == 0
             && lines & sought & !self.paths.iter().fold(0, |all, p| all | has(p)) != 0
     }
@@ -256,7 +268,7 @@ impl Connection {
 
     /// Whether data of a class may be sent there to find out if it works.
     pub(super) fn may_carry(&self, class: usize, p: &Path) -> bool {
-        let lines = self.lines_of(&p.remote);
+        let lines = self.lines(p);
         let rule = self.rule(class);
         lines & self.selection.rules.denied == 0
             && (!rule.waits || rule.lines.iter().any(|l| lines >> l & 1 == 1))
@@ -266,30 +278,35 @@ impl Connection {
     pub(super) fn carriers(&self, class: usize, lead: usize, now: Time) -> Carriers {
         let rules = &self.selection.rules;
         let rule = self.rule(class);
-        let lines: Vec<_> = self.paths.iter().map(|p| self.lines_of(&p.remote)).collect();
+        let lines = |i: usize| self.lines(&self.paths[i]);
         let is_usable = |i: usize| i == lead || self.is_fresh(&self.paths[i], now);
-        let is_allowed = |i: usize| is_usable(i) && lines[i] & rules.denied == 0;
+        let is_allowed = |i: usize| is_usable(i) && lines(i) & rules.denied == 0;
         let all = || (0..self.paths.len()).filter(|i| is_allowed(*i));
         let works = |i: &usize| !self.paths[*i].is_probing();
         let rank = |i: usize| rank(&self.paths[i].remote);
 
         let twice = rule.mode.needs_two();
-        let mut found: Vec<(usize, bool)> = Vec::new();
+        let mut found: Vec<(usize, bool)> = Vec::with_capacity(self.paths.len());
         for (n, line) in rule.lines.iter().enumerate() {
-            let is_new = |i: &usize| {
-                lines[*i] >> line & 1 == 1 && works(i) && !found.iter().any(|(f, _)| f == i)
-            };
-            let mut new: Vec<_> = all().filter(is_new).collect();
-            // TCP is for networks without UDP.
-            if new.iter().any(|i| rank(*i) == 0) {
-                new.retain(|i| rank(*i) != 1);
+            let before = found.len();
+            for i in all().filter(|i| lines(*i) >> line & 1 == 1 && works(i)) {
+                if !found.iter().any(|(f, _)| *f == i) {
+                    found.push((i, n > 0 && rule.mode == Mode::Overflow));
+                }
             }
-            found.extend(new.into_iter().map(|i| (i, n > 0 && rule.mode == Mode::Overflow)));
+            // TCP is for networks without UDP.
+            if found[before..].iter().any(|(i, _)| rank(*i) == 0) {
+                let mut n = 0;
+                found.retain(|(i, _)| {
+                    n += 1;
+                    n <= before || rank(*i) != 1
+                });
+            }
         }
         if twice && found.len() == 1 {
             // It costs nothing to go on until it is certain that a path has failed.
             let listed = rule.lines.iter().fold(0, |all: LineSet, l| all | 1 << l);
-            let may_work = |i: &usize| lines[*i] & listed != 0 && !self.paths[*i].is_suspicious();
+            let may_work = |i: &usize| lines(*i) & listed != 0 && !self.paths[*i].is_suspicious();
             found.extend(all().filter(|i| !works(i)).filter(may_work).map(|i| (i, false)));
         }
         let mut out = Carriers { paths: found, is_fallback: false, twice };
@@ -353,7 +370,7 @@ impl Connection {
     fn keep_two(&self, rule: &Rule, paths: &mut Vec<(usize, bool)>) {
         let Some((first, _)) = paths.first().copied() else { return };
         let listed = rule.lines.iter().fold(0, |all: LineSet, l| all | 1 << l);
-        let lines = |i: usize| self.lines_of(&self.paths[i].remote) & listed;
+        let lines = |i: usize| self.lines(&self.paths[i]) & listed;
         let ip = |i: usize| self.paths[i].remote.addr().map(|a| a.ip());
         let family = |i: usize| ip(i).map(|ip| ip.is_ipv4());
         let common = |i: usize| {
@@ -449,8 +466,8 @@ impl Connection {
     /// When the policy allows the next packet with data on a path, if there is a limit.
     pub(super) fn allowed_at(&mut self, i: usize, now: Time) -> Option<Time> {
         if self.paths[i].slot.is_none() {
-            let to = &self.paths[i].remote;
-            let slot = self.selection.rules.reserve((to, self.lines_of(to)), RESERVED, now);
+            let p = &self.paths[i];
+            let slot = self.selection.rules.reserve((&p.remote, self.lines(p)), RESERVED, now);
             self.paths[i].slot = slot;
         }
         self.paths[i].slot
@@ -460,8 +477,8 @@ impl Connection {
     pub(super) fn use_slot(&mut self, i: usize, now: Time) {
         if self.paths[i].slot.take().is_some() {
             // Every packet is counted when it is sent.
-            let to = &self.paths[i].remote;
-            self.selection.rules.correct((to, self.lines_of(to)), -(RESERVED as i64), now);
+            let p = &self.paths[i];
+            self.selection.rules.correct((&p.remote, self.lines(p)), -(RESERVED as i64), now);
         }
     }
 
@@ -475,9 +492,8 @@ impl Connection {
 
     /// Bytes per second that a path can take and may take.
     pub(super) fn capacity(&self, i: usize) -> f64 {
-        let to = &self.paths[i].remote;
-        let limit = self.selection.rules.limit((to, self.lines_of(to)));
-        self.paths[i].bandwidth().min(limit)
+        let p = &self.paths[i];
+        p.bandwidth().min(self.selection.rules.limit((&p.remote, self.lines(p))))
     }
 
     /// What happens to the data of the application, for each class.
@@ -492,7 +508,7 @@ impl Connection {
         let is_old = now > self.selection.period + 2 * PERIOD;
         let mbit = |rate: f64| if is_old { 0.0 } else { rate * 8e-6 };
         let rate = |line: usize| {
-            let on_line = self.paths.iter().filter(|p| self.lines_of(&p.remote) >> line & 1 == 1);
+            let on_line = self.paths.iter().filter(|p| self.lines(p) >> line & 1 == 1);
             mbit(on_line.map(Path::sent_rate).sum())
         };
         let carriers = self.carriers(class, self.lead(now), now);

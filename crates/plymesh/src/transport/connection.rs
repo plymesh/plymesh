@@ -1,6 +1,6 @@
 //! One end of a connection.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::ops::Range;
@@ -397,7 +397,7 @@ pub struct Connection {
 
     /// 0 or 1, the lowest bit of the streams this side opens.
     side: u64,
-    streams: HashMap<u64, Stream>,
+    streams: BTreeMap<u64, Stream>,
     opened: u64,
     max_opened: u64,
     peer_opened: u64,
@@ -482,7 +482,7 @@ impl Connection {
             is_lost: false,
             relay_only: false,
             side: side.into(),
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
             opened: 0,
             max_opened: params.max_streams,
             peer_opened: 0,
@@ -1294,7 +1294,7 @@ impl Connection {
             self.cancel_trial(now);
         }
         for class in 0..self.flows.len() {
-            if !self.has_work(class) && self.paths.len() < 2 && !self.has_repairs(class) {
+            if !self.has_work(class) && !self.has_repairs(class) && !self.may_repeat(class) {
                 continue;
             }
             let carriers = self.select(class, lead, now);
@@ -1490,8 +1490,6 @@ impl Connection {
         protects: bool,
         now: Time,
     ) -> Option<(Vec<u8>, Option<Vec<Content>>)> {
-        let mut out = Vec::with_capacity(MAX_PAYLOAD);
-        let mut content = Vec::new();
         let ack_due = self.is_ack_due(i, now);
         let mut has_data = class.is_some_and(|c| match role {
             Role::Lead | Role::Data => self.has_work(c),
@@ -1520,7 +1518,12 @@ impl Connection {
             path.on_nothing_to_send();
         }
         path.send_at = path.send_at.or(limit);
-        if with_acks && (ack_due || may_send) {
+        if !may_send && !(with_acks && ack_due) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(MAX_PAYLOAD);
+        let mut content = Vec::new();
+        if with_acks {
             // The peer confirms the acknowledgement together with it.
             if self.put_acks(i, &mut out, &mut content, now) && self.paths[i].in_flight() == 0 {
                 (ping, may_send) = (true, true);
@@ -1569,9 +1572,12 @@ impl Connection {
     ) -> bool {
         let mut crowded = false;
         let mut is_first = true;
-        let here = self.receiving.iter().filter(|(_, r)| self.ack_path(r) == Some(i));
-        let here: Vec<_> = here.map(|(p, _)| *p).collect();
-        for path in here {
+        let mut from = Some(0);
+        while let Some(path) = from.and_then(|from| {
+            let mut rest = self.receiving.range(from..);
+            rest.find(|(_, r)| self.ack_path(r) == Some(i)).map(|(path, _)| *path)
+        }) {
+            from = path.checked_add(1);
             let is_due = self.receiving.get(&path).is_some_and(Receiving::is_unanswered);
             if is_due && std::mem::take(&mut is_first) {
                 // Before the peer learns what was lost.

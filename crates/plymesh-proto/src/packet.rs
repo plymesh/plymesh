@@ -149,8 +149,9 @@ impl DataHeader {
         Ok((header, head, body))
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        Writer::new()
+    /// Returns the beginning of the packet. There will be this much after it.
+    pub fn encode(&self, following: usize) -> Vec<u8> {
+        Writer::from(Vec::with_capacity(DATA_HEADER + following))
             .u8(Kind::Data.byte())
             .u64(self.session)
             .u8(self.generation)

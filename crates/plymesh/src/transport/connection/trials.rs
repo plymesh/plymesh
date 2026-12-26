@@ -165,17 +165,21 @@ impl Connection {
         if carriers.twice || helping.all(waits) || self.is_idle(class) {
             return;
         }
-        let takes_part = |i: &usize| !self.paths[*i].merit.useless;
-        let active: Vec<_> = carriers.paths.iter().map(|(i, _)| *i).filter(takes_part).collect();
+        // Usually nothing is due, and this happens for each packet.
+        let paths = &self.paths;
+        let active = carriers.paths.iter().map(|(i, _)| *i).filter(|i| !paths[*i].merit.useless);
         let is_ready = |p: &Path| !p.is_probing() && p.knows_speed();
-        if active.len() < 2 || !active.iter().all(|i| is_ready(&self.paths[*i])) {
+        if active.clone().count() < 2 || !active.clone().all(|i| is_ready(&paths[i])) {
             return;
         }
         let first = carriers.paths.first().map(|(i, _)| *i);
-        let all: f64 = active.iter().map(|i| self.paths[*i].bandwidth()).sum();
+        let all: f64 = active.map(|i| paths[i].bandwidth()).sum();
         let mut due = None;
-        for i in active.iter().copied().filter(|i| Some(*i) != first) {
+        for i in carriers.paths.iter().map(|(i, _)| *i).filter(|i| Some(*i) != first) {
             let p = &mut self.paths[i];
+            if p.merit.useless {
+                continue;
+            }
             let next = *p.merit.next.get_or_insert(now + START);
             let is_second = p.merit.before.is_some();
             if is_second || now >= next && p.bandwidth() > NOTABLE * all {
@@ -184,6 +188,8 @@ impl Connection {
             }
         }
         let Some((is_first, _, i)) = due else { return };
+        let takes_part = |i: &usize| !self.paths[*i].merit.useless;
+        let active: Vec<_> = carriers.paths.iter().map(|(i, _)| *i).filter(takes_part).collect();
         let trip = active.iter().map(|i| self.paths[*i].rtt.get()).max().unwrap_or_default();
         for other in active.into_iter().filter(|other| *other != i) {
             self.paths[other].probe_speed();

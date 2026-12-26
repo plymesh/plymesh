@@ -70,7 +70,7 @@ fn packet_headers() {
         number: 12,
     };
     let expected = [4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 12];
-    assert_eq!(header.encode(), expected);
+    assert_eq!(header.encode(0), expected);
     assert_eq!(DataHeader::decode(&expected).unwrap().0, header);
 
     let packet = HandshakePacket {

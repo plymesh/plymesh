@@ -166,7 +166,7 @@ impl Connection {
     /// Sets the network interfaces to use. Paths over those that are gone end at once.
     pub fn set_nics(&mut self, nics: Arc<Nics>, now: Time) {
         self.nics = nics;
-        self.selection.forget_lines();
+        self.forget_lines();
         let known = self.prober.remotes().chain(self.remotes());
         let gone: Vec<_> = known.filter(|r| !self.nics.has_socket_of(r)).collect();
         for r in gone {
@@ -177,7 +177,7 @@ impl Connection {
 
     /// This node has other addresses at a relay. Those that are `gone` lead nowhere.
     pub fn on_links_changed(&mut self, relay: u64, gone: &[RelayAddress], now: Time) {
-        self.selection.forget_lines();
+        self.forget_lines();
         let is_gone = |r: &Remote| {
             matches!(r, Remote::Relayed { relay: i, local, .. }
                 if *i == relay && gone.contains(local))
@@ -481,7 +481,7 @@ impl Connection {
         let turn = |path: usize, role: Role| Turn { path, role, is_spare: false };
         // Then there is only something to repeat, which any path may do.
         let is_idle = self.is_idle(class);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.paths.len() + 2);
         let first = carriers.paths.first().map(|(i, _)| *i);
         let carries = |i: usize| carriers.paths.iter().any(|(c, _)| *c == i);
         for (i, p) in self.paths.iter().enumerate() {
@@ -534,6 +534,14 @@ impl Connection {
         }
     }
 
+    /// Whether there is anything to send twice, now or later.
+    pub(super) fn may_repeat(&self, class: usize) -> bool {
+        let is_own = |id: u64| self.streams.get(&id).is_some_and(|s| s.load.class == class);
+        self.paths.len() > 1
+            && (!self.flows[class].copies.is_empty()
+                || self.paths.iter().any(|p| p.overdue_at(class, is_own).is_some()))
+    }
+
     /// Repeats what is still on its way on other paths, if it probably got lost or arrives
     /// earlier on this one. There is nothing else to do, so either this is the end, or the
     /// peer cannot take more before it has that.
@@ -543,7 +551,7 @@ impl Connection {
         }
         let own = |id: &u64| self.streams.get(id).is_some_and(|s| s.load.class == class);
         if (0..self.paths.len())
-            .all(|o| o == i || self.paths[o].overdue_at(|id| own(&id)).is_none())
+            .all(|o| o == i || self.paths[o].overdue_at(class, |id| own(&id)).is_none())
         {
             return false;
         }
@@ -551,7 +559,7 @@ impl Connection {
         let streams = &self.streams;
         let is_own = |id: u64| streams.get(&id).is_some_and(|s| s.load.class == class);
         if let Some(at) = self.paths[i].paced_until(now).max(limit) {
-            let is_due = |p: &Path| p.overdue_at(is_own).is_some_and(|at| now >= at);
+            let is_due = |p: &Path| p.overdue_at(class, is_own).is_some_and(|at| now >= at);
             if (0..self.paths.len()).any(|o| o != i && is_due(&self.paths[o])) {
                 self.paths[i].send_at = Some(at);
             }
@@ -559,7 +567,7 @@ impl Connection {
         }
         let arrival = now + self.paths[i].delay();
         for other in (0..self.paths.len()).filter(|o| *o != i) {
-            let lost = self.paths[other].overtake(arrival, now, is_own);
+            let lost = self.paths[other].overtake(class, arrival, now, is_own);
             if !lost.is_empty() {
                 self.process(Outcome { lost, ..Outcome::default() }, now);
                 return true;
@@ -579,14 +587,14 @@ impl Connection {
 
     fn overtake_class_at(&self, class: usize, now: Time) -> Option<Time> {
         let is_own = |id: u64| self.streams.get(&id).is_some_and(|s| s.load.class == class);
-        if self.paths.iter().all(|p| p.overdue_at(is_own).is_none()) {
+        if self.paths.iter().all(|p| p.overdue_at(class, is_own).is_none()) {
             return None;
         }
         let carriers = self.carriers(class, self.lead(now), now).paths;
         let is_free = |i: usize| !self.paths[i].blocked && self.has_room(class, i, now);
         let due = |(i, p): (usize, &Path)| {
             let mut others = carriers.iter().filter(|(o, is_spare)| *o != i && !is_spare);
-            p.overdue_at(is_own).filter(|_| others.any(|(o, _)| is_free(*o)))
+            p.overdue_at(class, is_own).filter(|_| others.any(|(o, _)| is_free(*o)))
         };
         self.paths.iter().enumerate().filter_map(due).filter(|at| *at > now).min()
     }

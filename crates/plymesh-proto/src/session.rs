@@ -531,13 +531,14 @@ impl Session {
             path: path.0,
             number,
         }
-        .encode();
-        let mut body = Vec::with_capacity(1 + content.len() + TAG);
-        body.push(kind);
-        body.extend_from_slice(content);
+        .encode(1 + content.len() + TAG);
+        let header = out.len();
+        out.push(kind);
+        out.extend_from_slice(content);
         let nonce = self.send.key.nonce(path.0, number);
-        self.send.key.aead.seal_in_place_append_tag(nonce, Aad::from(&out), &mut body)?;
-        out.extend_from_slice(&body);
+        let (aad, body) = out.split_at_mut(header);
+        let tag = self.send.key.aead.seal_in_place_separate_tag(nonce, Aad::from(&*aad), body)?;
+        out.extend_from_slice(tag.as_ref());
         Ok(out)
     }
 
@@ -577,7 +578,7 @@ impl Session {
         }
         self.on_generation(generation, now);
 
-        let event = self.process(&body, now)?;
+        let event = self.process(body, now)?;
         Ok(Received { path: h.path, number: h.number, event })
     }
 
@@ -606,7 +607,7 @@ impl Session {
         }
     }
 
-    fn process(&mut self, body: &[u8], now: Time) -> Result<Event, Error> {
+    fn process(&mut self, mut body: Vec<u8>, now: Time) -> Result<Event, Error> {
         let (kind, content) = body.split_first().ok_or(Error::Decode("empty packet"))?;
         if let State::Closing { received, due, .. } = &mut self.state {
             *received += 1;
@@ -617,7 +618,10 @@ impl Session {
             }
         }
         match *kind {
-            APPLICATION => Ok(Event::Data(content.to_vec())),
+            APPLICATION => {
+                body.remove(0);
+                Ok(Event::Data(body))
+            }
             CONTROL => self.on_control(content, now),
             // Leaves room for extensions.
             _ => Ok(Event::None),

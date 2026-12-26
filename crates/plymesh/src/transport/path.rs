@@ -4,6 +4,7 @@
 //! order of packets: if a packet arrives after all that was considered lost, later ones
 //! get more time, and the window returns to its previous size.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use super::congestion::{self, Congestion, Controller, Cubic, MAX_ACK_DELAY, Pace
 use super::connection::Merit;
 use super::frame::Ack;
 use super::ranges::RangeSet;
+use crate::policy::LineSet;
 
 /// A packet is lost if one sent this many packets later was acknowledged, at first.
 const PACKET_THRESHOLD: u64 = 3;
@@ -174,6 +176,11 @@ pub struct Path {
     event: Option<Event>,
     /// Packets before this one cannot be overtaken on other paths any more.
     overtaken: u64,
+    /// For each class, no packets before these are the first and the second one that may be
+    /// repeated elsewhere. Saves looking at thousands of others again and again.
+    searched: RefCell<Vec<[u64; 2]>>,
+    /// The lines of the policy that this path belongs to, until something changes.
+    pub lines: Cell<Option<LineSet>>,
     /// Packets of `event` that were considered lost.
     missing: BTreeMap<u64, Sent>,
     interrupted_at: Option<Time>,
@@ -229,6 +236,8 @@ impl Path {
             revived: false,
             event: None,
             overtaken: 0,
+            searched: RefCell::default(),
+            lines: Cell::default(),
             missing: BTreeMap::new(),
             interrupted_at: None,
             packet_threshold: PACKET_THRESHOLD,
@@ -578,6 +587,8 @@ impl Path {
     pub fn protect(&mut self, number: u64, protected: bool) {
         if let Some(p) = self.sent.get_mut(&number) {
             p.protected = protected;
+            // It may have to be considered again.
+            self.searched.get_mut().clear();
         }
     }
 
@@ -590,6 +601,7 @@ impl Path {
 
     /// The copy of this packet was lost. Returns whether the packet itself may still arrive.
     pub fn is_not_copied(&mut self, number: u64) -> bool {
+        self.searched.get_mut().clear();
         let p = self.sent.get_mut(&number);
         p.map(|p| (p.copied, p.copy_arrives) = (false, None)).is_some()
     }
@@ -605,11 +617,13 @@ impl Path {
     /// with data of streams that are wanted.
     pub fn overtake(
         &mut self,
+        class: usize,
         arrival: Time,
         now: Time,
         is_wanted: impl Fn(u64) -> bool,
     ) -> Vec<Content> {
-        let due = self.overdue(&is_wanted).filter(|(at, _)| now >= *at).map(|(_, number)| number);
+        let due =
+            self.overdue(class, &is_wanted).filter(|(at, _)| now >= *at).map(|(_, number)| number);
         let next = due.or_else(|| {
             self.late(arrival.saturating_sub(congestion::GRANULARITY), now, &is_wanted)
         });
@@ -650,21 +664,36 @@ impl Path {
 
     /// The first packet that was not repeated elsewhere, and when it should have been
     /// acknowledged.
-    fn overdue(&self, is_wanted: impl Fn(u64) -> bool) -> Option<(Time, u64)> {
-        let mut next =
-            self.sent.range(self.overtaken..).filter(|(_, p)| p.may_be_repeated(&is_wanted));
-        let (number, first) = next.next()?;
+    fn overdue(&self, class: usize, is_wanted: impl Fn(u64) -> bool) -> Option<(Time, u64)> {
+        let mut searched = self.searched.borrow_mut();
+        if searched.len() <= class {
+            searched.resize(class + 1, [0; 2]);
+        }
+        let end = self.sent.last_key_value()?.0 + 1;
+        let next = |from: &mut u64, least: u64| {
+            let mut rest = self.sent.range(least.max(*from)..);
+            let found = rest.find(|(_, p)| p.may_be_repeated(&is_wanted));
+            *from = found.map_or(end, |(number, _)| *number);
+            found
+        };
+        let [one, two] = &mut searched[class];
+        let (number, first) = next(one, self.overtaken)?;
         // The peer waits a little for another one.
-        let asked = match next.next() {
+        let asked = match next(two, number + 1) {
             Some((_, second)) => second.packet.at.min(first.packet.at + MAX_ACK_DELAY),
             None => first.packet.at + MAX_ACK_DELAY,
         };
         Some((asked + self.rtt.loss_delay() + self.tolerance, *number))
     }
 
+    /// Must be called when streams have moved to other classes.
+    pub fn on_classes_changed(&mut self) {
+        self.searched.get_mut().clear();
+    }
+
     /// When another path should repeat something if it has nothing else to do.
-    pub fn overdue_at(&self, is_wanted: impl Fn(u64) -> bool) -> Option<Time> {
-        self.overdue(is_wanted).map(|(at, _)| at)
+    pub fn overdue_at(&self, class: usize, is_wanted: impl Fn(u64) -> bool) -> Option<Time> {
+        self.overdue(class, is_wanted).map(|(at, _)| at)
     }
 
     /// Uses the path again. Forgets how fast it was if that was long ago.
