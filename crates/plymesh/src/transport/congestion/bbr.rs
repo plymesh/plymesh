@@ -29,6 +29,9 @@ const UP_PACING_GAIN: f64 = 1.25;
 const CWND_GAIN: f64 = 2.0;
 const UP_CWND_GAIN: f64 = 2.25;
 const PROBE_RTT_CWND_GAIN: f64 = 0.5;
+/// This much on its way is more than fits onto the path, unless there are only few packets.
+const FILLED: f64 = 1.25;
+const FILLED_MIN: f64 = 10.0 * MSS;
 /// The window is not smaller than this only because of loss while there is little to send.
 const LIGHT_CWND_GAIN: f64 = 1.5;
 const PACING_MARGIN: f64 = 0.99;
@@ -468,6 +471,9 @@ impl Bbr {
 
     /// There is nothing to send although the window has room.
     pub fn on_idle(&mut self, in_flight: usize) {
+        if self.is_filled(in_flight as f64) {
+            return;
+        }
         self.app_limited = (self.delivered + in_flight as u64).max(1);
         self.idle_until = self.app_limited;
         self.marks.iter_mut().for_each(|mark| mark.app_limited = true);
@@ -489,6 +495,13 @@ impl Bbr {
             gentle_seen: self.gentle_seen,
             ..Self::new(now)
         };
+    }
+
+    /// Whether so much is on its way that some of it waits on the path. Then the path is the
+    /// limit even if the application has nothing more to send. It may be something like TCP,
+    /// which would keep that queue forever.
+    fn is_filled(&self, in_flight: f64) -> bool {
+        !self.no_queue && in_flight >= FILLED_MIN && in_flight > self.bdp_of(self.max_bw, FILLED)
     }
 
     fn on_restart_from_idle(&mut self, now: Time) {

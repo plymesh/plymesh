@@ -10,11 +10,15 @@ use super::*;
 struct Sender {
     flow: u64,
     window: f64,
+    /// The peer does not allow more.
+    largest: f64,
     sent: u64,
     /// Up to there everything has arrived or is lost.
     known: u64,
     /// After this number a loss counts again.
     recovered: u64,
+    /// Nothing was lost yet.
+    is_starting: bool,
     /// What the peer has got, and when this side learns it.
     acks: VecDeque<(Time, u64)>,
     arrived: u64,
@@ -26,7 +30,18 @@ impl Sender {
     fn new(flow: u64) -> Self {
         let (sent, known, recovered, arrived) = (0, 0, 0, 0);
         let (acks, delays) = (VecDeque::new(), Vec::new());
-        Self { flow, window: 10.0, sent, known, recovered, acks, arrived, delays }
+        Self {
+            flow,
+            window: 10.0,
+            largest: f64::INFINITY,
+            sent,
+            known,
+            recovered,
+            is_starting: true,
+            acks,
+            arrived,
+            delays,
+        }
     }
 
     fn send(&mut self, w: &mut World) {
@@ -39,11 +54,12 @@ impl Sender {
             self.known = number + 1;
             if is_lost && number >= self.recovered {
                 self.window = (self.window * 0.7).max(2.0);
-                self.recovered = self.sent;
+                (self.recovered, self.is_starting) = (self.sent, false);
             } else {
-                self.window += 1.0 / self.window;
+                self.window += if self.is_starting { 1.0 } else { 1.0 / self.window };
             }
         }
+        self.window = self.window.min(self.largest);
         let count = (self.known + self.window as u64).saturating_sub(self.sent);
         let packets = (0..count).map(|i| (self.flow, packet(self.flow, self.sent + i, w.now)));
         w.flows[0].ends[0].send_datagrams(packets.collect::<Vec<_>>(), w.now).unwrap();
@@ -193,4 +209,20 @@ fn queues_are_limited() {
     let many = (0..5000).map(|n| (1, one(n).1)).chain((5000..5100).map(one));
     let all = count(many.collect());
     assert!((5000..5100).all(|n| all.contains(&n)) && all.contains(&4999) && !all.contains(&0));
+}
+
+/// The path is full, although there is never more to send than it may take.
+#[test]
+fn limited_senders_do_not_fill_the_path() {
+    for share in [0.8, 1.2, 1.5, 2.0] {
+        let mut w = world(&[line(100.0, 60 * MS)], &[40]);
+        let mut senders = [Sender::new(1)];
+        // Of what is on its way if nothing waits.
+        senders[0].largest = share * 100e6 / 8.0 * 0.04 / MAX_DATAGRAM as f64;
+        let small = run(&mut w, &mut senders, 20 * MS, 20);
+        let extra = [50, 99].map(|p| percentile(&small, p) - 20 * MS);
+        let mbit = (senders[0].arrived * MAX_DATAGRAM as u64 * 8) as f64 / 10e6;
+        assert!(extra[0] < 8 * MS && extra[1] < 20 * MS, "{share}: {extra:?}");
+        assert!(mbit > 90.0 * share.min(1.0), "{share}: {mbit}");
+    }
 }
