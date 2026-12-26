@@ -182,6 +182,11 @@ impl Filter {
         self.exchanges().insert(ends, now);
     }
 
+    /// Whether others can connect to this port.
+    pub fn accepts_tcp(&self, port: u16) -> bool {
+        self.is_open(TCP, port)
+    }
+
     /// Whether a packet of another computer may go on.
     pub fn lets_in(&self, packet: &Packet<'_>, now: Instant) -> bool {
         let Some(content) = Content::of(packet) else { return false };
@@ -195,7 +200,7 @@ impl Filter {
                 const SYN: u8 = 2;
                 const ACK: u8 = 16;
                 // All others belong to a connection, or the system refuses them.
-                kind & (SYN | ACK) != SYN || self.is_open(TCP, to)
+                kind & (SYN | ACK) != SYN || self.accepts_tcp(to)
             }
             (UDP, _) => {
                 let Some((from, to)) = content.ports() else { return false };

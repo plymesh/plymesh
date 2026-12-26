@@ -20,3 +20,10 @@ path = "fuzz_targets/packets.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tcp"
+path = "fuzz_targets/tcp.rs"
+test = false
+doc = false
+bench = false

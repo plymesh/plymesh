@@ -3,8 +3,8 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use crate::packet::Packet;
-use crate::{UDP, checksum};
+use crate::UDP;
+use crate::packet::{Packet, wrap};
 
 const PORT: u16 = 53;
 /// In seconds. Addresses of members rarely change, but members come and go.
@@ -203,33 +203,13 @@ fn datagram(from: SocketAddr, to: SocketAddr, content: &[u8]) -> Option<Vec<u8>>
     let size = (len as u16).to_be_bytes();
     let mut udp = [from.port().to_be_bytes(), to.port().to_be_bytes(), size, [0; 2]].concat();
     udp.extend_from_slice(content);
-    let sum = checksum::pseudo(from.ip(), to.ip(), UDP, len) + checksum::sum(&[&udp]);
-    // Zero would mean that there is none.
-    let sum = Some(checksum::finish(sum)).filter(|s| *s != 0).unwrap_or(0xffff);
-    udp[6..8].copy_from_slice(&sum.to_be_bytes());
-    let mut out = match (from.ip(), to.ip()) {
-        (IpAddr::V4(from), IpAddr::V4(to)) => {
-            let size = (20 + len as u16).to_be_bytes();
-            let mut out = vec![0x45, 0, size[0], size[1], 0, 0, 0, 0, 64, UDP, 0, 0];
-            out.extend(from.octets().iter().chain(&to.octets()));
-            let sum = checksum::finish(checksum::sum(&[&out]));
-            out[10..12].copy_from_slice(&sum.to_be_bytes());
-            out
-        }
-        (IpAddr::V6(from), IpAddr::V6(to)) => {
-            let mut out = vec![0x60, 0, 0, 0, size[0], size[1], UDP, 64];
-            out.extend(from.octets().iter().chain(&to.octets()));
-            out
-        }
-        _ => return None,
-    };
-    out.extend(udp);
-    Some(out)
+    wrap(from.ip(), to.ip(), UDP, udp, 6)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checksum;
     use crate::packet::tests::ip;
 
     /// A message that asks for something.

@@ -123,6 +123,53 @@ impl<'a> Packet<'a> {
     }
 }
 
+/// Puts TCP or UDP into a packet, and its sum at this place, which must be zero before. Nothing
+/// if the addresses are of different kinds.
+pub(crate) fn wrap(
+    from: IpAddr,
+    to: IpAddr,
+    protocol: u8,
+    mut content: Vec<u8>,
+    sum_at: usize,
+) -> Option<Vec<u8>> {
+    let len = content.len();
+    let sum = checksum::pseudo(from, to, protocol, len) + checksum::sum(&[&content]);
+    // With UDP, zero would mean that there is none. For the others, both are the same.
+    let sum = Some(checksum::finish(sum)).filter(|s| *s != 0).unwrap_or(0xffff);
+    content[sum_at..][..2].copy_from_slice(&sum.to_be_bytes());
+    let mut out = Vec::with_capacity(40 + len);
+    header(&mut out, from, to, protocol, len)?;
+    out.extend(content);
+    Some(out)
+}
+
+/// Replaces `out` by the header of a packet with this much content.
+pub(crate) fn header(
+    out: &mut Vec<u8>,
+    from: IpAddr,
+    to: IpAddr,
+    protocol: u8,
+    len: usize,
+) -> Option<()> {
+    out.clear();
+    match (from, to) {
+        (IpAddr::V4(from), IpAddr::V4(to)) => {
+            let size = (20 + len as u16).to_be_bytes();
+            out.extend([0x45, 0, size[0], size[1], 0, 0, 0, 0, 64, protocol, 0, 0]);
+            out.extend(from.octets().iter().chain(&to.octets()));
+            let sum = checksum::finish(checksum::sum(&[out]));
+            out[10..12].copy_from_slice(&sum.to_be_bytes());
+        }
+        (IpAddr::V6(from), IpAddr::V6(to)) => {
+            let size = (len as u16).to_be_bytes();
+            out.extend([0x60, 0, 0, 0, size[0], size[1], protocol, 64]);
+            out.extend(from.octets().iter().chain(&to.octets()));
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
 #[derive(Hash)]
 struct Flow<'a> {
     source: IpAddr,
