@@ -227,7 +227,7 @@ pub enum State {
 struct Running {
     about: About,
     interface: Arc<Interface>,
-    reader: AbortHandle,
+    reader: Option<AbortHandle>,
 }
 
 impl Running {
@@ -239,7 +239,7 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.reader.abort();
+        self.reader.iter().for_each(AbortHandle::abort);
     }
 }
 
@@ -322,6 +322,11 @@ impl Tunnel {
                 all_work &= new.is_some();
                 running.extend(new.map(|r| (plan.id, r)));
                 self.publish(&wanted, &running);
+                // Not before it is known where packets go.
+                if let Some(r) = running.get_mut(&plan.id) {
+                    let task = self.clone().read(plan.id, r.interface.clone());
+                    r.reader = Some(tokio::spawn(task).abort_handle());
+                }
             }
             tokio::select! {
                 changed = plans.changed() => if changed.is_err() { return },
@@ -342,7 +347,7 @@ impl Tunnel {
         *self.switch.active.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(active);
     }
 
-    async fn create(self: &Arc<Self>, plan: &Plan) -> io::Result<Running> {
+    async fn create(&self, plan: &Plan) -> io::Result<Running> {
         let about = plan.about().ok_or_else(|| io::Error::other("this computer has no address"))?;
         let gateway = plan.gateway(about.ipv4.0.into());
         if matches!(self.interfaces, Interfaces::System) && gateway.is_some_and(is_taken) {
@@ -354,9 +359,7 @@ impl Tunnel {
         let created = tokio::task::spawn_blocking(move || interfaces.create(&a));
         let interface = Arc::new(created.await.map_err(io::Error::other)??);
         info!(network = plan.name, interface = interface.name, address = %about.ipv4.0, "connected");
-        let task = self.clone().read(plan.id, interface.clone());
-        let reader = tokio::spawn(task).abort_handle();
-        Ok(Running { about, interface, reader })
+        Ok(Running { about, interface, reader: None })
     }
 
     /// Sends what this computer has for others.
@@ -372,7 +375,7 @@ impl Tunnel {
                 }
             };
             let active = self.switch.active();
-            // It may not be known yet.
+            // It may be gone.
             let Some(a) = active.iter().find(|a| a.plan.id == id) else { continue };
             let now = std::time::Instant::now();
             let (mut batches, mut answers) = (Vec::<Batch>::new(), interface.writer());
