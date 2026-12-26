@@ -300,9 +300,7 @@ async fn nodes_return_to_udp() {
         while connections() > 0 {
             assert!(started.elapsed() < LIMIT, "{} connections", connections());
             let took = transfer(&ab, &ba, 1_000_000).await;
-            // On Windows with two processors, single ones take up to two seconds in any case.
-            let limit = Duration::from_secs(if cfg!(windows) { 3 } else { 1 });
-            assert!(took < limit, "interrupted for {took:?}");
+            assert!(took < Duration::from_secs(1), "interrupted for {took:?}");
         }
     };
     tokio::join!(test(Allowed::Tcp), test(Allowed::Tls));

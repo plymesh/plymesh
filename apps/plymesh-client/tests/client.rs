@@ -448,7 +448,8 @@ async fn services_are_reachable_through_a_local_port() {
         addr
     };
     let ask = async |addr, question: &[u8]| {
-        let mut s = TcpStream::connect(addr).await.unwrap();
+        // If it is reset at once, this may already fail.
+        let mut s = TcpStream::connect(addr).await?;
         s.write_all(question).await?;
         s.shutdown().await?;
         let mut out = Vec::new();
