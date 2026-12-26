@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
@@ -610,9 +610,17 @@ impl Engine {
         }
     }
 
+    /// Networks that connections of this node carry. They must not be used for them.
+    pub fn exclude(&mut self, networks: Vec<(IpAddr, u8)>, now: Time) {
+        if networks != self.nics.excluded {
+            self.nics = Arc::new(Nics { excluded: networks, ..(*self.nics).clone() });
+            self.set_nics((*self.nics).clone(), now);
+        }
+    }
+
     /// Sets the network interfaces that have sockets of their own.
     pub fn set_nics(&mut self, nics: Nics, now: Time) {
-        let nics = Arc::new(nics);
+        let nics = Arc::new(Nics { excluded: self.nics.excluded.clone(), ..nics });
         self.nics = nics.clone();
         self.relays.values_mut().for_each(|h| h.relay.set_nics(nics.clone(), now));
         self.on_dial_nics(now);
@@ -688,7 +696,8 @@ impl Engine {
         let local = self.local.iter().filter(answers).copied();
         let mut list = Vec::new();
         for c in own.chain(local).chain(self.observed()) {
-            if !list.contains(&c) && list.len() < MAX_CANDIDATES {
+            let is_usable = !self.nics.is_excluded(c.addr) && !list.contains(&c);
+            if is_usable && list.len() < MAX_CANDIDATES {
                 list.push(c);
             }
         }
@@ -1078,6 +1087,9 @@ impl Engine {
 
     fn on_packet(&mut self, from: Remote, packet: &[u8], now: Time) {
         if self.relay_only && relay_of(&from).is_none() {
+            return;
+        }
+        if from.addr().is_some_and(|a| self.nics.is_excluded(a)) {
             return;
         }
         if let Some(id) = destination(packet) {

@@ -78,8 +78,10 @@ impl World {
             |c: &(usize, &Card)| Candidate { transport: Transport::Udp, addr: (ip(*c), 1).into() };
         let local = up.iter().map(local).collect();
         let names = up.iter().map(|c| (ip(*c), format!("eth{}", c.0))).collect();
-        self.nodes[node]
-            .set_nics(Nics { list, source_of: Arc::new(move |_| default), names }, self.now);
+        self.nodes[node].set_nics(
+            Nics { list, source_of: Arc::new(move |_| default), names, excluded: Vec::new() },
+            self.now,
+        );
         self.nodes[node].set_local(local, self.now);
     }
 
@@ -184,6 +186,35 @@ impl World {
 }
 
 pub(super) const PORT: Option<NatKind> = Some(NatKind::Port);
+
+/// The first interfaces belong to a network that a connection of these nodes carries.
+#[test]
+fn carried_networks_are_not_used() {
+    let mut w = World::new(0, 1);
+    w.udp_direct = true;
+    let nodes = [0; 2].map(|_| w.add_with_cards(&[None; 2]));
+    // Even if only one of them knows.
+    w.nodes[nodes[0]].exclude(vec![([10, 0, 0, 0].into(), 16)], w.now);
+    let own = &w.nodes[nodes[0]].candidates.list;
+    assert!(!own.is_empty() && own.iter().all(|c| c.addr.ip().to_string().starts_with("10.1.")));
+    let ends = connected(&mut w, nodes[0], nodes[1]);
+    w.run(4 * SECOND);
+    let check = |w: &World| {
+        let all = w.nodes[ends[0].0].paths(ends[0].1);
+        let direct = all.iter().filter_map(|p| match p.route {
+            Route::Direct(addr) => Some(addr.ip().to_string()),
+            _ => None,
+        });
+        let direct: Vec<_> = direct.collect();
+        assert!(!direct.is_empty() && direct.iter().all(|a| a.starts_with("10.1.")), "{direct:?}");
+    };
+    check(&w);
+    // The system reports the interfaces again.
+    w.plug(nodes[0], 0, false);
+    w.plug(nodes[0], 0, true);
+    w.run(8 * SECOND);
+    check(&w);
+}
 
 #[test]
 fn there_is_a_path_over_every_interface() {

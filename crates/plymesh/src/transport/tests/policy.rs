@@ -234,7 +234,12 @@ fn interfaces_may_get_other_names() {
     for (i, (name, fails)) in [("eth0", true), ("wlan0", false)].into_iter().enumerate() {
         let ip = IpAddr::from([10, 0, 0, 9]);
         let names = vec![(ip, name.to_owned())];
-        let nics = Nics { list: Vec::new(), source_of: Arc::new(move |_| Some(ip)), names };
+        let nics = Nics {
+            list: Vec::new(),
+            source_of: Arc::new(move |_| Some(ip)),
+            names,
+            excluded: Vec::new(),
+        };
         w.flows[0].ends[0].set_nics(Arc::new(nics), w.now);
         w.run((i as u32 + 2) * SECOND);
         assert_eq!(w.flows[0].ends[0].traffic(w.now)[0].lines_fail, fails);

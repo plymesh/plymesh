@@ -388,7 +388,8 @@ impl Driver {
         if list != before || names != self.interface_names {
             self.interface_names = names.clone();
             let now = self.shared.now();
-            self.shared.lock().set_nics(Nics { list, source_of: Arc::new(source_of), names }, now);
+            let nics = Nics { list, source_of: Arc::new(source_of), names, ..Nics::default() };
+            self.shared.lock().set_nics(nics, now);
         }
     }
 

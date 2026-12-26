@@ -140,10 +140,11 @@ impl Connection {
         let known: Vec<_> = std::mem::take(&mut self.tcp);
         self.addrs = addrs(Transport::Udp).take(MAX_ADDRESSES).collect();
         self.try_addresses(now);
-        for a in addrs(Transport::Tcp) {
+        let nics = self.nics.clone();
+        for a in addrs(Transport::Tcp).filter(|a| !nics.is_excluded(*a)) {
             self.add_tcp(a, now);
         }
-        if let Some(a) = addrs(Transport::TcpPunch).next() {
+        if let Some(a) = addrs(Transport::TcpPunch).find(|a| !nics.is_excluded(*a)) {
             (self.punching.peer, self.punching.owes) = (Some((a, now)), true);
         }
         for t in &mut self.tcp {

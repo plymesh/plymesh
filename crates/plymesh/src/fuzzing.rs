@@ -104,7 +104,10 @@ pub fn connection(data: &[u8]) {
                 };
                 let list = (2..4).filter(|i| n >> i & 1 == 1).map(nic).collect();
                 let source_of = Arc::new(|_| Some(IpAddr::from([10, 0, 0, 2])));
-                victim.set_nics(Arc::new(Nics { list, source_of, names: Vec::new() }), now);
+                victim.set_nics(
+                    Arc::new(Nics { list, source_of, names: Vec::new(), excluded: Vec::new() }),
+                    now,
+                );
             }
             kind => {
                 let content;

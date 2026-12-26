@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
@@ -319,6 +319,13 @@ impl Endpoint {
     /// already, this changes its hosts and replaces everything that lets this node use it.
     pub fn set_relay(&self, relay: RelayAddr, access: Vec<Access>) -> io::Result<()> {
         self.0.shared.with(|e, now| e.set_relay(relay, access, now))
+    }
+
+    /// Networks, each with the length of its prefix, that this node carries in its connections.
+    /// Neither are its addresses there told to others, nor does it use theirs, because packets
+    /// would go round in circles. Replaces the previous ones.
+    pub fn exclude_networks(&self, networks: Vec<(IpAddr, u8)>) {
+        self.0.shared.with(|e, now| e.exclude(networks, now));
     }
 
     /// Leaves a relay. Connections through it continue on other ways, if there are some. Returns

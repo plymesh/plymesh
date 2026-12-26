@@ -714,6 +714,7 @@ mod tests {
             list: Vec::new(),
             source_of: Arc::new(move |to| Some(ip(u8::from(to == IpAddr::from([9, 9, 9, 9]))))),
             names: vec![(ip(0), "eth0".into()), (ip(1), "wlan0".into())],
+            excluded: Vec::new(),
         };
         let of = |r: Remote| {
             let set = rules.lines_of(&r, &nics);

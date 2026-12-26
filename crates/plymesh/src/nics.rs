@@ -40,11 +40,18 @@ pub struct Nics {
     pub source_of: SourceOf,
     /// Addresses of all interfaces, also of those without a socket.
     pub names: Vec<(IpAddr, String)>,
+    /// Networks that are carried by connections of this node, which cannot use them therefore.
+    pub excluded: Vec<(IpAddr, u8)>,
 }
 
 impl Default for Nics {
     fn default() -> Self {
-        Self { list: Vec::new(), source_of: Arc::new(|_| None), names: Vec::new() }
+        Self {
+            list: Vec::new(),
+            source_of: Arc::new(|_| None),
+            names: Vec::new(),
+            excluded: Vec::new(),
+        }
     }
 }
 
@@ -57,6 +64,11 @@ impl fmt::Debug for Nics {
 impl Nics {
     pub fn get(&self, socket: u32) -> Option<&Nic> {
         self.list.iter().find(|n| n.socket == socket)
+    }
+
+    pub fn is_excluded(&self, addr: SocketAddr) -> bool {
+        let ip = addr.ip().to_canonical();
+        self.excluded.iter().any(|(network, len)| in_network(ip, *network, *len))
     }
 
     /// The interface through which packets leave, as far as is known.
@@ -78,6 +90,9 @@ impl Nics {
     /// Where the system uses something other than the known interfaces, it has the last
     /// word: the address may be this computer itself, or only a VPN may lead there.
     pub fn ways(&self, addr: SocketAddr) -> Vec<Remote> {
+        if self.is_excluded(addr) {
+            return Vec::new();
+        }
         let same = |n: &&Nic| n.addr.is_ipv4() == addr.is_ipv4();
         let mut nics: Vec<_> = self.list.iter().filter(same).collect();
         let source = match nics.is_empty() {
@@ -147,7 +162,7 @@ mod tests {
             _ => Some(ip("10.1.0.2")),
         };
         let list = vec![nic(0, "10.0.0.2", 24), nic(1, "10.1.0.2", 24)];
-        Nics { list, source_of: Arc::new(source_of), names: Vec::new() }
+        Nics { list, source_of: Arc::new(source_of), names: Vec::new(), excluded: Vec::new() }
     }
 
     fn sockets(ways: Vec<Remote>) -> Vec<Option<u32>> {
