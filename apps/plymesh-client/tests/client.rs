@@ -602,3 +602,44 @@ async fn services_have_users() {
         assert!(Own::load(&entry.0).is_err());
     }
 }
+
+/// After a crash, somebody else may listen where the client was.
+#[tokio::test]
+async fn others_cannot_pretend_to_be_the_client() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = TempDir::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let entry = format!(r#"{{"address":"tcp:{}","secret":"x"}}"#, listener.local_addr().unwrap());
+    std::fs::write(dir.0.join("local.json"), entry).unwrap();
+    std::fs::write(dir.0.join("own"), "confidential").unwrap();
+    let pretend = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut got = vec![0; 1000];
+        let n = stream.read(&mut got).await.unwrap();
+        stream.write_all(b"{\"proof\":\"00\"}\n").await.unwrap();
+        got.truncate(n);
+        let _ = stream.read_to_end(&mut got).await;
+        String::from_utf8(got).unwrap()
+    });
+    let error = Own::load(&dir.0).unwrap().ask(Command::Status).await.err().unwrap();
+    assert!(error.to_string().contains("another program"), "{error}");
+    let got = pretend.await.unwrap();
+    assert!(got.contains("prove") && !got.contains("confidential"), "{got}");
+}
+
+/// Those who have not said who they are cannot keep others from using the client.
+#[tokio::test]
+async fn long_lines_of_nobody_do_no_harm() {
+    use tokio::io::AsyncWriteExt;
+    let dir = TempDir::new();
+    let client = Client::start(&dir.0, &Config::default(), Local::Tcp).await.unwrap();
+    let entry = plymesh_local::Entry::load(&dir.0).unwrap();
+    let mut open = Vec::new();
+    for _ in 0..30 {
+        let mut stream = entry.connect().await.unwrap();
+        stream.write_all(&[b'x'; 70_000]).await.unwrap();
+        open.push(stream);
+    }
+    Own::load(&dir.0).unwrap().ask(Command::Status).await.unwrap();
+    client.stop().await;
+}

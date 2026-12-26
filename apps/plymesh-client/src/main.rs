@@ -1,7 +1,7 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::{env, fs, io};
+use std::{env, io};
 
 use plymesh_client::admin::{Command, Reply, RouteStatus};
 use plymesh_client::client::{Client, Local};
@@ -11,6 +11,7 @@ use plymesh_client::files::{self, format_size};
 use plymesh_client::forward::{self, Service};
 use plymesh_client::interface::Interfaces;
 use plymesh_client::own::Own;
+use plymesh_client::state::create_private;
 use plymesh_client::{logging, service, stopped};
 use tokio::net::TcpListener;
 use tracing::warn;
@@ -38,7 +39,7 @@ Usage: plymesh-client [--dir <directory>] <command>
   network invite [<network>] [--minutes <n>]
                                      Print a code that another computer can join with, once
                                      and within an hour
-  network join <code> [--computer <name>]
+  network join <code> [--computer <name>] [--name <network>]
   network list                       Show the networks and their members
   network remove <member> [<network>]
                                      Remove a member. It has to be done where the network was
@@ -55,7 +56,7 @@ Usage: plymesh-client [--dir <directory>] <command>
   network leave [<network>] [--destroy]
   network backup <file> [<network>]  Save what is needed to manage the network from another
                                      computer. Whoever has the file can add members
-  network restore <file> [--computer <name>]
+  network restore <file> [--computer <name>] [--name <network>]
 
   app approve <app>                  Let an application use this node
   app remove <app>
@@ -229,6 +230,7 @@ fn take_option(name: &str, args: &mut Vec<&str>) -> io::Result<Option<String>> {
 async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
     let mut args = args.to_vec();
     let computer = take_option("--computer", &mut args)?;
+    let name = take_option("--name", &mut args)?;
     let range = take_option("--range", &mut args)?;
     let minutes = take_option("--minutes", &mut args)?;
     let through = take_option("--through", &mut args)?;
@@ -247,7 +249,7 @@ async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
             Command::Invite { network: rest.first().map(text), minutes }
         }
         // A long code may have been copied with line breaks.
-        (Some(&"join"), code @ [_, ..]) => Command::Join { code: code.concat(), computer },
+        (Some(&"join"), code @ [_, ..]) => Command::Join { code: code.concat(), computer, name },
         (Some(&"list"), []) => Command::Networks,
         (Some(&"remove"), [member, rest @ ..]) if rest.len() < 2 => {
             Command::RemoveMember { member: text(member), network: rest.first().map(text) }
@@ -274,7 +276,7 @@ async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
         (Some(&"restore"), [file]) => {
             let named = |e: io::Error| io::Error::new(e.kind(), format!("{file}: {e}"));
             let backup = std::fs::read_to_string(file).map_err(named)?;
-            Command::RestoreNetwork { backup, computer }
+            Command::RestoreNetwork { backup, computer, name }
         }
         _ => return Ok(false),
     };
@@ -480,7 +482,7 @@ async fn work(directory: &Path, args: &[&str]) -> io::Result<bool> {
 }
 
 async fn run(directory: &Path, interfaces: Interfaces) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
+    create_private(directory)?;
     Config::prepare(directory);
     let config = Config::load(directory)?;
     logging::to_stderr(&config.log)?;

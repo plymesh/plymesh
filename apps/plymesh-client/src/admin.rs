@@ -57,9 +57,12 @@ pub enum Command {
         network: Option<String>,
         minutes: u32,
     },
+    /// `name` is what the network is called on this computer, if not as everywhere else.
     Join {
         code: String,
         computer: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
     },
     RemoveMember {
         member: String,
@@ -96,6 +99,8 @@ pub enum Command {
     RestoreNetwork {
         backup: String,
         computer: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
     },
 }
 
@@ -247,8 +252,8 @@ pub async fn run(sessions: &Sessions, command: Command) -> Reply {
             execute(sessions, command)
         }
         Command::Invite { network, minutes } => invite(sessions, network, minutes).await,
-        Command::Join { code, computer } => {
-            let joined = sessions.networks.join(&code, computer).await;
+        Command::Join { code, computer, name } => {
+            let joined = sessions.networks.join(&code, computer, name).await;
             joined.map(|(network, own)| Reply::text(format!("{own}.{network}")))
         }
         Command::LeaveNetwork { network, destroy } => {
@@ -356,8 +361,8 @@ fn execute(sessions: &Sessions, command: Command) -> io::Result<Reply> {
         Command::BackupNetwork { network } => {
             return Ok(Reply::text(networks.backup(network.as_deref())?));
         }
-        Command::RestoreNetwork { backup, computer } => {
-            return Ok(Reply::text(networks.restore(&backup, computer)?));
+        Command::RestoreNetwork { backup, computer, name } => {
+            return Ok(Reply::text(networks.restore(&backup, computer, name)?));
         }
         Command::Invite { .. }
         | Command::Join { .. }

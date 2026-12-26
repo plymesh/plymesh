@@ -93,7 +93,8 @@ impl Listener {
             Self::Unix(l, users) => loop {
                 let (stream, _) = l.accept().await?;
                 let Some(users) = users else { return Ok(stream.into()) };
-                let user = stream.peer_cred()?.uid();
+                // It may be gone already, which is no reason to let others wait.
+                let Ok(user) = stream.peer_cred().map(|c| c.uid()) else { continue };
                 if user == 0 || users.contains(&user) {
                     return Ok(stream.into());
                 }

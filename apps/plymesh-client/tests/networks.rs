@@ -149,7 +149,7 @@ async fn another_computer_can_take_over() {
     let backup = a.ask(backup).await.unwrap().text.unwrap();
     assert!(b.ask(Command::BackupNetwork { network: None }).await.is_err());
     a.stop().await;
-    let restore = Command::RestoreNetwork { backup, computer: None };
+    let restore = Command::RestoreNetwork { backup, computer: None, name: None };
     assert_eq!(b.ask(restore).await.unwrap().text.unwrap(), "home");
     assert!(b.network().await.is_admin);
     c.sees(&["b.home"]).await;
@@ -218,6 +218,43 @@ async fn strangers_are_sent_away() {
     timeout(PATIENCE, link.closed()).await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     assert!(a.online().await.is_empty());
+}
+
+/// Those who only hold connections open do not keep out somebody with an invitation.
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_make_room() {
+    let (a, b) = tokio::join!(Computer::new(""), Computer::new(""));
+    a.create("home", "a").await;
+    let code = a.invite().await;
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..70 {
+        let to = a.address();
+        all.spawn(async move {
+            let end = Endpoint::builder().protocol(b"plymesh-client/1").start().unwrap();
+            let link = timeout(PATIENCE, end.connect(to, b"plymesh-client/1")).await;
+            (end, link.map(Result::ok))
+        });
+    }
+    let kept = all.join_all().await;
+    assert!(kept.iter().filter(|(_, link)| matches!(link, Ok(Some(_)))).count() > 64);
+    // Earlier than they are sent away.
+    timeout(Duration::from_secs(4), b.join(&code, "b")).await.unwrap().unwrap();
+}
+
+/// Names of members end with that of the network, which is not always welcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn networks_can_have_another_name_here() {
+    let (a, b) = tokio::join!(Computer::new(""), Computer::new(""));
+    a.create("home", "a").await;
+    let code = a.invite().await;
+    let join = |name: &str| {
+        let (code, computer) = (code.clone(), Some("b".into()));
+        b.ask(Command::Join { code, computer, name: Some(name.into()) })
+    };
+    assert!(join("not a name").await.unwrap_err().contains("not a name"));
+    assert_eq!(join("office").await.unwrap().text.unwrap(), "b.office");
+    tokio::join!(a.sees(&["b.home"]), b.sees(&["a.office"]));
+    assert!(join("office").await.unwrap_err().contains("already"));
 }
 
 /// A relay in a thread of its own.

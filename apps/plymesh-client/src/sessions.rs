@@ -1,6 +1,6 @@
 //! The applications of this computer, and what they do with other nodes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,13 +17,13 @@ use serde_json::Value;
 use tokio::io::{
     AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf, split,
 };
-use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 use crate::networks::Networks;
-use crate::own::read_long_line;
+use crate::own::{Challenge, read_line_with};
 use crate::peers::{Channel, InUse, Incoming, Link, Peers, send_datagram};
 use crate::state::{State, is_same, new_secret};
 use crate::{admin, lock, wire};
@@ -46,6 +46,11 @@ const CHANNEL_NUMBER: usize = 4;
 const BUFFER: usize = 32 * 1024;
 
 const MAX_SESSIONS: usize = 64;
+/// Connections that have not said who they are. Where there are no sockets of the system, these
+/// can be from any user, and must not use up the memory.
+const MAX_EARLY: usize = 1024;
+/// How many of them can send long lines at the same time.
+const MAX_LONG: usize = 8;
 const MAX_APPROVALS: usize = 16;
 /// Names under which one application accepts streams.
 const MAX_NAMES: usize = 64;
@@ -70,6 +75,9 @@ pub struct Sessions {
     own: String,
     next: AtomicU64,
     registry: Mutex<Registry>,
+    /// Connections before their first line, the oldest first.
+    early: Mutex<BTreeMap<u64, oneshot::Sender<()>>>,
+    long: Semaphore,
 }
 
 #[derive(Default)]
@@ -171,15 +179,42 @@ impl Sessions {
         own: String,
     ) -> Self {
         let (next, registry) = (AtomicU64::new(0), Mutex::default());
-        Self { state, peers, networks, node, secret, own, next, registry }
+        let (early, long) = (Mutex::default(), Semaphore::new(MAX_LONG));
+        Self { state, peers, networks, node, secret, own, next, registry, early, long }
+    }
+
+    /// The first line of a connection. Those that wait for too long make room for others.
+    async fn first_line(&self, reader: &mut Reader) -> Option<Vec<u8>> {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let (place, lost) = oneshot::channel::<()>();
+        {
+            let mut early = lock(&self.early);
+            early.insert(number, place);
+            if early.len() > MAX_EARLY {
+                early.pop_first();
+            }
+        }
+        let read = timeout(FIRST_LINE, read_line_with(reader, self.long.acquire()));
+        let line = tokio::select! {
+            line = read => line.ok().and_then(Result::ok).flatten(),
+            _ = lost => None,
+        };
+        lock(&self.early).remove(&number);
+        line
     }
 
     /// Serves a connection of an application.
     pub async fn serve(self: Arc<Self>, stream: Stream) {
         let (reader, mut writer) = split(stream);
         let mut reader = BufReader::with_capacity(BUFFER, reader);
-        let first = timeout(FIRST_LINE, read_long_line(&mut reader)).await;
-        let Ok(Ok(Some(line))) = first else { return };
+        let Some(mut line) = self.first_line(&mut reader).await else { return };
+        if let Ok(challenge) = serde_json::from_slice::<Challenge>(&line) {
+            if write_line(&mut writer, &challenge.answer(&self.own)).await.is_err() {
+                return;
+            }
+            let Some(next) = self.first_line(&mut reader).await else { return };
+            line = next;
+        }
         if let Some(request) = admin::Request::parse(&line) {
             let reply = match is_same(&request.own, &self.own) {
                 true => admin::run(&self, request.command).await,

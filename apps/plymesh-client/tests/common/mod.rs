@@ -111,7 +111,8 @@ impl Computer {
     }
 
     pub async fn join(&self, code: &str, computer: &str) -> Result<String, String> {
-        let command = Command::Join { code: code.into(), computer: Some(computer.into()) };
+        let command =
+            Command::Join { code: code.into(), computer: Some(computer.into()), name: None };
         self.ask(command).await.map(|r| r.text.unwrap())
     }
 

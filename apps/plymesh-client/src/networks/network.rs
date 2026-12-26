@@ -22,7 +22,7 @@ use plymesh::{Access, NodeId, Notice, RelayAddr};
 use serde::{Deserialize, Serialize};
 
 use crate::routes::overlaps;
-use crate::state::{hex, unhex, write, wrong};
+use crate::state::{create_private, hex, unhex, write, wrong};
 
 const DAY: u64 = 24 * 3600;
 /// How long certificates are valid.
@@ -212,17 +212,46 @@ pub fn choose_range(used: &[(IpAddr, u8)]) -> io::Result<Subnet> {
     Err(wrong("all of 10.0.0.0/8 is in use, choose a range with --range"))
 }
 
+/// Whether nothing on the Internet has these addresses.
+fn is_private(range: &Subnet) -> bool {
+    let private = [([10, 0, 0, 0], 8), ([172, 16, 0, 0], 12), ([192, 168, 0, 0], 16)];
+    // The last one is for providers, and other networks of this kind use it, too.
+    let mut all = private.into_iter().chain([([100, 64, 0, 0], 10)]);
+    all.any(|(ip, prefix)| {
+        range.prefix() >= prefix && overlaps(range, Ipv4Addr::from(ip).into(), prefix)
+    })
+}
+
+fn is_range(range: &Subnet) -> bool {
+    (8..=28).contains(&range.prefix()) && is_private(range)
+}
+
 pub fn parse_range(text: &str) -> io::Result<Subnet> {
     let parsed = text.split_once('/').and_then(|(ip, prefix)| {
         Subnet::new(IpAddr::V4(ip.parse().ok()?), prefix.parse().ok()?).ok()
     });
-    let is_good = |s: &Subnet| {
-        let IpAddr::V4(ip) = s.addr() else { return false };
-        (8..=28).contains(&s.prefix()) && (ip.is_private() || ip.octets()[0] == 100)
-    };
-    parsed.filter(is_good).ok_or_else(|| {
+    parsed.filter(is_range).ok_or_else(|| {
         wrong("a range is a private network with 8 to 28 bits, for example 10.20.0.0/22")
     })
+}
+
+/// The system sends everything for the range and these addresses into the network. Whoever
+/// manages it must not get what is for somebody else, for example a DNS server.
+fn check_addresses(roster: &Roster, id: &NetworkId) -> io::Result<()> {
+    let range = &roster.range;
+    let is_good = |node: &NodeId, ip: &IpAddr| match ip {
+        IpAddr::V4(v4) => {
+            let host = u32::from(*v4) & !(u32::MAX << (32 - u32::from(range.prefix())));
+            // The first one is this computer itself, see [`crate::tunnel`].
+            range.contains(*ip) && host > 1
+        }
+        IpAddr::V6(v6) => *v6 == ipv6(id, node),
+    };
+    let mut all = roster.members.iter().flat_map(|e| e.addresses.iter().map(|ip| (&e.node, ip)));
+    if is_range(range) && all.all(|(node, ip)| is_good(node, ip)) {
+        return Ok(());
+    }
+    Err(io::Error::other("the network has addresses that do not belong to it"))
 }
 
 /// A network that others can use through a computer.
@@ -309,16 +338,8 @@ impl Network {
         self.save(ADMIN_FILE, &serde_json::to_vec_pretty(admin)?)
     }
 
-    fn create_directory(&self) -> io::Result<()> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&self.directory)
-    }
-
     fn save_all(&self) -> io::Result<()> {
-        self.create_directory()?;
+        create_private(&self.directory)?;
         self.save_admin()?;
         self.save(CERTIFICATE_FILE, &self.certificate)?;
         self.save(ROSTER_FILE, &self.signed_roster)?;
@@ -381,7 +402,7 @@ impl Network {
             admin: Some((key, admin)),
             requests: BTreeMap::new(),
         };
-        this.create_directory()?;
+        create_private(&this.directory)?;
         this.add(own, machine)?;
         this.certificate = this.issue(&own, now)?;
         this.member = Member::open(&this.certificate, &this.id, &own).map_err(failed)?;
@@ -415,6 +436,7 @@ impl Network {
         if roster.admin != admin || roster.get(&own).is_none() {
             return Err(io::Error::other("the answer does not fit to the invitation"));
         }
+        check_addresses(&roster, &id)?;
         let addresses = [(admin.to_string(), addresses)].into();
         let (name, id_text) = (name(&roster, &id), id.to_string());
         let saved = Saved { name, id: id_text, relays, addresses, ..Saved::default() };
@@ -483,6 +505,10 @@ impl Network {
         let new = Roster::verify(signed, &self.id).map_err(failed)?;
         if new.sequence <= self.roster.sequence {
             return Ok(false);
+        }
+        check_addresses(&new, &self.id)?;
+        if new.range != self.roster.range {
+            return Err(io::Error::other("the range of a network cannot change"));
         }
         self.save(ROSTER_FILE, signed)?;
         (self.roster, self.signed_roster) = (new, signed.to_vec());
@@ -963,6 +989,7 @@ impl Network {
         let bytes = |text: &str| unhex(text).ok_or_else(|| wrong("the backup is damaged"));
         let (mut signed_roster, mut signed_revocations) = (bytes(&roster)?, bytes(&revocations)?);
         let mut roster = Roster::verify(&signed_roster, &id).map_err(failed)?;
+        check_addresses(&roster, &id)?;
         let mut revocations = read_revocations(&signed_revocations, &id).map_err(failed)?;
         // This node may know more than there was at the time of the backup.
         if let Some(known) = known.filter(|k| k.id == id) {
@@ -994,7 +1021,7 @@ impl Network {
             admin: Some((key, admin)),
             requests: BTreeMap::new(),
         };
-        this.create_directory()?;
+        create_private(&this.directory)?;
         this.roster.admin = own;
         this.add(own, machine)?;
         this.certificate = this.issue(&own, now)?;
@@ -1231,6 +1258,37 @@ mod tests {
         assert!(join(admit(&mut admin, b, "b"), b, inviter, NOW).is_none());
     }
 
+    /// Whoever manages a network cannot get packets that are for somebody else.
+    #[test]
+    fn addresses_have_to_belong_to_the_network() {
+        let (dir, other) = (TempDir::new(), TempDir::new());
+        let mut admin = create(&dir, node(), "10.1.2.0/24");
+        let mut b = join(&other, &mut admin, node());
+        let own = b.own;
+        let mut try_with = |range: &str, addresses: &[&str]| {
+            let mut roster = admin.roster.clone();
+            roster.sequence += 1;
+            roster.range = range.parse().unwrap();
+            let mut entry = roster.get(&own).unwrap().clone();
+            entry.addresses = addresses.iter().map(|ip| ip.parse().unwrap()).collect();
+            roster.insert(entry);
+            let signed = admin.admin.as_ref().unwrap().0.sign_roster(&roster).unwrap();
+            b.on_roster(&signed).is_ok_and(|is_new| is_new)
+        };
+        let right = ipv6(&admin.id, &own).to_string();
+        for (range, addresses) in [
+            ("8.8.8.0/24", &["8.8.8.7"][..]),
+            ("10.1.0.0/22", &["10.1.2.9"]),
+            ("10.1.2.0/24", &["192.168.1.2"]),
+            ("10.1.2.0/24", &["10.1.2.1"]),
+            ("10.1.2.0/24", &["10.1.2.0"]),
+            ("10.1.2.0/24", &["10.1.2.9", "2001:db8::1"]),
+        ] {
+            assert!(!try_with(range, addresses), "{range} {addresses:?}");
+        }
+        assert!(try_with("10.1.2.0/24", &["10.1.2.9", &right]));
+    }
+
     #[test]
     fn ranges_do_not_overlap() {
         let used = [("10.0.0.0".parse().unwrap(), 9), ("10.128.0.0".parse().unwrap(), 10)];
@@ -1239,8 +1297,21 @@ mod tests {
             assert!(ip.octets()[0] == 10 && ip.octets()[1] >= 192);
         }
         assert!(choose_range(&[("10.0.0.0".parse().unwrap(), 8)]).is_err());
-        for bad in ["10.0.0.1/22", "8.8.8.0/24", "10.0.0.0/30", "10.0.0.0", "fd00::/64"] {
+        for bad in [
+            "10.0.0.1/22",
+            "8.8.8.0/24",
+            "10.0.0.0/30",
+            "10.0.0.0",
+            "fd00::/64",
+            "100.0.0.0/10",
+            "100.128.0.0/24",
+            "192.168.0.0/13",
+            "172.32.0.0/16",
+        ] {
             assert!(parse_range(bad).is_err(), "{bad}");
+        }
+        for good in ["10.0.0.0/8", "172.31.0.0/16", "192.168.7.0/28", "100.127.0.0/24"] {
+            assert!(parse_range(good).is_ok(), "{good}");
         }
         for (text, name) in [("DESKTOP-1", "desktop-1"), ("-ä-", "computer"), ("", "computer")] {
             assert_eq!(to_name(text), name);

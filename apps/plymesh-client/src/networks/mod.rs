@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use plymesh::proto::Error;
 use plymesh::proto::invite::{InviteCode, InviteRelay, InviteSecret, Proof};
 use plymesh::proto::membership::{Invalid, Member, NetworkId, Subnet};
-use plymesh::proto::roster::Roster;
+use plymesh::proto::roster::{Roster, is_name};
 use plymesh::{
     Access, Endpoint, NodeAddr, NodeId, Notice, RecvStream, Refusal, RelayAddr, RelayState,
     SendStream,
@@ -848,8 +848,28 @@ impl Networks {
         all.sort_by(|a, b| a.name().cmp(b.name()));
     }
 
+    /// Names of members end with that of the network, so the user may want another one.
+    fn check_name(&self, name: Option<&str>) -> io::Result<()> {
+        let Some(name) = name else { return Ok(()) };
+        if !is_name(name) {
+            return Err(wrong(format!("{name:?} is not a name, see \"network create\"")));
+        }
+        if lock(&self.all).iter().any(|n| n.name() == name) {
+            return Err(wrong(format!("there is a network with the name {name:?} already")));
+        }
+        Ok(())
+    }
+
     /// A name that no other network has on this computer.
-    fn local_name(all: &[Network], roster: &Roster, id: &NetworkId) -> String {
+    fn local_name(
+        all: &[Network],
+        roster: &Roster,
+        id: &NetworkId,
+        wanted: Option<String>,
+    ) -> String {
+        if let Some(name) = wanted {
+            return name;
+        }
         if let Some(known) = all.iter().find(|n| n.id == *id) {
             return known.name().to_owned();
         }
@@ -1017,7 +1037,9 @@ impl Networks {
         self: &Arc<Self>,
         code: &str,
         machine: Option<String>,
+        name: Option<String>,
     ) -> io::Result<(String, String)> {
+        self.check_name(name.as_deref())?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let code = InviteCode::decode(code)
             .map_err(|e| wrong(format!("this is not a complete invitation code: {e}")))?;
@@ -1057,7 +1079,7 @@ impl Networks {
         });
         let result = answer.and_then(|(admitted, new_relays)| {
             let mut all = lock(&self.all);
-            let name = |roster: &Roster, id: &NetworkId| Self::local_name(&all, roster, id);
+            let name = |roster: &Roster, id: &NetworkId| Self::local_name(&all, roster, id, name);
             let relays = new_relays.unwrap_or(relays);
             let (own, admin) = (self.own, code.admin);
             let known = Known { admin, relays, addresses: code.direct.clone() };
@@ -1287,14 +1309,20 @@ impl Networks {
         String::from_utf8(backup).map_err(io::Error::other)
     }
 
-    pub fn restore(&self, backup: &str, machine: Option<String>) -> io::Result<String> {
+    pub fn restore(
+        &self,
+        backup: &str,
+        machine: Option<String>,
+        name: Option<String>,
+    ) -> io::Result<String> {
+        self.check_name(name.as_deref())?;
         let mut all = lock(&self.all);
         let backup = Network::read_backup(backup.as_bytes())?;
         let known = all.iter().find(|n| Some(n.id) == backup.id());
         if known.is_some_and(Network::is_admin) {
             return Err(wrong("this computer manages the network already"));
         }
-        let name = |roster: &Roster, id: &NetworkId| Self::local_name(&all, roster, id);
+        let name = |roster: &Roster, id: &NetworkId| Self::local_name(&all, roster, id, name);
         let machine = machine_name(machine);
         let new =
             Network::restore(&self.directory, self.own, backup, known, name, &machine, now())?;

@@ -35,7 +35,7 @@ const MAX_WAITING: usize = 64 * 1024;
 const AWAY: Duration = Duration::from_secs(5);
 /// Between attempts to create an interface.
 const RETRY: Duration = Duration::from_secs(30);
-/// Between looking for networks that this computer is in, if it uses or offers subnets.
+/// Between looking for networks that this computer is in.
 const LOOK: Duration = Duration::from_secs(5);
 
 /// A network that this computer is in, as far as it matters here.
@@ -413,6 +413,8 @@ pub struct Tunnel {
     peers: Arc<Peers>,
     switch: Arc<Switch>,
     waiting: Mutex<HashMap<(NetworkId, NodeId), Waiting>>,
+    /// Addresses that interfaces of this program had. The system may still know them for a moment.
+    had: Mutex<HashSet<IpAddr>>,
     away: Mutex<HashMap<NodeId, Instant>>,
     hasher: RandomState,
 }
@@ -430,6 +432,7 @@ impl Tunnel {
             peers,
             switch,
             waiting: Mutex::default(),
+            had: Mutex::default(),
             away: Mutex::default(),
             hasher: RandomState::new(),
         }
@@ -453,8 +456,25 @@ impl Tunnel {
             });
             lock(&self.switch.states).retain(|id, _| wanted.iter().any(|p| p.id == *id));
             let has_subnets = wanted.iter().any(|p| !p.used.is_empty() || !p.offered.is_empty());
+            let is_system = matches!(self.interfaces, Interfaces::System);
+            let has_to_look = has_subnets || (is_system && !running.is_empty());
             // Before anybody can use them, because of the filters.
-            let local = if has_subnets { self.look(&wanted).await } else { Vec::new() };
+            let local = if has_to_look { self.look(&wanted).await } else { Vec::new() };
+            let is_moved = |r: &Running, p: &Plan| {
+                let is_taken = is_system && local.iter().any(|l| routes::takes_from(&p.range, *l));
+                if is_taken {
+                    warn!(
+                        interface = r.interface.name,
+                        "this computer has come to another network"
+                    );
+                }
+                is_taken
+            };
+            let before = running.len();
+            running.retain(|id, r| !wanted.iter().any(|p| p.id == *id && is_moved(r, p)));
+            if running.len() < before {
+                next_try = Instant::now();
+            }
             self.publish(&wanted, &running);
             let has_interfaces = !self.interfaces.is_none();
             if has_interfaces && Instant::now() >= next_try {
@@ -472,7 +492,7 @@ impl Tunnel {
                     next_try = Instant::now();
                 }
                 () = sleep_until(next_try), if !all_work => {}
-                () = sleep(LOOK), if has_subnets => {}
+                () = sleep(LOOK), if has_subnets || (is_system && !running.is_empty()) => {}
             }
         }
     }
@@ -512,7 +532,8 @@ impl Tunnel {
     /// The addresses of this computer outside of the networks.
     async fn look(&self, wanted: &[Plan]) -> Vec<(IpAddr, u8)> {
         let mut local = tokio::task::spawn_blocking(routes::local).await.unwrap_or_default();
-        local.retain(|(ip, _)| !wanted.iter().any(|p| p.own.contains(ip)));
+        let had = lock(&self.had).clone();
+        local.retain(|(ip, _)| !had.contains(ip) && !wanted.iter().any(|p| p.own.contains(ip)));
         let own = Arc::new(local.iter().map(|(ip, _)| *ip).collect());
         *self.switch.own.write().unwrap_or_else(PoisonError::into_inner) = own;
         local
@@ -636,10 +657,22 @@ impl Tunnel {
     async fn create(&self, plan: &Plan) -> io::Result<Running> {
         let about = plan.about().ok_or_else(|| io::Error::other("this computer has no address"))?;
         let gateway = plan.gateway(about.ipv4.0.into());
-        if matches!(self.interfaces, Interfaces::System) && gateway.is_some_and(is_taken) {
-            let (range, prefix) = (plan.range.addr(), plan.range.prefix());
-            let text = format!("something else on this computer uses {range}/{prefix} already");
-            return Err(io::Error::new(io::ErrorKind::AddrInUse, text));
+        if matches!(self.interfaces, Interfaces::System) {
+            let range = &plan.range;
+            let local = self.look(std::slice::from_ref(plan)).await;
+            let text = match local.iter().find(|l| routes::takes_from(range, **l)) {
+                Some((ip, n)) => {
+                    format!("this computer is in a network with the same addresses, {ip}/{n}")
+                }
+                None if gateway.is_some_and(is_taken) => {
+                    format!("something else on this computer uses {range} already")
+                }
+                None => String::new(),
+            };
+            if !text.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, text));
+            }
+            lock(&self.had).insert(about.ipv4.0.into());
         }
         let (interfaces, a) = (self.interfaces.clone(), about.clone());
         let created = tokio::task::spawn_blocking(move || interfaces.create(&a));

@@ -99,6 +99,15 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
     is_even.then(|| digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect())
 }
 
+/// Creates a directory that other users cannot look into. An existing one stays as it is.
+pub fn create_private(directory: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(directory).map_err(|e| error(directory, &e))
+}
+
 /// Something that nobody can guess.
 pub fn new_secret() -> io::Result<String> {
     let mut bytes = [0; 32];
@@ -124,11 +133,7 @@ fn is_peer_name(name: &str) -> bool {
 
 impl State {
     pub fn open(directory: &Path) -> io::Result<Self> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(directory).map_err(|e| error(directory, &e))?;
+        create_private(directory)?;
         let path = directory.join(LOCK_FILE);
         let lock = File::create(&path).map_err(|e| error(&path, &e))?;
         match lock.try_lock() {

@@ -255,6 +255,7 @@ struct Stranger {
     link: Link,
     /// Listens to it, if it was the other side that has started.
     task: Option<AbortHandle>,
+    since: Instant,
 }
 
 impl Drop for Stranger {
@@ -328,13 +329,20 @@ impl Peers {
             let mut strangers = lock(&self.strangers);
             strangers.retain(|_, s| s.task.as_ref().is_none_or(|t| !t.is_finished()));
             if strangers.len() >= MAX_STRANGERS {
-                debug!(%node, "too many nodes that are not known");
-                continue;
+                // Whoever has an invitation says so at once. The others must not keep it out.
+                let theirs = strangers.iter().filter(|(_, s)| s.task.is_some());
+                let Some(oldest) = theirs.min_by_key(|(_, s)| s.since).map(|(n, _)| *n) else {
+                    continue;
+                };
+                debug!(node = %oldest, "too many nodes that are not known");
+                if let Some(s) = strangers.remove(&oldest) {
+                    s.link.connection.close(0);
+                }
             }
             let link = Link::new(connection, false);
             let _ = self.connected.send(link.clone());
             let task = tokio::spawn(meet(link.clone(), self.incoming.clone())).abort_handle();
-            strangers.insert(node, Stranger { link, task: Some(task) });
+            strangers.insert(node, Stranger { link, task: Some(task), since: Instant::now() });
         }
     }
 
@@ -350,7 +358,8 @@ impl Peers {
         let _ = self.connected.send(link.clone());
         let kept = lock(&self.kept);
         if !kept.contains_key(&node) {
-            lock(&self.strangers).insert(node, Stranger { link: link.clone(), task: None });
+            let stranger = Stranger { link: link.clone(), task: None, since: Instant::now() };
+            lock(&self.strangers).insert(node, stranger);
         }
         link
     }

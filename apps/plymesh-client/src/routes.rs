@@ -25,6 +25,20 @@ pub fn overlaps(subnet: &Subnet, ip: IpAddr, prefix: u8) -> bool {
     shift >= 32 || u32::from(a) >> shift == u32::from(b) >> shift
 }
 
+/// Whether an interface for the range would take packets away from a network that this computer
+/// is connected to. For example, the first address there often belongs to a router.
+pub fn takes_from(range: &Subnet, (ip, prefix): (IpAddr, u8)) -> bool {
+    let IpAddr::V4(v4) = ip else { return false };
+    let hosts = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
+    let (first, last) = (u32::from(v4) & !hosts | 1, (u32::from(v4) | hosts).wrapping_sub(1));
+    let ends = [first, last].map(|a| IpAddr::V4(a.into()));
+    // Some networks have millions of addresses and use few of them. Avoiding them all would
+    // leave nothing.
+    let is_large = prefix < 16;
+    overlaps(range, ip, prefix)
+        && (!is_large || range.contains(ip) || ends.iter().any(|e| range.contains(*e)))
+}
+
 /// Which address of this computer packets to there would have.
 fn source(subnet: &Subnet) -> Option<IpAddr> {
     let IpAddr::V4(start) = subnet.addr() else { return None };
@@ -133,6 +147,28 @@ mod tests {
         ] {
             assert_eq!(overlaps(&subnet, ip.parse().unwrap(), prefix), expected, "{ip}/{prefix}");
         }
+    }
+
+    #[test]
+    fn ranges_do_not_take_from_real_networks() {
+        let range: Subnet = "10.9.4.0/22".parse().unwrap();
+        for (ip, prefix, expected) in [
+            ("10.9.4.7", 24, true),
+            ("10.9.200.1", 16, true),
+            ("10.9.5.1", 32, true),
+            ("10.9.8.1", 24, false),
+            ("10.77.0.5", 8, false),
+            ("10.9.5.5", 8, true),
+            ("192.168.1.5", 24, false),
+        ] {
+            assert_eq!(
+                takes_from(&range, (ip.parse().unwrap(), prefix)),
+                expected,
+                "{ip}/{prefix}"
+            );
+        }
+        let range: Subnet = "10.0.0.0/22".parse().unwrap();
+        assert!(takes_from(&range, ("10.77.0.5".parse().unwrap(), 8)));
     }
 
     #[test]

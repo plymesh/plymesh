@@ -12,6 +12,7 @@ use plymesh_local::{ENTRY_FILE, service_directory};
 use crate::client::{Client, Local};
 use crate::config::Config;
 use crate::interface::Interfaces;
+use crate::state::create_private;
 use crate::{logging, names};
 
 #[cfg(target_os = "linux")]
@@ -75,7 +76,7 @@ pub fn uninstall() -> io::Result<PathBuf> {
 /// What the service does, until `stopped`.
 async fn serve(users: Vec<u32>, stopped: impl Future<Output = ()>) -> io::Result<()> {
     let directory = system::directory()?;
-    fs::create_dir_all(&directory)?;
+    create_private(&directory)?;
     Config::prepare(&directory);
     let config = Config::load(&directory);
     // Mistakes in it should be in the log.

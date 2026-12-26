@@ -156,7 +156,7 @@ async fn attempt(
     write_line(&mut stream, &Offer { name, size }).await.map_err(Lost)?;
     let there: Reply = read_json(&mut stream).await.map_err(Lost)?;
     if let Some(e) = there.error {
-        let e = failed(format!("{node}: {e}"));
+        let e = failed(format!("{node}: {}", printable(&e)));
         // The other side may not have noticed yet that the last attempt has ended.
         return Err(if *has_started { Lost(e) } else { Final(e) });
     }
@@ -194,8 +194,8 @@ async fn attempt(
     let done: Done = read_json(&mut stream).await.map_err(Lost)?;
     progress.end();
     match done.error {
-        Some(e) => Err(Final(failed(format!("{node}: {e}")))),
-        None => Ok(done.name),
+        Some(e) => Err(Final(failed(format!("{node}: {}", printable(&e))))),
+        None => Ok(printable(&done.name)),
     }
 }
 
@@ -423,10 +423,25 @@ async fn reserve(directory: &Path, name: &str) -> io::Result<PathBuf> {
     Err(failed(format!("there are too many files with the name {name}")))
 }
 
+/// Whether it could control the terminal, or make a text look like another one.
+fn is_invisible(c: char) -> bool {
+    let is_direction = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    c.is_control() || is_direction
+}
+
+/// What another computer says, so that it can be shown.
+fn printable(text: &str) -> String {
+    text.chars().map(|c| if is_invisible(c) { '\u{fffd}' } else { c }).collect()
+}
+
 /// Makes a name that is only a name, and possible on all systems.
 fn clean(name: &str) -> String {
-    let is_bad = |c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c);
+    let is_bad = |c: char| is_invisible(c) || r#"/\:*?"<>|"#.contains(c);
     let mut out: String = name.chars().map(|c| if is_bad(c) { '_' } else { c }).collect();
+    // Shells and other programs execute or obey files such as .zshenv.
+    if out.starts_with('.') {
+        out.replace_range(..1, "_");
+    }
     let end = out.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|e| *e <= MAX_FILE_NAME);
     out.truncate(end.last().unwrap_or(0));
     // Windows removes these.
@@ -454,10 +469,12 @@ mod tests {
         for (name, cleaned) in [
             ("photo.jpg", "photo.jpg"),
             ("名前 1.txt", "名前 1.txt"),
-            ("../../etc/passwd", ".._.._etc_passwd"),
+            ("../../etc/passwd", "_._.._etc_passwd"),
+            (".zshenv", "_zshenv"),
+            ("invoice\u{202e}fdp.exe", "invoice_fdp.exe"),
             (r"C:\x\y", "C__x_y"),
             ("a:stream", "a_stream"),
-            ("..", "file"),
+            ("..", "_"),
             ("", "file"),
             ("x. . ", "x"),
             ("nul.txt", "_nul.txt"),
