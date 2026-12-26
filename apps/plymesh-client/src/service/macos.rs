@@ -62,6 +62,8 @@ pub fn uninstall() -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::NotFound, "the service is not installed"));
     }
     stop()?;
+    // The system does not have it from the start. It stays if somebody else has files there.
+    let _ = fs::remove_dir("/etc/resolver");
     fs::remove_file(PLIST)
 }
 
