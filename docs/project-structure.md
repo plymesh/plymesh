@@ -18,6 +18,7 @@
 | 模块 | 职责 | 状态 |
 |---|---|---|
 | `crates/plymesh-proto` | 协议格式、握手和会话加密 | 开发中 |
+| `crates/plymesh-udp` | 一次发送多个 UDP 包（Linux、Windows），供核心库和中继使用，不面向开发者 | 开发中 |
 | `crates/plymesh` | 核心 P2P 库，对外入口 | 开发中 |
 | `crates/plymesh-local` | 应用使用本机 `plymesh-client` 的接口，不依赖 `plymesh` | 开发中 |
 | `crates/plymesh-netstack` | 用户态网络栈、子网路由 | 未创建 |

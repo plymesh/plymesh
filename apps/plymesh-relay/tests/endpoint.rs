@@ -646,10 +646,10 @@ async fn connections_survive_a_restart_of_the_relay() {
     for addr in [relay_addr(&relay), tcp, tls] {
         let (_ends, [ab, ba]) = pair(&addr).await;
         let transferring = tokio::spawn(async move {
-            transfer(&ab, &ba, 30_000_000).await;
+            transfer(&ab, &ba, 50_000_000).await;
             (ab, ba)
         });
-        sleep(Duration::from_millis(700)).await;
+        sleep(Duration::from_millis(300)).await;
         let listen = relay.addr;
         tokio::task::spawn_blocking(move || relay.stop()).await.unwrap();
         assert!(!transferring.is_finished());

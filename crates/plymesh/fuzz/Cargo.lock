@@ -170,6 +170,7 @@ dependencies = [
  "if-addrs",
  "libc",
  "plymesh-proto",
+ "plymesh-udp",
  "socket2",
  "tokio",
  "tokio-rustls",
@@ -191,6 +192,16 @@ dependencies = [
  "aws-lc-rs",
  "rustls",
  "zeroize",
+]
+
+[[package]]
+name = "plymesh-udp"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "socket2",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

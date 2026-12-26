@@ -415,6 +415,7 @@ dependencies = [
  "if-addrs",
  "libc",
  "plymesh-proto",
+ "plymesh-udp",
  "serde",
  "socket2",
  "tokio",
@@ -480,6 +481,7 @@ dependencies = [
  "aws-lc-rs",
  "plymesh",
  "plymesh-proto",
+ "plymesh-udp",
  "rcgen",
  "rustls",
  "rustls-native-certs",
@@ -491,6 +493,16 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "plymesh-udp"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "socket2",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -21,6 +21,7 @@ all-features = true
 [dependencies]
 if-addrs.workspace = true
 plymesh-proto.workspace = true
+plymesh-udp.workspace = true
 serde = { workspace = true, optional = true }
 socket2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use plymesh_proto::carrier::{Framing, Remote};
 use plymesh_proto::listener::Limits;
 use plymesh_proto::{MAX_DATAGRAM, RelayTag, Time};
+use plymesh_udp::{Queue, Sender};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket, lookup_host};
@@ -57,6 +58,19 @@ enum Input {
     Resolved(RelayTag, Vec<Target>),
 }
 
+struct Udp {
+    socket: UdpSocket,
+    sender: Sender,
+    waiting: Queue,
+}
+
+impl Udp {
+    fn new(socket: UdpSocket) -> Self {
+        let sender = Sender::new(&socket);
+        Self { socket, sender, waiting: Queue::new() }
+    }
+}
+
 struct Connection {
     remote: Remote,
     /// Once this is dropped, the connection is closed after sending what is queued.
@@ -67,7 +81,7 @@ struct Connection {
 pub struct Server {
     core: Core,
     state: StateDir,
-    udp: Vec<UdpSocket>,
+    udp: Vec<Udp>,
     listeners: Vec<TcpListener>,
     /// Where other programs pass on connections.
     fronts: Vec<front::Listener>,
@@ -202,7 +216,7 @@ impl Server {
             info!(%address, "listening for connections that other programs pass on");
             fronts.push(listener);
         }
-        let (udp, listeners) = sockets.into_iter().unzip();
+        let (udp, listeners) = sockets.into_iter().map(|(u, l)| (Udp::new(u), l)).unzip();
         let (input, inputs) = mpsc::channel(1024);
         Ok(Self {
             core,
@@ -228,7 +242,7 @@ impl Server {
     }
 
     pub fn local_addrs(&self) -> io::Result<Vec<SocketAddr>> {
-        self.udp.iter().map(UdpSocket::local_addr).collect()
+        self.udp.iter().map(|u| u.socket.local_addr()).collect()
     }
 
     /// Where other programs can pass on connections, as far as this is over TCP.
@@ -269,6 +283,7 @@ impl Server {
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
             self.send_all();
+            self.flush();
             let wakeup = (self.start + self.core.next_wakeup()).into();
             tokio::select! {
                 () = &mut shutdown => break,
@@ -279,8 +294,8 @@ impl Server {
                         self.on_input(input);
                     }
                 }
-                () = readable(self.udp.first()) => self.receive(0).await,
-                () = readable(self.udp.get(1)) => self.receive(1).await,
+                () = readable(&self.udp, 0) => self.receive(0).await,
+                () = readable(&self.udp, 1) => self.receive(1).await,
                 Some(_) = self.streams.join_next() => {}
                 Some(question) = asked.recv() => {
                     let connections = self.connections.len();
@@ -301,6 +316,7 @@ impl Server {
         accepting.shutdown().await;
         self.core.shut_down(self.now());
         self.send_all();
+        self.flush();
         self.connections.clear();
         // Nobody listens any more, and no connection should wait for that.
         self.inputs.close();
@@ -318,7 +334,7 @@ impl Server {
     async fn receive(&mut self, socket: usize) {
         let mut buf = [0; MAX_DATAGRAM + 1];
         for _ in 0..BATCH {
-            match self.udp[socket].try_recv_from(&mut buf) {
+            match self.udp[socket].socket.try_recv_from(&mut buf) {
                 Ok((len, from)) => {
                     let now = self.now();
                     self.core.receive(Remote::Udp(from), &buf[..len], now, unix_time());
@@ -481,15 +497,25 @@ impl Server {
         }
     }
 
+    /// Packets for UDP are sent together, which is much faster.
+    fn flush(&mut self) {
+        for u in &mut self.udp {
+            let refused = u.sender.send(&u.socket, &mut u.waiting);
+            // Dropped if the buffer is full.
+            self.congested[0] += (refused + u.waiting.len()) as u64;
+            u.waiting.clear();
+        }
+    }
+
     fn send_packets(&mut self, now: Time) {
         while let Some((remote, packet)) = self.core.poll(now, unix_time()) {
             match remote {
                 Remote::Udp(to) => {
-                    let same_family =
-                        |s: &&UdpSocket| s.local_addr().is_ok_and(|a| a.is_ipv4() == to.is_ipv4());
-                    if let Some(s) = self.udp.iter().find(same_family) {
-                        // Dropped if the buffer is full.
-                        self.congested[0] += u64::from(s.try_send_to(&packet, to).is_err());
+                    let same_family = |u: &&mut Udp| {
+                        u.socket.local_addr().is_ok_and(|a| a.is_ipv4() == to.is_ipv4())
+                    };
+                    if let Some(u) = self.udp.iter_mut().find(same_family) {
+                        u.waiting.push_back((packet, to));
                     }
                 }
                 Remote::Stream { connection, .. } => {
@@ -522,10 +548,10 @@ async fn next<T>(channel: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
     }
 }
 
-async fn readable(socket: Option<&UdpSocket>) {
-    match socket {
+async fn readable(sockets: &[Udp], socket: usize) {
+    match sockets.get(socket) {
         // Errors show up when receiving.
-        Some(s) => drop(s.readable().await),
+        Some(u) => drop(u.socket.readable().await),
         None => std::future::pending().await,
     }
 }

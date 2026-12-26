@@ -3,7 +3,7 @@
 //! One task owns the UDP sockets. Each TCP or WebSocket connection has a task that reads
 //! and one that writes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -16,6 +16,7 @@ use plymesh_proto::control::{Candidate, Transport};
 use plymesh_proto::handshake::random_u64;
 use plymesh_proto::websocket::Side;
 use plymesh_proto::{MAX_DATAGRAM, Time};
+use plymesh_udp::{Queue, Sender};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket, lookup_host};
@@ -115,21 +116,15 @@ impl Drop for Link {
 struct Udp {
     socket: UdpSocket,
     ipv4: bool,
+    sender: Sender,
     /// What the system did not take yet.
-    waiting: VecDeque<(Vec<u8>, SocketAddr)>,
+    waiting: Queue,
 }
 
 impl Udp {
-    fn send(&mut self, packet: Vec<u8>, to: SocketAddr) {
-        if !self.waiting.is_empty() || !self.try_send(&packet, to) {
-            self.waiting.push_back((packet, to));
-        }
-    }
-
-    /// Returns `false` if the socket is busy.
-    fn try_send(&self, packet: &[u8], to: SocketAddr) -> bool {
-        // After other errors the packet counts as lost.
-        !matches!(self.socket.try_send_to(packet, to), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    fn new(socket: UdpSocket, ipv4: bool) -> Self {
+        let sender = Sender::new(&socket);
+        Self { socket, ipv4, sender, waiting: Queue::new() }
     }
 
     fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<Ready> {
@@ -143,11 +138,8 @@ impl Udp {
     }
 
     fn send_waiting(&mut self) {
-        while let Some((packet, to)) = self.waiting.pop_front() {
-            if !self.try_send(&packet, to) {
-                return self.waiting.push_front((packet, to));
-            }
-        }
+        // What the system refuses counts as lost.
+        self.sender.send(&self.socket, &mut self.waiting);
     }
 }
 
@@ -258,7 +250,7 @@ impl Driver {
         });
         let udp = sockets.into_iter().map(|socket| {
             let ipv4 = socket.local_addr()?.is_ipv4();
-            Ok(Udp { socket, ipv4, waiting: VecDeque::new() })
+            Ok(Udp::new(socket, ipv4))
         });
         let udp = udp.collect::<io::Result<Vec<_>>>()?;
         let mut bound = Vec::new();
@@ -382,7 +374,7 @@ impl Driver {
                         let (number, name) = (self.next_nic, i.name.clone());
                         self.next_nic += 1;
                         let nic = Nic { socket: number, name, addr, networks, is_default };
-                        (nic, Udp { socket, ipv4: u.ipv4, waiting: VecDeque::new() })
+                        (nic, Udp::new(socket, u.ipv4))
                     }
                 };
                 (nic.networks, nic.is_default) = (i.networks.clone(), is_default);
@@ -517,6 +509,7 @@ impl Driver {
             for (to, packet) in batch.drain(..) {
                 self.send_packet(to, packet);
             }
+            self.flush();
             if !more {
                 return false;
             }
@@ -540,16 +533,23 @@ impl Driver {
         }
     }
 
+    /// Packets for UDP are sent together, which is much faster.
+    fn flush(&mut self) {
+        let nics = self.nics.iter_mut().map(|(_, u)| u);
+        self.udp.iter_mut().chain(nics).for_each(Udp::send_waiting);
+    }
+
+    /// Those for UDP wait until [`flush`](Self::flush) is called.
     fn send_packet(&mut self, to: Remote, packet: Vec<u8>) {
         match to {
             Remote::Udp(addr) => {
                 if let Some(u) = self.udp.iter_mut().find(|u| u.ipv4 == addr.is_ipv4()) {
-                    u.send(packet, addr);
+                    u.waiting.push_back((packet, addr));
                 }
             }
             Remote::UdpFrom { socket, addr } => {
                 if let Some((_, u)) = self.nics.iter_mut().find(|(n, _)| n.socket == socket) {
-                    u.send(packet, addr);
+                    u.waiting.push_back((packet, addr));
                 }
             }
             Remote::Stream { connection, .. } => {
@@ -980,8 +980,10 @@ mod tests {
             u.socket.writable().await.unwrap();
         }
         d.send_packet(to, b"hello".to_vec());
+        d.flush();
         let mut buf = [0; 10];
-        assert_eq!(peer.recv_from(&mut buf).await.unwrap(), (5, nic.addr));
+        let received = timeout(Duration::from_secs(5), peer.recv_from(&mut buf));
+        assert_eq!(received.await.expect("lost").unwrap(), (5, nic.addr));
         peer.send_to(b"hello", nic.addr).await.unwrap();
         let (i, ready) = poll_fn(|cx| poll_sockets(&d.udp, &d.nics, d.turn, cx)).await;
         assert!(matches!(ready, Ready::Read) && d.nics[i - 1].0 == nic);

@@ -18,6 +18,7 @@ libc = "0.2"
 plymesh = { path = "crates/plymesh", version = "0.0.0" }
 plymesh-local = { path = "crates/plymesh-local", version = "0.0.0" }
 plymesh-proto = { path = "crates/plymesh-proto", version = "0.0.0" }
+plymesh-udp = { path = "crates/plymesh-udp", version = "0.0.0" }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 rustls-native-certs = "0.8"
