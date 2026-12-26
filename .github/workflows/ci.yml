@@ -31,11 +31,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: sed -i 's/^# public = false/public = true/' deploy/plymesh-relay.toml
+      # Some of these machines use the port with another address of their own.
+      - run: >
+          sed -i -e 's/^# public = false/public = true/'
+          -e 's/^listen = .*/listen = ["127.0.0.1:443", "[::1]:443"]/' deploy/plymesh-relay.toml
       - name: Container
         run: |
           sudo chown root deploy/plymesh-relay.toml && sudo chmod 600 deploy/plymesh-relay.toml
-          # Nobody else should have the port.
           sudo ss -lntup 'sport = :443'
           docker compose -f deploy/compose.yaml up --build --detach
           sleep 3
