@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use plymesh_client::admin::{Command, NetworkStatus, Reply};
+use plymesh_client::admin::{Command, NetworkStatus, Reply, RouteStatus};
 use plymesh_client::client::{Client, Local};
 use plymesh_client::config::Config;
 use plymesh_client::interface::Interfaces;
@@ -121,6 +121,33 @@ impl Computer {
 
     pub async fn leave(&self, destroy: bool) -> Result<Reply, String> {
         self.ask(Command::LeaveNetwork { network: None, destroy }).await
+    }
+
+    pub async fn offer(&self, subnet: &str, stop: bool) -> Result<Reply, String> {
+        self.ask(Command::OfferSubnet { subnet: subnet.into(), network: None, stop }).await
+    }
+
+    pub async fn approve(&self, member: &str, subnet: &str, stop: bool) -> Result<Reply, String> {
+        let (member, subnet) = (member.into(), subnet.into());
+        self.ask(Command::ApproveSubnet { member, subnet, network: None, stop }).await
+    }
+
+    pub async fn use_subnet(&self, subnet: &str, stop: bool) -> Result<Reply, String> {
+        let (network, through) = (None, None);
+        self.ask(Command::UseSubnet { subnet: subnet.into(), network, through, stop }).await
+    }
+
+    /// The same as `f` says about the routes.
+    pub async fn sees_route(&self, what: &str, f: impl Fn(&[RouteStatus]) -> bool) {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let routes = self.network().await.routes;
+            if f(&routes) {
+                return;
+            }
+            assert!(Instant::now() < end, "not {what}: {routes:?}");
+            sleep(Duration::from_millis(20)).await;
+        }
     }
 
     pub async fn network(&self) -> NetworkStatus {

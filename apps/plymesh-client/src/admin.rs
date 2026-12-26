@@ -8,9 +8,10 @@ use plymesh::{NodeAddr, NodeId, Route};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::networks::{Overview, now};
+use crate::networks::{Overview, SubnetRoute, now};
 use crate::sessions::Sessions;
 use crate::state::wrong;
+use crate::tunnel::RouteState;
 use crate::{names, tunnel};
 
 /// In minutes.
@@ -67,6 +68,27 @@ pub enum Command {
     LeaveNetwork {
         network: Option<String>,
         destroy: bool,
+    },
+    /// Lets others use a local network of this computer. The following three are undone with
+    /// `stop`.
+    OfferSubnet {
+        subnet: String,
+        network: Option<String>,
+        stop: bool,
+    },
+    /// Agrees to that. Only for the computer that manages the network.
+    ApproveSubnet {
+        member: String,
+        subnet: String,
+        network: Option<String>,
+        stop: bool,
+    },
+    UseSubnet {
+        subnet: String,
+        network: Option<String>,
+        /// If several members have it.
+        through: Option<String>,
+        stop: bool,
     },
     BackupNetwork {
         network: Option<String>,
@@ -161,6 +183,26 @@ pub struct NetworkStatus {
     #[serde(default)]
     pub open: Option<Vec<String>>,
     pub members: Vec<MemberStatus>,
+    #[serde(default)]
+    pub routes: Vec<RouteStatus>,
+}
+
+/// A local network behind a member.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RouteStatus {
+    pub subnet: String,
+    /// The name of the member.
+    pub member: String,
+    /// It is this computer.
+    pub is_own: bool,
+    /// Others can use it.
+    pub is_approved: bool,
+    /// This computer wants to use it.
+    pub is_used: bool,
+    /// This computer is in this network itself at the moment.
+    pub is_here: bool,
+    /// Why it cannot be used.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -296,6 +338,21 @@ fn execute(sessions: &Sessions, command: Command) -> io::Result<Reply> {
             let id = networks.create(&name, computer, range.as_deref())?;
             return Ok(Reply::text(id.to_string()));
         }
+        Command::OfferSubnet { subnet, network, stop } => {
+            let is_waiting = networks.offer(&subnet, network.as_deref(), !stop)?;
+            let note = format!(
+                "others can use it after \"network route approve\" on the computer that manages \
+                 the network, as long as {subnet} can be reached from here"
+            );
+            let notes = if is_waiting { vec![note] } else { Vec::new() };
+            return Ok(Reply { notes, ..Reply::default() });
+        }
+        Command::ApproveSubnet { member, subnet, network, stop } => {
+            networks.agree(&member, &subnet, network.as_deref(), !stop)?;
+        }
+        Command::UseSubnet { subnet, network, through, stop } => {
+            networks.use_subnet(&subnet, network.as_deref(), through.as_deref(), !stop)?;
+        }
         Command::BackupNetwork { network } => {
             return Ok(Reply::text(networks.backup(network.as_deref())?));
         }
@@ -333,6 +390,24 @@ fn show(sessions: &Sessions, n: Overview) -> NetworkStatus {
         node: m.node.to_string(),
         name: m.name,
     };
+    let route = |r: SubnetRoute| {
+        let (is_here, error) = match r.state {
+            Some(RouteState::Here) => (true, None),
+            Some(RouteState::Fails(error)) => (false, Some(error)),
+            Some(RouteState::Works) | None => (false, None),
+        };
+        let name = n.members.iter().find(|m| m.node == r.node).map(|m| m.name.clone());
+        RouteStatus {
+            subnet: r.subnet.to_string(),
+            member: name.unwrap_or_else(|| short(&r.node)),
+            is_own: r.node == own,
+            is_approved: r.is_approved,
+            is_used: r.is_used,
+            is_here,
+            error,
+        }
+    };
+    let routes = n.routes.into_iter().map(route).collect();
     let mut members: Vec<_> = n.members.into_iter().map(member).collect();
     members.sort_by(|a, b| a.name.cmp(&b.name));
     let (mut interface, mut interface_error, mut zone, mut names) = (None, None, None, None);
@@ -353,7 +428,8 @@ fn show(sessions: &Sessions, n: Overview) -> NetworkStatus {
         open: n.open,
         name: n.name,
         id: n.id.to_string(),
-        range: format!("{}/{}", n.range.addr(), n.range.prefix()),
+        range: n.range.to_string(),
+        routes,
         is_admin: n.admin == own,
         is_removed: n.is_removed,
         days_left: n.not_after.saturating_sub(now()) / (24 * 3600),

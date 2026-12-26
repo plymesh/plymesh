@@ -4,6 +4,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use plymesh::NodeId;
+use plymesh::proto::membership::{MAX_SUBNETS, Subnet};
 use plymesh::proto::roster::MAX_ROSTER;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -32,6 +33,8 @@ pub const JOIN: u8 = 9;
 /// Nothing else follows.
 pub const DONE: u8 = 10;
 pub const REJECTED: u8 = 11;
+/// Subnets that the sender offers. For the computer that manages the network.
+pub const ROUTES: u8 = 12;
 
 fn invalid(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
@@ -78,10 +81,7 @@ pub fn put_addresses(node: &NodeId, addresses: &[SocketAddr]) -> Vec<u8> {
     let addresses = &addresses[..addresses.len().min(MAX_ADDRESSES)];
     out.push(addresses.len() as u8);
     for a in addresses {
-        match a.ip() {
-            IpAddr::V4(ip) => out.extend([&[4], &ip.octets()[..]].concat()),
-            IpAddr::V6(ip) => out.extend([&[16], &ip.octets()[..]].concat()),
-        }
+        put_ip(&mut out, a.ip());
         out.extend(a.port().to_be_bytes());
     }
     out
@@ -96,14 +96,39 @@ pub fn get_addresses(body: &[u8]) -> io::Result<(NodeId, Vec<SocketAddr>)> {
     }
     let mut addresses = Vec::new();
     for _ in 0..count {
-        let ip: IpAddr = match r.u8()? {
-            4 => r.array::<4>()?.into(),
-            16 => r.array::<16>()?.into(),
-            _ => return Err(invalid("not an address")),
-        };
-        addresses.push((ip, u16::from_be_bytes(r.array()?)).into());
+        addresses.push((r.ip()?, u16::from_be_bytes(r.array()?)).into());
     }
     Ok((node, addresses))
+}
+
+pub fn put_routes(routes: &[Subnet]) -> Vec<u8> {
+    let routes = &routes[..routes.len().min(MAX_SUBNETS)];
+    let mut out = vec![routes.len() as u8];
+    for s in routes {
+        put_ip(&mut out, s.addr());
+        out.push(s.prefix());
+    }
+    out
+}
+
+pub fn get_routes(body: &[u8]) -> io::Result<Vec<Subnet>> {
+    let mut r = Reader(body);
+    let count = usize::from(r.u8()?);
+    if count > MAX_SUBNETS {
+        return Err(invalid("too many subnets"));
+    }
+    let subnet = |_| {
+        let (ip, prefix) = (r.ip()?, r.u8()?);
+        Subnet::new(ip, prefix).map_err(|_| invalid("not a subnet"))
+    };
+    (0..count).map(subnet).collect()
+}
+
+fn put_ip(out: &mut Vec<u8>, ip: IpAddr) {
+    match ip {
+        IpAddr::V4(ip) => out.extend([&[4], &ip.octets()[..]].concat()),
+        IpAddr::V6(ip) => out.extend([&[16], &ip.octets()[..]].concat()),
+    }
 }
 
 pub fn put_relays(relays: &[NetworkRelay]) -> Vec<u8> {
@@ -157,6 +182,14 @@ impl<'a> Reader<'a> {
         self.array().map(u64::from_be_bytes)
     }
 
+    fn ip(&mut self) -> io::Result<IpAddr> {
+        match self.u8()? {
+            4 => Ok(self.array::<4>()?.into()),
+            16 => Ok(self.array::<16>()?.into()),
+            _ => Err(invalid("not an address")),
+        }
+    }
+
     fn text(&mut self) -> io::Result<String> {
         let len = u16::from_be_bytes(self.array()?);
         let text = self.take(len.into())?.to_vec();
@@ -201,6 +234,16 @@ mod tests {
         assert_eq!(get_addresses(&a).unwrap(), (node, addresses));
         assert!(get_relays(&r).unwrap() == relays);
         assert_eq!(get_sequences(&put_sequences([4, 5])).unwrap(), [4, 5]);
+        let subnets: Vec<Subnet> =
+            ["192.168.1.0/24", "fd00::/64"].map(|s| s.parse().unwrap()).to_vec();
+        let s = put_routes(&subnets);
+        assert_eq!(get_routes(&s).unwrap(), subnets);
+        assert_eq!(get_routes(&put_routes(&[])).unwrap(), []);
+        for len in 0..s.len() {
+            assert!(get_routes(&s[..len]).is_err());
+        }
+        // Bits beyond the prefix.
+        assert!(get_routes(&[1, 4, 10, 0, 0, 1, 24]).is_err());
         for len in 0..a.len() {
             assert!(get_addresses(&a[..len]).is_err());
         }

@@ -18,9 +18,12 @@ mod names;
 mod networks;
 pub mod own;
 mod peers;
+mod ping;
+mod routes;
 pub mod service;
 mod sessions;
 pub mod state;
+mod subnets;
 mod tunnel;
 mod wire;
 

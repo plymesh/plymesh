@@ -9,7 +9,7 @@ mod network;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -32,9 +32,9 @@ use crate::admin::RelayStatus;
 use crate::config::ConfiguredRelay;
 use crate::peers::{Incoming, Link, Peers, Wanted};
 use crate::state::{State, wrong};
-use crate::tunnel::{self, Plan, Switch};
+use crate::tunnel::{self, Plan, RouteState, Switch};
 use crate::wire::{Answer, Header, PROTOCOL, read_answer, write_answer};
-use crate::{hostname, lock};
+use crate::{hostname, lock, routes};
 
 /// Streams for this are about networks. They are for the client itself.
 pub const MEMBERS: &str = "plymesh/members";
@@ -83,6 +83,7 @@ struct Told {
     sent: [u64; 2],
     addresses: HashMap<NodeId, Vec<SocketAddr>>,
     relays: Option<Vec<NetworkRelay>>,
+    routes: Option<Vec<Subnet>>,
     /// The certificate for which it got a new one.
     renewed: Option<u64>,
 }
@@ -110,6 +111,18 @@ pub struct Overview {
     pub interface: Option<tunnel::State>,
     /// Ports that others can connect to, if these are not all.
     pub open: Option<Vec<String>>,
+    pub routes: Vec<SubnetRoute>,
+}
+
+/// A subnet behind a member.
+pub struct SubnetRoute {
+    pub subnet: Subnet,
+    pub node: NodeId,
+    /// By the one who manages the network.
+    pub is_approved: bool,
+    /// This computer wants to use it.
+    pub is_used: bool,
+    pub state: Option<RouteState>,
 }
 
 pub struct Networks {
@@ -151,7 +164,10 @@ fn plans(all: &[Network]) -> Vec<Plan> {
         let others = n.others().map(|m| (m.node, m.addresses.clone())).collect();
         let names = n.roster.members.iter().map(|m| (m.name.clone(), m.addresses.clone()));
         let (name, range) = (n.name().to_owned(), n.roster.range);
-        Some(Plan { id: n.id, name, range, own, others, names: names.collect() })
+        let (names, offered) = (names.collect(), n.passed_on());
+        // The administrator may have changed something since the user has decided this.
+        let used = n.used().filter(|(s, node)| n.subnets_of(node).contains(s)).collect();
+        Some(Plan { id: n.id, name, range, own, others, names, used, offered })
     };
     all.iter().filter(|n| !n.is_removed()).filter_map(plan).collect()
 }
@@ -450,6 +466,28 @@ impl Networks {
         lock(&self.all).iter().any(|n| !n.relays().is_empty())
     }
 
+    fn routes(&self, n: &Network) -> Vec<SubnetRoute> {
+        let used: Vec<_> = n.used().collect();
+        let approved = n.roster.members.iter();
+        let mut all: Vec<(Subnet, NodeId)> =
+            approved.flat_map(|m| m.subnets.iter().map(|s| (*s, m.node))).collect();
+        let own = n.offered().into_iter().map(|s| (s, n.own()));
+        for route in n.requests().chain(own).chain(used.iter().copied()) {
+            if !all.contains(&route) {
+                all.push(route);
+            }
+        }
+        all.sort_unstable();
+        let show = |(subnet, node): (Subnet, NodeId)| SubnetRoute {
+            subnet,
+            node,
+            is_approved: n.subnets_of(&node).contains(&subnet),
+            is_used: used.contains(&(subnet, node)),
+            state: self.switch.route(&n.id, &subnet).filter(|_| used.contains(&(subnet, node))),
+        };
+        all.into_iter().map(show).collect()
+    }
+
     pub fn overview(&self) -> Vec<Overview> {
         let show = |n: &Network| Overview {
             name: n.name().to_owned(),
@@ -462,6 +500,7 @@ impl Networks {
             members: n.roster.members.clone(),
             interface: self.switch.state(&n.id),
             open: self.switch.open(&n.id),
+            routes: self.routes(n),
         };
         lock(&self.all).iter().map(show).collect()
     }
@@ -553,10 +592,17 @@ impl Networks {
             let header = Header { app: MEMBERS.into(), name: id.to_string(), channel: None };
             header.write(&mut send).await?;
             tokio::spawn(self.clone().hear_back(link.clone(), id, recv));
-            let (addresses, relays) = (HashMap::new(), None);
-            let (certificate, have, renewed) = (None, None, None);
-            let sent = [0; 2];
-            let new = Told { send, refusals, certificate, have, sent, addresses, relays, renewed };
+            let new = Told {
+                send,
+                refusals,
+                certificate: None,
+                have: None,
+                sent: [0; 2],
+                addresses: HashMap::new(),
+                relays: None,
+                routes: None,
+                renewed: None,
+            };
             told.insert(id, new);
         }
         let told = told.get_mut(&id).expect("it was added above");
@@ -595,6 +641,15 @@ impl Networks {
         }
         let Some(member) = member.filter(|m| network.accepts(m, now)) else { return out };
         // The rest is not for everybody.
+        if peer == network.roster.admin && !network.is_admin() {
+            let offered = network.offered();
+            // Also if nothing is left of what the administrator knows.
+            let is_known = told.routes.is_some() || !network.subnets_of(&self.own).is_empty();
+            if told.routes.as_ref() != Some(&offered) && (is_known || !offered.is_empty()) {
+                out.push((msg::ROUTES, msg::put_routes(&offered)));
+                told.routes = Some(offered);
+            }
+        }
         let mut put_addresses = |node: NodeId, addresses: &[SocketAddr]| {
             if told.addresses.get(&node).map_or(&[][..], Vec::as_slice) != addresses {
                 told.addresses.insert(node, addresses.to_vec());
@@ -748,6 +803,13 @@ impl Networks {
             msg::RELAYS if peer == network.roster.admin && !network.is_admin() => {
                 network.set_relays(msg::get_relays(body)?)?
             }
+            msg::ROUTES if network.is_admin() => {
+                let is_new = network.on_routes(peer, msg::get_routes(body)?, now)?;
+                for (subnet, _) in network.requests().filter(|(_, n)| is_new && *n == peer) {
+                    info!(node = %peer, %subnet, "a member offers a subnet, but it is not approved");
+                }
+                is_new
+            }
             msg::LEAVE => return Ok(Some(End::Leaves)),
             // Of a later version, or not for this node.
             _ => false,
@@ -792,6 +854,55 @@ impl Networks {
         names.find(is_free).expect("there are many")
     }
 
+    /// Something about subnets.
+    fn change<T>(
+        &self,
+        name: Option<&str>,
+        f: impl FnOnce(&mut Network) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let result = f(Self::choose(&mut lock(&self.all), name)?);
+        self.refresh();
+        result
+    }
+
+    /// Lets others use a network that this computer is in. Returns whether somebody still has to
+    /// agree.
+    pub fn offer(&self, subnet: &str, name: Option<&str>, is_offered: bool) -> io::Result<bool> {
+        let subnet = network::parse_subnet(subnet)?;
+        self.change(name, |n| {
+            n.offer(subnet, is_offered, now())?;
+            Ok(is_offered && !n.subnets_of(&n.own()).contains(&subnet))
+        })
+    }
+
+    pub fn agree(
+        &self,
+        member: &str,
+        subnet: &str,
+        name: Option<&str>,
+        is_agreed: bool,
+    ) -> io::Result<()> {
+        let subnet = network::parse_subnet(subnet)?;
+        self.change(name, |n| {
+            let node = find_member(n, member)?;
+            n.agree(&node, subnet, is_agreed, now())
+        })
+    }
+
+    pub fn use_subnet(
+        &self,
+        subnet: &str,
+        name: Option<&str>,
+        through: Option<&str>,
+        is_used: bool,
+    ) -> io::Result<()> {
+        let subnet = network::parse_subnet(subnet)?;
+        self.change(name, |n| {
+            let node = through.map(|t| find_member(n, t)).transpose()?;
+            n.use_subnet(subnet, node, is_used)
+        })
+    }
+
     pub fn create(
         &self,
         name: &str,
@@ -806,7 +917,7 @@ impl Networks {
             Some(range) => network::parse_range(range)?,
             None => {
                 let used = all.iter().map(|n| (n.roster.range.addr(), n.roster.range.prefix()));
-                network::choose_range(&used.chain(local_ranges()).collect::<Vec<_>>())?
+                network::choose_range(&used.chain(routes::local()).collect::<Vec<_>>())?
             }
         };
         let machine = machine_name(machine);
@@ -1096,11 +1207,7 @@ impl Networks {
         let is_wanted = |n: &&mut Network| n.is_admin() && name.is_none_or(|x| x == n.name());
         let mut found = Vec::new();
         for network in all.iter_mut().filter(is_wanted) {
-            let full = |e: &str| format!("{e}.{}", network.name());
-            let is_it = |e: &&plymesh::proto::roster::Entry| {
-                e.name == text || full(&e.name) == text || e.node.to_string() == text
-            };
-            if let Some(node) = network.roster.members.iter().find(is_it).map(|e| e.node) {
+            if let Ok(node) = find_member(network, text) {
                 found.push((network, node));
             }
         }
@@ -1189,13 +1296,13 @@ impl Networks {
     }
 }
 
-/// Networks that this computer is connected to, which new ones should not overlap with.
-fn local_ranges() -> impl Iterator<Item = (IpAddr, u8)> {
-    let all = if_addrs::get_if_addrs().unwrap_or_default().into_iter();
-    all.filter_map(|i| match i.addr {
-        if_addrs::IfAddr::V4(a) => Some((a.ip.into(), a.prefixlen)),
-        if_addrs::IfAddr::V6(_) => None,
-    })
+/// A member by its ID or name, with or without that of the network.
+fn find_member(network: &Network, text: &str) -> io::Result<NodeId> {
+    let full = |name: &str| format!("{name}.{}", network.name());
+    let mut all = network.roster.members.iter();
+    let found = all.find(|e| e.name == text || full(&e.name) == text || e.node.to_string() == text);
+    let name = network.name();
+    found.map(|e| e.node).ok_or_else(|| wrong(format!("{name} has no member {text:?}")))
 }
 
 /// Whether the certificate that was shown is on the list of removed members.

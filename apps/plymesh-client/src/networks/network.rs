@@ -15,12 +15,13 @@ use aws_lc_rs::rand::fill;
 use plymesh::proto::Error;
 use plymesh::proto::invite::{Invitation, InviteSecret, Pass, Proof};
 use plymesh::proto::membership::{
-    Invalid, MAX_REVOKED, Member, NetworkId, NetworkKey, RevocationList, Subnet,
+    Invalid, MAX_REVOKED, MAX_SUBNETS, Member, NetworkId, NetworkKey, RevocationList, Subnet,
 };
 use plymesh::proto::roster::{Entry, MAX_NAME, Roster, is_name};
 use plymesh::{Access, NodeId, Notice, RelayAddr};
 use serde::{Deserialize, Serialize};
 
+use crate::routes::overlaps;
 use crate::state::{hex, unhex, write, wrong};
 
 const DAY: u64 = 24 * 3600;
@@ -59,6 +60,19 @@ struct Saved {
     /// Where members could be reached without a relay.
     #[serde(default)]
     addresses: BTreeMap<String, Vec<SocketAddr>>,
+    /// Subnets that others may use through this computer, if the administrator agrees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    offered: Vec<String>,
+    /// Those that this computer uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    used: Vec<Used>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Used {
+    subnet: String,
+    /// Through this member.
+    node: String,
 }
 
 /// Only on the computer that manages the network.
@@ -143,6 +157,9 @@ pub struct Network {
     pub signed_revocations: Vec<u8>,
     saved: Saved,
     admin: Option<(NetworkKey, Admin)>,
+    /// What members offer, if this computer manages the network. They tell it again after every
+    /// start.
+    requests: BTreeMap<NodeId, Vec<Subnet>>,
 }
 
 /// Everything that another computer needs for managing the network.
@@ -195,12 +212,6 @@ pub fn choose_range(used: &[(IpAddr, u8)]) -> io::Result<Subnet> {
     Err(wrong("all of 10.0.0.0/8 is in use, choose a range with --range"))
 }
 
-fn overlaps(range: &Subnet, ip: IpAddr, prefix: u8) -> bool {
-    let (IpAddr::V4(a), IpAddr::V4(b)) = (range.addr(), ip) else { return false };
-    let shift = 32 - u32::from(range.prefix().min(prefix));
-    shift == 32 || u32::from(a) >> shift == u32::from(b) >> shift
-}
-
 pub fn parse_range(text: &str) -> io::Result<Subnet> {
     let parsed = text.split_once('/').and_then(|(ip, prefix)| {
         Subnet::new(IpAddr::V4(ip.parse().ok()?), prefix.parse().ok()?).ok()
@@ -212,6 +223,23 @@ pub fn parse_range(text: &str) -> io::Result<Subnet> {
     parsed.filter(is_good).ok_or_else(|| {
         wrong("a range is a private network with 8 to 28 bits, for example 10.20.0.0/22")
     })
+}
+
+/// A network that others can use through a computer.
+pub fn parse_subnet(text: &str) -> io::Result<Subnet> {
+    let error = || wrong(format!("{text:?} is not a local network like 192.168.1.0/24"));
+    let (ip, prefix) = text.split_once('/').ok_or_else(error)?;
+    let ip: Ipv4Addr = ip.parse().map_err(|_| error())?;
+    let prefix = prefix.parse().ok().filter(|n| (8..=32).contains(n)).ok_or_else(error)?;
+    let is_special = ip.is_loopback() || ip.is_multicast() || ip.is_link_local();
+    if is_special || ip.octets()[0] == 0 || ip.octets()[0] >= 240 {
+        return Err(error());
+    }
+    let start = Ipv4Addr::from(u32::from(ip) & u32::MAX << (32 - u32::from(prefix)));
+    // Better than guessing what was meant.
+    let is_start = start == ip;
+    let hint = || wrong(format!("{text} is an address, its network is {start}/{prefix}"));
+    if is_start { Subnet::new(ip.into(), prefix).map_err(failed) } else { Err(hint()) }
 }
 
 /// Makes a name of whatever the computer is called.
@@ -268,6 +296,7 @@ impl Network {
             signed_revocations,
             saved,
             admin,
+            requests: BTreeMap::new(),
         })
     }
 
@@ -350,6 +379,7 @@ impl Network {
             signed_revocations: Vec::new(),
             saved: Saved { name: name.into(), id: key.id().to_string(), ..Saved::default() },
             admin: Some((key, admin)),
+            requests: BTreeMap::new(),
         };
         this.create_directory()?;
         this.add(own, machine)?;
@@ -386,7 +416,8 @@ impl Network {
             return Err(io::Error::other("the answer does not fit to the invitation"));
         }
         let addresses = [(admin.to_string(), addresses)].into();
-        let saved = Saved { name: name(&roster, &id), id: id.to_string(), relays, addresses };
+        let (name, id_text) = (name(&roster, &id), id.to_string());
+        let saved = Saved { name, id: id_text, relays, addresses, ..Saved::default() };
         let this = Self {
             directory: parent.join(id.to_string()),
             own,
@@ -399,6 +430,7 @@ impl Network {
             signed_revocations,
             saved,
             admin: None,
+            requests: BTreeMap::new(),
         };
         this.save_all()?;
         Ok(this)
@@ -536,6 +568,185 @@ impl Network {
         all
     }
 
+    // Subnets
+
+    fn save_own(&self) -> io::Result<()> {
+        self.save(NETWORK_FILE, &serde_json::to_vec_pretty(&self.saved)?)
+    }
+
+    /// What this computer wants to let others use.
+    pub fn offered(&self) -> Vec<Subnet> {
+        self.saved.offered.iter().filter_map(|s| s.parse().ok()).collect()
+    }
+
+    /// Those that a member lets others use, and the administrator has agreed to.
+    pub fn subnets_of(&self, node: &NodeId) -> &[Subnet] {
+        self.roster.get(node).map_or(&[], |e| &e.subnets)
+    }
+
+    /// Those that this computer passes on.
+    pub fn passed_on(&self) -> Vec<Subnet> {
+        let agreed = self.subnets_of(&self.own);
+        self.offered().into_iter().filter(|s| agreed.contains(s)).collect()
+    }
+
+    /// Those of others that this computer wants to use.
+    pub fn used(&self) -> impl Iterator<Item = (Subnet, NodeId)> {
+        let all = self.saved.used.iter();
+        all.filter_map(|u| Some((u.subnet.parse().ok()?, u.node.parse().ok()?)))
+    }
+
+    /// What members offer without an agreement. Only the administrator's computer knows it.
+    pub fn requests(&self) -> impl Iterator<Item = (Subnet, NodeId)> {
+        let all = self.requests.iter().flat_map(|(n, all)| all.iter().map(|s| (*s, *n)));
+        all.filter(|(s, n)| !self.subnets_of(n).contains(s))
+    }
+
+    /// Lets others use a network of this computer, or not any more.
+    pub fn offer(&mut self, subnet: Subnet, is_offered: bool, now: u64) -> io::Result<()> {
+        let text = subnet.to_string();
+        let is_there = self.saved.offered.contains(&text);
+        if !is_offered && !is_there {
+            return Err(wrong(format!("this computer does not offer {subnet}")));
+        }
+        if is_offered && !is_there {
+            if self.is_inside(&subnet) {
+                return Err(wrong(format!("{subnet} is a part of the network itself")));
+            }
+            if self.saved.offered.len() >= MAX_SUBNETS {
+                return Err(wrong(format!("a computer can offer up to {MAX_SUBNETS} subnets")));
+            }
+        }
+        self.saved.offered.retain(|s| *s != text);
+        if is_offered {
+            self.saved.offered.push(text);
+        }
+        self.save_own()?;
+        if self.is_admin() {
+            // It is the same person who would have to agree.
+            let own = self.own;
+            self.on_routes(own, self.offered(), now)?;
+            if is_offered {
+                self.agree(&own, subnet, true, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_inside(&self, subnet: &Subnet) -> bool {
+        let range = &self.roster.range;
+        range.contains(subnet.addr()) && range.prefix() <= subnet.prefix()
+    }
+
+    /// Uses a subnet of a member, or not any more. If several have the same, the user has to
+    /// choose one.
+    pub fn use_subnet(
+        &mut self,
+        subnet: Subnet,
+        through: Option<NodeId>,
+        is_used: bool,
+    ) -> io::Result<()> {
+        let text = subnet.to_string();
+        if !is_used {
+            let before = self.saved.used.len();
+            self.saved.used.retain(|u| u.subnet != text);
+            let is_gone = self.saved.used.len() < before;
+            return if is_gone {
+                self.save_own()
+            } else {
+                Err(wrong(format!("this computer does not use {subnet}")))
+            };
+        }
+        let mut all: Vec<_> = self.others().filter(|e| e.subnets.contains(&subnet)).collect();
+        if let Some(node) = through {
+            all.retain(|e| e.node == node);
+        }
+        let node = match all[..] {
+            [e] => e.node,
+            [] if self.offered().contains(&subnet) => {
+                return Err(wrong(format!("this computer offers {subnet} itself")));
+            }
+            [] => {
+                let text = format!("nobody offers {subnet}, see \"network route list\"");
+                return Err(wrong(text));
+            }
+            _ => {
+                let names: Vec<_> = all.iter().map(|e| e.name.as_str()).collect();
+                let text =
+                    format!("{} offer {subnet}, choose one with --through", names.join(", "));
+                return Err(wrong(text));
+            }
+        };
+        self.saved.used.retain(|u| u.subnet != text);
+        self.saved.used.push(Used { subnet: text, node: node.to_string() });
+        self.save_own()
+    }
+
+    /// A member has told what it offers. Returns whether something has changed.
+    pub fn on_routes(&mut self, node: NodeId, all: Vec<Subnet>, now: u64) -> io::Result<bool> {
+        if !self.is_admin() || self.roster.get(&node).is_none() {
+            return Ok(false);
+        }
+        // Without a request, there is nothing to agree to any more.
+        let gone = self.subnets_of(&node).iter().filter(|s| !all.contains(s)).copied();
+        let gone: Vec<_> = gone.collect();
+        let is_new = self.requests.insert(node, all.clone()).unwrap_or_default() != all;
+        if gone.is_empty() {
+            return Ok(is_new);
+        }
+        self.set_subnets(&node, |s| !gone.contains(s), None, now)?;
+        Ok(true)
+    }
+
+    /// Lets others use a subnet through a member, or not any more.
+    pub fn agree(
+        &mut self,
+        node: &NodeId,
+        subnet: Subnet,
+        is_agreed: bool,
+        now: u64,
+    ) -> io::Result<()> {
+        self.admin()?;
+        let is_agreed_already = self.subnets_of(node).contains(&subnet);
+        if !is_agreed {
+            if !is_agreed_already {
+                return Err(wrong(format!("{subnet} was not approved")));
+            }
+            return self.set_subnets(node, |s| *s != subnet, None, now);
+        }
+        if is_agreed_already {
+            return Ok(());
+        }
+        if !self.requests.get(node).is_some_and(|all| all.contains(&subnet)) {
+            let text = format!(
+                "that computer does not offer {subnet}, or has not been connected. Run \"network \
+                 route advertise {subnet}\" there first"
+            );
+            return Err(wrong(text));
+        }
+        if self.is_inside(&subnet) {
+            return Err(wrong(format!("{subnet} is a part of the network itself")));
+        }
+        self.set_subnets(node, |_| true, Some(subnet), now)
+    }
+
+    fn set_subnets(
+        &mut self,
+        node: &NodeId,
+        stays: impl Fn(&Subnet) -> bool,
+        new: Option<Subnet>,
+        now: u64,
+    ) -> io::Result<()> {
+        let Some(mut entry) = self.roster.get(node).cloned() else {
+            return Err(wrong("not a member"));
+        };
+        entry.subnets.retain(stays);
+        entry.subnets.extend(new);
+        self.roster.insert(entry);
+        self.sign_roster(now)?;
+        self.renew_own(now).map(|_| ())
+    }
+
     // Managing
 
     fn admin(&mut self) -> io::Result<&mut (NetworkKey, Admin)> {
@@ -651,8 +862,11 @@ impl Network {
 
     /// A new certificate for a member, if it is time for that.
     pub fn renew(&mut self, member: &Member, now: u64) -> io::Result<Option<Vec<u8>>> {
-        let is_due = now >= member.not_before.saturating_add(RENEW_AFTER);
-        if !self.is_admin() || !is_due || self.roster.get(&member.node).is_none() {
+        let Some(entry) = self.roster.get(&member.node) else { return Ok(None) };
+        let is_old = now >= member.not_before.saturating_add(RENEW_AFTER);
+        // Or it says something else than the roster.
+        let is_due = is_old || member.subnets != entry.subnets;
+        if !self.is_admin() || !is_due {
             return Ok(None);
         }
         self.issue(&member.node, now).map(Some)
@@ -764,8 +978,8 @@ impl Network {
             let issued = admin.issued.entry(node.to_string());
             issued.or_insert(Issued { serial: *serial, not_after: now + VALIDITY });
         }
-        let addresses = known.map(|k| k.saved.addresses.clone()).unwrap_or_default();
-        let saved = Saved { name: name(&roster, &id), id: id.to_string(), relays, addresses };
+        let known = known.map(|k| k.saved.clone()).unwrap_or_default();
+        let saved = Saved { name: name(&roster, &id), id: id.to_string(), relays, ..known };
         let mut this = Self {
             directory: parent.join(id.to_string()),
             own,
@@ -778,6 +992,7 @@ impl Network {
             signed_revocations,
             saved,
             admin: Some((key, admin)),
+            requests: BTreeMap::new(),
         };
         this.create_directory()?;
         this.roster.admin = own;

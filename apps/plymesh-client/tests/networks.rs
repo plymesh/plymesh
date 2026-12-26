@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use plymesh::Endpoint;
 use plymesh::proto::membership::{Member, NetworkKey};
-use plymesh_client::admin::Command;
+use plymesh_client::admin::{Command, RouteStatus};
 use plymesh_client::forward;
 use plymesh_relay::server::Server;
 use plymesh_relay::state::StateDir;
@@ -337,4 +337,60 @@ async fn relays_can_serve_a_network() {
     let d = Computer::new(ONLY).await;
     d.join(&a.invite().await, "d").await.unwrap();
     d.sees(&["a.home", "b.home"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subnets_need_an_agreement() {
+    let [mut a, mut b, mut c] = three("").await;
+    let lan = "192.168.77.0/24";
+    for (wrong, why) in [
+        ("192.168.77.5/24", "its network is 192.168.77.0/24"),
+        ("127.0.0.0/8", "not a local network"),
+        ("0.0.0.0/0", "not a local network"),
+        ("nas", "not a local network"),
+    ] {
+        assert!(b.offer(wrong, false).await.unwrap_err().contains(why), "{wrong}");
+    }
+    let own = b.network().await.members[0].addresses[0].clone();
+    assert!(b.offer(&format!("{own}/32"), false).await.unwrap_err().contains("itself"));
+    // Nobody can agree to something that was not offered, and only one computer can.
+    assert!(a.approve("b", lan, false).await.is_err());
+    b.offer(lan, false).await.unwrap();
+    assert!(b.approve("b", lan, false).await.is_err());
+    a.sees_route("requested", |r| r.len() == 1 && !r[0].is_approved && r[0].member == "b").await;
+    // Others do not even hear of it.
+    assert!(c.network().await.routes.is_empty());
+    assert!(c.use_subnet(lan, false).await.unwrap_err().contains("nobody offers"));
+    a.approve("b", lan, false).await.unwrap();
+    c.sees_route("approved", |r| r.len() == 1 && r[0].is_approved && !r[0].is_used).await;
+    c.use_subnet(lan, false).await.unwrap();
+
+    // The one who manages the network does not have to ask. Then there is a choice.
+    a.offer(lan, false).await.unwrap();
+    c.sees_route("offered twice", |r| r.iter().filter(|r| r.is_approved).count() == 2).await;
+    assert!(c.use_subnet(lan, false).await.unwrap_err().contains("--through"));
+    let used = |r: &[RouteStatus], member: &str| {
+        let mut all = r.iter().filter(|r| r.is_used);
+        all.next().is_some_and(|r| r.member == member && r.is_approved) && all.next().is_none()
+    };
+    c.sees_route("used", |r| used(r, "b")).await;
+
+    // Everybody remembers this.
+    tokio::join!(a.stop(), b.stop(), c.stop());
+    tokio::join!(a.start(), b.start(), c.start());
+    c.sees(&["a.home", "b.home"]).await;
+    c.sees_route("still used", |r| r.len() == 2 && used(r, "b")).await;
+    b.sees_route("still offered", |r| r.iter().any(|r| r.is_own && r.is_approved)).await;
+
+    // While the others are away, one of them changes its mind.
+    a.stop().await;
+    b.offer(lan, true).await.unwrap();
+    a.start().await;
+    c.sees_route("withdrawn", |r| r.iter().any(|r| r.is_used && !r.is_approved)).await;
+    c.use_subnet(lan, true).await.unwrap();
+    assert!(c.use_subnet(lan, true).await.is_err());
+    c.sees_route("one left", |r| r.len() == 1 && r[0].member == "a" && !r[0].is_used).await;
+    // It may offer it again, but that needs a new agreement.
+    b.offer(lan, false).await.unwrap();
+    a.sees_route("requested again", |r| r.iter().any(|r| !r.is_approved)).await;
 }

@@ -194,6 +194,26 @@ fn networks_can_be_managed() {
     }
 
     let file = a.dir.join("home.backup");
+    // The computer that manages the network agrees with itself.
+    let route = |rest: &[&'static str]| [&["network", "route"], rest].concat();
+    let lan = "192.168.77.0/24";
+    for bad in [&[][..], &["list", "x"], &["use"], &["advertise", lan, "home", "x"], &["x", lan]] {
+        assert!(b.run(&route(bad)).is_err(), "{bad:?}");
+    }
+    assert!(b.run(&route(&["list"])).unwrap().contains("there are none"));
+    a.run(&route(&["advertise", lan])).unwrap();
+    let end = Instant::now() + PATIENCE;
+    while b.run(&route(&["use", lan, "--through", "nas"])).is_err() {
+        assert!(Instant::now() < end);
+        sleep(Duration::from_millis(100));
+    }
+    let list = b.run(&route(&["list"])).unwrap();
+    assert!(list.contains("home: subnet 192.168.77.0/24 behind nas"), "{list}");
+    assert!(b.run(&route(&["approve", "nas", lan, "--stop"])).is_err());
+    b.run(&route(&["use", lan, "home", "--stop"])).unwrap();
+    a.run(&route(&["advertise", lan, "--stop"])).unwrap();
+    assert!(a.run(&route(&["list"])).unwrap().contains("there are none"));
+
     let backup = ["network", "backup", file.to_str().unwrap()];
     a.run(&backup).unwrap();
     // It is not replaced.

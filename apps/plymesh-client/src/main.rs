@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::{env, fs, io};
 
-use plymesh_client::admin::{Command, Reply};
+use plymesh_client::admin::{Command, Reply, RouteStatus};
 use plymesh_client::client::{Client, Local};
 use plymesh_client::config::{CONFIG_FILE, Config};
 use plymesh_client::doctor;
@@ -43,6 +43,15 @@ Usage: plymesh-client [--dir <directory>] <command>
   network remove <member> [<network>]
                                      Remove a member. It has to be done where the network was
                                      created
+  network route list                 Show the local networks behind members
+  network route advertise <ip>/<bits> [<network>] [--stop]
+                                     Let others use a local network of this computer, for
+                                     example 192.168.1.0/24, or not any more
+  network route approve <member> <ip>/<bits> [<network>] [--stop]
+                                     Agree to that. It has to be done where the network was
+                                     created
+  network route use <ip>/<bits> [<network>] [--through <member>] [--stop]
+                                     Reach the computers there from this one
   network leave [<network>] [--destroy]
   network backup <file> [<network>]  Save what is needed to manage the network from another
                                      computer. Whoever has the file can add members
@@ -222,6 +231,8 @@ async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
     let computer = take_option("--computer", &mut args)?;
     let range = take_option("--range", &mut args)?;
     let minutes = take_option("--minutes", &mut args)?;
+    let through = take_option("--through", &mut args)?;
+    let stop = args.iter().position(|a| *a == "--stop").map(|i| args.remove(i)).is_some();
     let destroy = args.iter().position(|a| *a == "--destroy").map(|i| args.remove(i)).is_some();
     if args.iter().any(|a| a.starts_with("--")) {
         return Ok(false);
@@ -240,6 +251,18 @@ async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
         (Some(&"list"), []) => Command::Networks,
         (Some(&"remove"), [member, rest @ ..]) if rest.len() < 2 => {
             Command::RemoveMember { member: text(member), network: rest.first().map(text) }
+        }
+        (Some(&"route"), ["list"]) => Command::Networks,
+        (Some(&"route"), ["advertise", subnet, rest @ ..]) if rest.len() < 2 => {
+            Command::OfferSubnet { subnet: text(subnet), network: rest.first().map(text), stop }
+        }
+        (Some(&"route"), ["approve", member, subnet, rest @ ..]) if rest.len() < 2 => {
+            let (member, subnet) = (text(member), text(subnet));
+            Command::ApproveSubnet { member, subnet, network: rest.first().map(text), stop }
+        }
+        (Some(&"route"), ["use", subnet, rest @ ..]) if rest.len() < 2 => {
+            let (subnet, network) = (text(subnet), rest.first().map(text));
+            Command::UseSubnet { subnet, network, through, stop }
         }
         (Some(&"leave"), rest @ ([] | [_])) => {
             Command::LeaveNetwork { network: rest.first().map(text), destroy }
@@ -269,6 +292,9 @@ async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
         "restore" => println!("this computer manages {answer} now"),
         "backup" => save(Path::new(backup.unwrap_or_default()), answer)?,
         "list" => show_networks(&reply),
+        "route" if args[1] == "list" && !show_routes(&reply) => {
+            println!("there are none, see \"network route advertise\"");
+        }
         _ => {}
     }
     Ok(true)
@@ -285,6 +311,34 @@ fn save(path: &Path, text: &str) -> io::Result<()> {
         file.sync_all()
     });
     result.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+fn describe(r: &RouteStatus) -> String {
+    let RouteStatus { subnet, member, .. } = r;
+    let state = match (r.is_own, r.is_approved) {
+        (true, true) => "others can use it",
+        (_, false) if r.is_used => "not offered any more",
+        (true, false) => "waits for \"network route approve\"",
+        (false, false) => {
+            return format!(
+                "subnet {subnet} behind {member}, waits for \"network route approve {member} {subnet}\""
+            );
+        }
+        _ if r.error.is_some() => &format!("cannot be used: {}", r.error.as_deref().unwrap_or("")),
+        _ if r.is_here => "this computer is there itself at the moment",
+        _ if r.is_used => "in use",
+        _ => &format!("see \"network route use {subnet}\""),
+    };
+    let member = if r.is_own { "this computer" } else { member };
+    format!("subnet {subnet} behind {member}, {state}")
+}
+
+/// Returns whether there are some.
+fn show_routes(reply: &Reply) -> bool {
+    for n in &reply.networks {
+        n.routes.iter().for_each(|r| println!("{}: {}", n.name, describe(r)));
+    }
+    reply.networks.iter().any(|n| !n.routes.is_empty())
 }
 
 fn show_networks(reply: &Reply) {
@@ -322,6 +376,7 @@ fn show_networks(reply: &Reply) {
         if n.invitations > 0 {
             println!("  {} open invitations", n.invitations);
         }
+        n.routes.iter().for_each(|r| println!("  {}", describe(r)));
         for m in &n.members {
             let route = match &m.route {
                 _ if m.is_own => "this computer",

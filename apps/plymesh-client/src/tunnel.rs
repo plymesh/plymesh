@@ -13,18 +13,19 @@ use plymesh::{Endpoint, NodeId};
 use plymesh_local::Code;
 use plymesh_netstack::dns::{self, Name};
 use plymesh_netstack::{
-    Filter, Packer, Packet, Segment, Unpacker, Unreachable, limit_segments, unreachable,
+    Filter, Packer, Packet, Segment, Unpacker, Unreachable, limit_segments, refusal, unreachable,
 };
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{info, warn};
 
 use crate::acceleration::{self, Connections, Ends, Sorted};
 use crate::config::{Acceleration, Filters};
 use crate::interface::{About, Interface, Interfaces, Reader, Writer, is_taken};
 use crate::peers::{Incoming, Link, Peers};
-use crate::{lock, names, wire};
+use crate::subnets::{Gateway, Way};
+use crate::{lock, names, routes, wire};
 
 /// How long packets wait for a connection.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -34,6 +35,8 @@ const MAX_WAITING: usize = 64 * 1024;
 const AWAY: Duration = Duration::from_secs(5);
 /// Between attempts to create an interface.
 const RETRY: Duration = Duration::from_secs(30);
+/// Between looking for networks that this computer is in, if it uses or offers subnets.
+const LOOK: Duration = Duration::from_secs(5);
 
 /// A network that this computer is in, as far as it matters here.
 #[derive(Clone, PartialEq, Eq)]
@@ -45,6 +48,10 @@ pub struct Plan {
     pub others: Vec<(NodeId, Vec<IpAddr>)>,
     /// The names of all members, with this computer.
     pub names: Vec<(String, Vec<IpAddr>)>,
+    /// Subnets of others that this computer uses, and who leads there.
+    pub used: Vec<(Subnet, NodeId)>,
+    /// Those of this computer that others may use.
+    pub offered: Vec<Subnet>,
 }
 
 impl Plan {
@@ -98,16 +105,46 @@ struct Active {
     interface: Arc<Interface>,
     /// If others cannot connect to everything.
     filter: Option<Arc<Filter>>,
+    /// Subnets that the system sends packets for to the interface, the smallest first.
+    routes: Vec<(Subnet, NodeId)>,
+    ranges: Vec<Subnet>,
 }
 
 impl Active {
-    fn new(plan: Plan, interface: Arc<Interface>, filter: Option<Arc<Filter>>) -> Self {
+    fn new(
+        plan: Plan,
+        interface: Arc<Interface>,
+        filter: Option<Arc<Filter>>,
+        mut routes: Vec<(Subnet, NodeId)>,
+    ) -> Self {
         let each = plan.others.iter().flat_map(|(node, all)| all.iter().map(|ip| (*ip, *node)));
-        Self { by_address: each.collect(), plan, interface, filter }
+        routes.sort_by_key(|(subnet, _)| std::cmp::Reverse(subnet.prefix()));
+        let ranges = plan.ranges().into_iter().filter_map(|(ip, n)| Subnet::new(ip, n).ok());
+        let ranges = ranges.collect();
+        Self { by_address: each.collect(), plan, interface, filter, routes, ranges }
     }
-}
 
-impl Active {
+    /// Whether the address belongs to the network itself.
+    fn is_in_range(&self, ip: IpAddr) -> bool {
+        self.ranges.iter().any(|range| range.contains(ip))
+    }
+
+    /// Who gets packets for this address, and whether it is its own.
+    fn leads_to(&self, ip: IpAddr) -> Option<(NodeId, bool)> {
+        if let Some(node) = self.by_address.get(&ip) {
+            return Some((*node, true));
+        }
+        if self.routes.is_empty() || self.is_in_range(ip) {
+            return None;
+        }
+        self.routes.iter().find(|(subnet, _)| subnet.contains(ip)).map(|(_, node)| (*node, false))
+    }
+
+    /// The subnet of this computer that others may use for this address.
+    fn offers(&self, ip: IpAddr) -> Option<Subnet> {
+        self.plan.offered.iter().find(|s| s.contains(ip)).copied()
+    }
+
     /// Who has this name, such as `nas.home.internal`.
     fn find(&self, name: &str) -> Name {
         let zone = names::zone(&self.plan.name);
@@ -129,6 +166,10 @@ pub struct Switch {
     /// Packets that a node must not send.
     dropped: AtomicU64,
     connections: Arc<Connections>,
+    gateway: Arc<Gateway>,
+    routes: Mutex<HashMap<(NetworkId, Subnet), RouteState>>,
+    /// The addresses of this computer, as long as others may use subnets.
+    own: RwLock<Arc<Vec<IpAddr>>>,
     /// Of networks that may not exist.
     filters: Filters,
     acceleration: Acceleration,
@@ -144,6 +185,20 @@ impl Switch {
         let mut all: Vec<_> = self.filters.keys().cloned().collect();
         all.sort();
         all
+    }
+
+    /// How something of another member may go on to a subnet of this computer.
+    fn way(&self, active: &[Active], a: &Active, node: NodeId, to: IpAddr) -> Option<Way> {
+        let subnet = a.offers(to)?;
+        // Nobody gets into another network through this computer.
+        let is_other = !active.iter().any(|a| a.is_in_range(to));
+        is_other.then_some(Way { network: a.plan.id, node, subnet })
+    }
+
+    /// Whether this is an address of this computer outside of the networks. What others may
+    /// connect to on this computer does not depend on the address.
+    fn is_own(&self, ip: IpAddr) -> bool {
+        self.own.read().unwrap_or_else(PoisonError::into_inner).contains(&ip)
     }
 
     fn active(&self) -> Arc<Vec<Active>> {
@@ -164,17 +219,39 @@ impl Switch {
         for d in datagrams {
             unpacker.push(d, |bytes| {
                 let place = Packet::parse(bytes).ok().and_then(|p| {
-                    let is_right = |a: &Active| {
+                    let comes_from_there = |a: &Active| {
                         networks.contains(&a.plan.id)
-                            && a.by_address.get(&p.source()) == Some(&node)
-                            && a.plan.own.contains(&p.destination())
+                            && a.leads_to(p.source()).is_some_and(|(n, _)| n == node)
                     };
-                    Some((active.iter().position(is_right)?, p))
+                    let is_right =
+                        |a: &Active| a.plan.own.contains(&p.destination()) && comes_from_there(a);
+                    if let Some(i) = active.iter().position(is_right) {
+                        return Some((i, p, None));
+                    }
+                    let mut all = active.iter().enumerate();
+                    all.find_map(|(i, a)| {
+                        let is_member = networks.contains(&a.plan.id)
+                            && a.by_address.get(&p.source()) == Some(&node);
+                        let way = self.way(&active, a, node, p.destination());
+                        Some((i, p, Some(way.filter(|_| is_member)?)))
+                    })
                 });
-                let Some((i, p)) = place else {
+                let Some((i, p, way)) = place else {
                     dropped += 1;
                     return;
                 };
+                if let Some(way) = way {
+                    let filter = active[i].filter.as_ref().filter(|_| self.is_own(p.destination()));
+                    if filter.is_some_and(|f| !f.lets_in(&p, now)) {
+                        refused.extend(unreachable(&p, Unreachable::Prohibited, p.destination()));
+                    } else if Segment::of(&p).is_some() {
+                        // These arrive as streams, or belong to one that does not exist any more.
+                        refused.extend(refusal(&p));
+                    } else {
+                        self.gateway.pass(way, link, &p);
+                    }
+                    return;
+                }
                 let ends = Segment::of(&p);
                 let ends = ends.map(|s| Ends { here: s.destination, there: s.source });
                 if ends.is_some_and(|e| self.connections.contains(&e)) {
@@ -215,17 +292,22 @@ impl Switch {
             timeout(PATIENCE, stream.link.belongs_to(&id)).await.map_err(|_| Code::Denied)?;
             let active = self.active();
             let a = active.iter().find(|a| a.plan.id == id).ok_or(Code::Unavailable)?;
-            let is_right = a.by_address.get(&ends.there.ip()) == Some(&node)
-                && a.plan.own.contains(&ends.here.ip());
-            if !is_right {
+            if a.by_address.get(&ends.there.ip()) != Some(&node) {
                 return Err(Code::Denied);
             }
-            let filter = a.filter.as_ref();
+            let to = ends.here.ip();
+            let is_member = a.plan.own.contains(&to);
+            let way = if is_member { None } else { self.way(&active, a, node, to) };
+            if !is_member && way.is_none() {
+                return Err(Code::Denied);
+            }
+            let filter = a.filter.as_ref().filter(|_| is_member || self.is_own(to));
             let is_open = filter.is_none_or(|f| f.accepts_tcp(ends.here.port()));
-            Ok(is_open.then(|| (id, ends, a.interface.clone())))
+            Ok(is_open.then(|| (id, ends, a.interface.clone(), way)))
         };
         match result.await {
-            Ok(Some((id, ends, interface))) => {
+            Ok(Some((_, ends, _, Some(way)))) => self.gateway.connect(way, ends, stream),
+            Ok(Some((id, ends, interface, None))) => {
                 self.connections.accept(id, ends, &interface, stream);
             }
             Ok(None) => acceleration::prohibit(stream.send).await,
@@ -247,6 +329,11 @@ impl Switch {
         Some(filter.open().iter().map(ToString::to_string).collect())
     }
 
+    /// What has become of a subnet that this computer uses.
+    pub fn route(&self, network: &NetworkId, subnet: &Subnet) -> Option<RouteState> {
+        lock(&self.routes).get(&(*network, *subnet)).cloned()
+    }
+
     /// What has become of the interface of a network, if there should be one.
     pub fn state(&self, network: &NetworkId) -> Option<State> {
         lock(&self.states).get(network).cloned()
@@ -265,11 +352,21 @@ pub enum State {
     Fails(String),
 }
 
+/// What has become of a subnet that this computer uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteState {
+    Works,
+    /// This computer is in this network itself at the moment, or in one with the same addresses.
+    Here,
+    Fails(String),
+}
+
 /// An interface, whose packets are read as long as this is there.
 struct Running {
     about: About,
     interface: Arc<Interface>,
     reader: Option<AbortHandle>,
+    routes: HashMap<Subnet, RouteState>,
 }
 
 impl Running {
@@ -327,6 +424,7 @@ impl Tunnel {
         }
         let mut running: HashMap<NetworkId, Running> = HashMap::new();
         let mut unknown: HashSet<_> = self.switch.filters.keys().collect();
+        let mut next_try = Instant::now();
         loop {
             let wanted = plans.borrow_and_update().clone();
             for name in unknown.extract_if(|name| !wanted.iter().any(|p| p.name == **name)) {
@@ -339,57 +437,176 @@ impl Tunnel {
                 plan.and_then(Plan::about).as_ref() == Some(&r.about)
             });
             lock(&self.switch.states).retain(|id, _| wanted.iter().any(|p| p.id == *id));
+            let has_subnets = wanted.iter().any(|p| !p.used.is_empty() || !p.offered.is_empty());
+            // Before anybody can use them, because of the filters.
+            let local = if has_subnets { self.look(&wanted).await } else { Vec::new() };
             self.publish(&wanted, &running);
-            let mut all_work = true;
-            for plan in &wanted {
-                if running.contains_key(&plan.id) {
-                    continue;
-                }
-                let (state, new) = match self.create(plan).await {
-                    Ok(r) => (r.state(), Some(r)),
-                    Err(e) => (State::Fails(e.to_string()), None),
-                };
-                let old = lock(&self.switch.states).insert(plan.id, state.clone());
-                if let State::Fails(error) = &state
-                    && old.as_ref() != Some(&state)
-                {
-                    warn!(network = plan.name, error, "there is no virtual interface");
-                }
-                if let State::Works { names_error: Some(error), .. } = &state {
-                    warn!(network = plan.name, error, "the system does not know the names");
-                }
-                all_work &= new.is_some();
-                running.extend(new.map(|r| (plan.id, r)));
-                self.publish(&wanted, &running);
-                // Not before it is known where packets go.
-                if let Some(r) = running.get_mut(&plan.id) {
-                    let task = self.clone().read(plan.id, r.interface.clone());
-                    r.reader = Some(tokio::spawn(task).abort_handle());
-                }
+            if Instant::now() >= next_try {
+                self.create_missing(&wanted, &mut running).await;
+                next_try = Instant::now() + RETRY;
             }
+            self.update_routes(&wanted, &mut running, &local).await;
+            let all_work = wanted.iter().all(|p| running.contains_key(&p.id));
             tokio::select! {
-                changed = plans.changed() => if changed.is_err() { return },
-                () = sleep(RETRY), if !all_work => {}
+                changed = plans.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    next_try = Instant::now();
+                }
+                () = sleep_until(next_try), if !all_work => {}
+                () = sleep(LOOK), if has_subnets => {}
             }
         }
+    }
+
+    async fn create_missing(
+        self: &Arc<Self>,
+        wanted: &[Plan],
+        running: &mut HashMap<NetworkId, Running>,
+    ) {
+        for plan in wanted {
+            if running.contains_key(&plan.id) {
+                continue;
+            }
+            let (state, new) = match self.create(plan).await {
+                Ok(r) => (r.state(), Some(r)),
+                Err(e) => (State::Fails(e.to_string()), None),
+            };
+            let old = lock(&self.switch.states).insert(plan.id, state.clone());
+            if let State::Fails(error) = &state
+                && old.as_ref() != Some(&state)
+            {
+                warn!(network = plan.name, error, "there is no virtual interface");
+            }
+            if let State::Works { names_error: Some(error), .. } = &state {
+                warn!(network = plan.name, error, "the system does not know the names");
+            }
+            running.extend(new.map(|r| (plan.id, r)));
+            self.publish(wanted, running);
+            // Not before it is known where packets go.
+            if let Some(r) = running.get_mut(&plan.id) {
+                let task = self.clone().read(plan.id, r.interface.clone());
+                r.reader = Some(tokio::spawn(task).abort_handle());
+            }
+        }
+    }
+
+    /// The addresses of this computer outside of the networks.
+    async fn look(&self, wanted: &[Plan]) -> Vec<(IpAddr, u8)> {
+        let mut local = tokio::task::spawn_blocking(routes::local).await.unwrap_or_default();
+        local.retain(|(ip, _)| !wanted.iter().any(|p| p.own.contains(ip)));
+        let own = Arc::new(local.iter().map(|(ip, _)| *ip).collect());
+        *self.switch.own.write().unwrap_or_else(PoisonError::into_inner) = own;
+        local
+    }
+
+    /// Tells the system which subnets of others are behind the interfaces. While this computer
+    /// is in such a network itself, it does not need another way there.
+    async fn update_routes(
+        &self,
+        wanted: &[Plan],
+        running: &mut HashMap<NetworkId, Running>,
+        local: &[(IpAddr, u8)],
+    ) {
+        let is_system = matches!(self.interfaces, Interfaces::System);
+        let is_here =
+            |s: &Subnet| is_system && local.iter().any(|(ip, n)| routes::overlaps(s, *ip, *n));
+        for plan in wanted {
+            let Some(r) = running.get(&plan.id) else { continue };
+            let (name, address) = (r.interface.name.clone(), r.about.ipv4.0);
+            let change = |subnet: Subnet, is_new: bool| {
+                let name = name.clone();
+                tokio::task::spawn_blocking(move || match (is_system, is_new) {
+                    (false, _) => Ok(()),
+                    (true, true) => routes::add(&subnet, &name, address),
+                    (true, false) => routes::remove(&subnet, &name),
+                })
+            };
+            let used = |s: &Subnet| plan.used.iter().any(|(u, _)| u == s);
+            let old: Vec<Subnet> = r.routes.keys().copied().collect();
+            for subnet in old.into_iter().filter(|s| !used(s) || is_here(s)) {
+                let Some(r) = running.get_mut(&plan.id) else { continue };
+                if r.routes.remove(&subnet) == Some(RouteState::Works) {
+                    self.publish(wanted, running);
+                    if let Err(error) = change(subnet, false).await.unwrap_or(Ok(())) {
+                        warn!(network = plan.name, %subnet, %error, "cannot remove a route");
+                    }
+                }
+            }
+            for (subnet, _) in &plan.used {
+                let Some(r) = running.get_mut(&plan.id) else { continue };
+                let old = r.routes.get(subnet).cloned();
+                if old == Some(RouteState::Works) {
+                    continue;
+                }
+                if is_here(subnet) {
+                    r.routes.insert(*subnet, RouteState::Here);
+                    continue;
+                }
+                // The packets come as soon as the system knows about it.
+                r.routes.insert(*subnet, RouteState::Works);
+                self.publish(wanted, running);
+                let is_taken = is_system && routes::is_taken(subnet);
+                let error = match is_taken {
+                    true => Some("something else on this computer uses it already".to_owned()),
+                    false => match change(*subnet, true).await {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(e.to_string()),
+                        Err(e) => Some(e.to_string()),
+                    },
+                };
+                match error {
+                    None => info!(network = plan.name, %subnet, "using a subnet"),
+                    Some(error) => {
+                        let state = RouteState::Fails(error.clone());
+                        if old.as_ref() != Some(&state) {
+                            warn!(network = plan.name, %subnet, error, "cannot use a subnet");
+                        }
+                        running.get_mut(&plan.id).map(|r| r.routes.insert(*subnet, state));
+                    }
+                }
+            }
+        }
+        self.publish(wanted, running);
     }
 
     fn publish(&self, plans: &[Plan], running: &HashMap<NetworkId, Running>) {
         let active = plans.iter().filter_map(|p| {
             let r = running.get(&p.id)?;
             let filter = self.switch.filters.get(&p.name).cloned().flatten();
-            Some(Active::new(p.clone(), r.interface.clone(), filter))
+            let works = |s: &Subnet| r.routes.get(s) == Some(&RouteState::Works);
+            let routes = p.used.iter().filter(|(s, _)| works(s)).copied().collect();
+            Some(Active::new(p.clone(), r.interface.clone(), filter, routes))
         });
         let active: Vec<_> = active.collect();
+        let routes = running.iter().flat_map(|(id, r)| {
+            let all = r.routes.iter();
+            all.map(|(subnet, state)| ((*id, *subnet), state.clone()))
+        });
+        *lock(&self.switch.routes) = routes.collect();
         // Connections must not go through what they carry.
-        self.endpoint.exclude_networks(active.iter().flat_map(|a| a.plan.ranges()).collect());
+        let mut excluded: Vec<_> = active.iter().flat_map(|a| a.plan.ranges()).collect();
+        if matches!(self.interfaces, Interfaces::System) {
+            let routes = active.iter().flat_map(|a| &a.routes);
+            excluded.extend(routes.map(|(subnet, _)| (subnet.addr(), subnet.prefix())));
+        }
+        self.endpoint.exclude_networks(excluded);
         let active = Arc::new(active);
         *self.switch.active.write().unwrap_or_else(PoisonError::into_inner) = active.clone();
         self.switch.connections.retain(|id, node, ends| {
             let is_right = |a: &Active| {
                 a.plan.id == *id
                     && a.plan.own.contains(&ends.here.ip())
-                    && a.by_address.get(&ends.there.ip()) == Some(node)
+                    && a.leads_to(ends.there.ip()).is_some_and(|(n, _)| n == *node)
+            };
+            active.iter().any(is_right)
+        });
+        self.switch.gateway.retain(|way| {
+            let is_right = |a: &Active| {
+                a.plan.id == way.network
+                    && a.plan.offered.contains(&way.subnet)
+                    && a.plan.others.iter().any(|(node, _)| *node == way.node)
             };
             active.iter().any(is_right)
         });
@@ -407,7 +624,7 @@ impl Tunnel {
         let created = tokio::task::spawn_blocking(move || interfaces.create(&a));
         let interface = Arc::new(created.await.map_err(io::Error::other)??);
         info!(network = plan.name, interface = interface.name, address = %about.ipv4.0, "connected");
-        Ok(Running { about, interface, reader: None })
+        Ok(Running { about, interface, reader: None, routes: HashMap::new() })
     }
 
     /// Sends what this computer has for others.
@@ -439,7 +656,7 @@ impl Tunnel {
                     answers.push(p.bytes());
                     continue;
                 }
-                let Some(node) = a.by_address.get(&p.destination()) else {
+                let Some((node, is_member)) = a.leads_to(p.destination()) else {
                     if a.plan.gateway(p.source()) == Some(p.destination())
                         && let Some(answer) = dns::answer(&p, |name| a.find(name))
                     {
@@ -458,14 +675,26 @@ impl Tunnel {
                 {
                     continue;
                 }
-                let i = batches.iter().position(|b| b.node == *node).unwrap_or_else(|| {
-                    let link = self.peers.link(node).filter(|l| l.networks().contains(&id));
-                    batches.push(Batch { node: *node, link, out: Vec::new() });
+                if !is_member && segment.as_ref().is_some_and(|s| !s.is_start()) {
+                    // The connection has ended without telling the program.
+                    refusal(&p).iter().for_each(|answer| answers.push(answer));
+                    continue;
+                }
+                let i = batches.iter().position(|b| b.node == node).unwrap_or_else(|| {
+                    let link = self.peers.link(&node).filter(|l| l.networks().contains(&id));
+                    batches.push(Batch { node, link, out: Vec::new() });
                     batches.len() - 1
                 });
                 let Batch { link, out, .. } = &mut batches[i];
-                if link.as_ref().is_some_and(|l| self.accelerate(a, l, &p)) {
-                    continue;
+                if let Some(l) = link {
+                    match self.accelerate(a, l, &p, is_member) {
+                        Taken::Yes => continue,
+                        Taken::No => {}
+                        Taken::Never => {
+                            self.refuse(&a.plan, &p, &mut answers);
+                            continue;
+                        }
+                    }
                 }
                 limit_segments(bytes, Packer::MAX_WHOLE);
                 let Ok(p) = Packet::parse(bytes) else { continue };
@@ -474,8 +703,8 @@ impl Tunnel {
                         let flow = p.flow(&self.hasher);
                         lock(&link.packer).push(flow, p.bytes(), |f, d| out.push((f, d)));
                     }
-                    None if self.is_away(node) => self.refuse(&a.plan, &p, &mut answers),
-                    None => self.hold(&active, id, *node, p.bytes()),
+                    None if self.is_away(&node) => self.refuse(&a.plan, &p, &mut answers),
+                    None => self.hold(&active, id, node, p.bytes()),
                 }
             }
             batches.into_iter().for_each(Batch::send);
@@ -485,10 +714,16 @@ impl Tunnel {
     }
 
     /// Makes a stream out of a connection if it begins with this packet and the user wants it.
-    fn accelerate(&self, a: &Active, link: &Link, packet: &Packet<'_>) -> bool {
-        let Some(s) = Segment::of(packet).filter(Segment::is_start) else { return false };
-        self.switch.acceleration.includes(s.destination.port())
-            && self.switch.connections.start(a.plan.id, &a.interface, link, &s, packet)
+    /// There is no other way into subnets.
+    fn accelerate(&self, a: &Active, link: &Link, packet: &Packet<'_>, is_member: bool) -> Taken {
+        let Some(s) = Segment::of(packet).filter(Segment::is_start) else { return Taken::No };
+        let is_wanted = !is_member || self.switch.acceleration.includes(s.destination.port());
+        let connections = &self.switch.connections;
+        match is_wanted && connections.start(a.plan.id, &a.interface, link, &s, packet, is_member) {
+            true => Taken::Yes,
+            false if is_member => Taken::No,
+            false => Taken::Never,
+        }
     }
 
     /// Tells a program on this computer that nobody gets its packet.
@@ -543,7 +778,12 @@ impl Tunnel {
             Some(link) => {
                 let current = self.switch.active();
                 let a = current.iter().find(|a| a.plan.id == id);
-                let packets = packets.filter(|p| !a.is_some_and(|a| self.accelerate(a, &link, p)));
+                let packets = packets.filter(|p| {
+                    let Some(a) = a else { return true };
+                    // The system repeats what cannot be sent now.
+                    let is_member = a.leads_to(p.destination()).is_some_and(|(_, m)| m);
+                    self.accelerate(a, &link, p, is_member) == Taken::No
+                });
                 link.send(packets.map(|p| (p.flow(&self.hasher), p.bytes())));
             }
             None => {
@@ -554,6 +794,16 @@ impl Tunnel {
             }
         }
     }
+}
+
+/// Whether a connection was made a stream.
+#[derive(PartialEq, Eq)]
+enum Taken {
+    Yes,
+    /// It has to go on as packets.
+    No,
+    /// It is not possible, and packets are no use.
+    Never,
 }
 
 /// Packets for one node that were read together.

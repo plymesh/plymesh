@@ -17,6 +17,7 @@ plymesh-local.workspace = true
 plymesh-netstack.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml.workspace = true
 tracing.workspace = true
@@ -33,4 +34,5 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper"] }
 winreg.workspace = true

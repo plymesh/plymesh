@@ -1,7 +1,7 @@
 //! Networks with virtual interfaces that the system does not know, so that no privileges are
 //! needed.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use plymesh::Endpoint;
@@ -9,9 +9,11 @@ use plymesh_client::admin::Command;
 use plymesh_client::forward;
 use plymesh_client::interface::{Interfaces, MemoryInterface};
 use plymesh_client::state::State;
-use plymesh_netstack::{MTU, Packer, Packet, Progress, Segment, Tcp, refusal};
+use plymesh_netstack::{
+    Datagram, Echo, MTU, Packer, Packet, Parts, Progress, Segment, Tcp, refusal, split,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
@@ -473,7 +475,11 @@ const NOT_ACCELERATED: &str = "[accelerate]\ndefault = false";
 impl Program {
     /// Starts to connect. The answer may be anything.
     async fn start(port: Port, from: IpAddr, to: IpAddr) -> (Self, Vec<u8>) {
-        let mut tcp = Tcp::connect((from, 5000).into(), (to, 80).into(), Instant::now());
+        Self::start_to(port, from, (to, 80).into()).await
+    }
+
+    async fn start_to(port: Port, from: IpAddr, to: SocketAddr) -> (Self, Vec<u8>) {
+        let mut tcp = Tcp::connect((from, 5000).into(), to, Instant::now());
         let mut first = Vec::new();
         tcp.poll(Instant::now(), [], &mut |p| first = p.to_vec());
         port.send(&first).await;
@@ -629,4 +635,164 @@ async fn ports_can_be_used_again() {
     let (mut b, _) = Program::accept(b.port).await;
     let (at_a, at_b) = tokio::join!(a.exchange(b"question"), b.exchange(b"answer"));
     assert_eq!((&at_a[..], &at_b[..]), (&b"answer"[..], &b"question"[..]));
+}
+
+/// The address of this computer in a real network. As a subnet, it has only this one.
+fn real_address() -> IpAddr {
+    // Nothing is sent.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.connect("203.0.113.1:9").unwrap();
+    socket.local_addr().unwrap().ip()
+}
+
+/// `a` uses a subnet of `b`, which has this configuration.
+async fn with_subnet(config: &str) -> ([(Machine, Port); 2], IpAddr) {
+    let machines = two_with([NOT_ACCELERATED, config]).await;
+    let ip = real_address();
+    let subnet = format!("{ip}/32");
+    let [(a, _), (b, _)] = &machines;
+    let reply = b.computer.offer(&subnet, false).await.unwrap();
+    assert_eq!(reply.notes.len(), 1);
+    a.computer.sees_route("requested", |r| r.len() == 1 && !r[0].is_approved).await;
+    a.computer.use_subnet(&subnet, false).await.unwrap_err();
+    a.computer.approve("b", &subnet, false).await.unwrap();
+    b.computer.sees_route("approved", |r| r.len() == 1 && r[0].is_approved && r[0].is_own).await;
+    a.computer.use_subnet(&subnet, false).await.unwrap();
+    a.computer.sees_route("used", |r| r[0].is_used && r[0].error.is_none()).await;
+    // Until both know where packets go.
+    sleep(Duration::from_millis(200)).await;
+    (machines, ip)
+}
+
+/// The next message of UDP, which may arrive in parts.
+async fn next_message(port: &mut Port, parts: &mut Parts) -> (SocketAddr, SocketAddr, Vec<u8>) {
+    loop {
+        let packet = port.recv().await;
+        assert!(packet.len() <= MTU);
+        let p = Packet::parse(&packet).unwrap();
+        let whole = parts.add(&p, Instant::now());
+        let whole = whole.as_deref().map(|w| Packet::parse(w).unwrap());
+        if let Some(d) = Datagram::of(&whole.unwrap_or(p)) {
+            return (d.source, d.destination, d.data.to_vec());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subnets_can_be_reached_over_tcp() {
+    let ([(a, at_a), (b, mut at_b)], ip) = with_subnet("").await;
+    let service = TcpListener::bind((ip, 0)).await.unwrap();
+    let address = service.local_addr().unwrap();
+    let from = at_a.ipv4();
+    // This is accelerated in any case, because there is no other way.
+    let (mut program, _) = Program::start_to(at_a, from, address).await;
+    let data: Vec<u8> = (0..1_000_000_u32).map(|i| (i % 251) as u8).collect();
+    let echo = async {
+        let (mut stream, peer) = timeout(PATIENCE, service.accept()).await.unwrap().unwrap();
+        // It sees the other computer, which it can answer.
+        assert_eq!(peer.ip(), ip);
+        let (mut r, mut w) = stream.split();
+        tokio::io::copy(&mut r, &mut w).await.unwrap();
+        w.shutdown().await.unwrap();
+    };
+    let (received, ()) = tokio::join!(program.exchange(&data), echo);
+    assert!(received == data);
+
+    // Nobody listens any more.
+    drop(service);
+    let (mut program, _) = Program::start_to(program.port, from, address).await;
+    program.until(Progress::Reset).await;
+
+    // The service breaks the connection.
+    let service = TcpListener::bind(address).await.unwrap();
+    let open = async |port| {
+        let (mut program, _) = Program::start_to(port, from, address).await;
+        let accept = timeout(PATIENCE, service.accept());
+        let (stream, ()) = tokio::join!(accept, program.until(Progress::Open));
+        (program, stream.unwrap().unwrap().0)
+    };
+    let (mut program, stream) = open(program.port).await;
+    stream.set_zero_linger().unwrap();
+    drop(stream);
+    program.until(Progress::Reset).await;
+
+    // Nobody agrees any more, so what is open ends, too.
+    let (mut program, mut stream) = open(program.port).await;
+    let subnet = format!("{ip}/32");
+    a.computer.approve("b", &subnet, true).await.unwrap();
+    program.until(Progress::Reset).await;
+    let end = timeout(PATIENCE, stream.read(&mut [0])).await.unwrap();
+    assert!(end.is_err() || end.unwrap() == 0);
+    let packet = between((from, 5000), (ip, 80));
+    program.port.send(&packet).await;
+    assert!(is_refusal(&program.port.recv().await, &packet));
+    a.computer.sees_route("lost", |r| r.iter().any(|r| r.is_used && !r.is_approved)).await;
+    // Nothing of this has reached the interface of the other one.
+    assert!(at_b.is_silent().await);
+    a.computer.approve("b", &subnet, false).await.unwrap();
+    b.computer.offer(&subnet, true).await.unwrap();
+    a.computer.sees_route("withdrawn", |r| r.iter().all(|r| !r.is_approved)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subnets_can_be_reached_over_udp() {
+    let ([(_a, mut at_a), (_b, mut at_b)], ip) = with_subnet("").await;
+    let service = UdpSocket::bind((ip, 0)).await.unwrap();
+    let address = service.local_addr().unwrap();
+    let program = SocketAddr::from((at_a.ipv4(), 6000));
+    let (mut parts, mut buf) = (Parts::default(), vec![0; 65536]);
+    let mut peers = Vec::new();
+    for len in [0, 100, 1252, 1472, 5000] {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let packet = Datagram { source: program, destination: address, data: &data }.packet();
+        let mut all = Vec::new();
+        split(packet.unwrap(), len as u16, |p| all.push(p));
+        for p in &all {
+            at_a.send(p).await;
+        }
+        let (n, peer) = timeout(PATIENCE, service.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert!(buf[..n] == data, "{len}");
+        peers.push(peer);
+        service.send_to(&buf[..n], peer).await.unwrap();
+        assert!(next_message(&mut at_a, &mut parts).await == (address, program, data));
+    }
+    // It is always the same program for the service.
+    assert!(peers.iter().all(|p| *p == peers[0]), "{peers:?}");
+    // Some services answer from another port.
+    let other = UdpSocket::bind((ip, 0)).await.unwrap();
+    other.send_to(b"hello", peers[0]).await.unwrap();
+    let (from, _, data) = next_message(&mut at_a, &mut parts).await;
+    assert_eq!((from, &data[..]), (other.local_addr().unwrap(), &b"hello"[..]));
+
+    // Not all systems permit this.
+    let echo = Echo { id: 7, number: 8, data: b"are you there?" };
+    let mut packet = echo.answer_from(at_a.ipv4(), ip).unwrap();
+    packet.splice(20.., echo.question());
+    at_a.send(&packet).await;
+    let answer = timeout(Duration::from_secs(5), at_a.0.recv.recv()).await;
+    match answer {
+        Ok(answer) => assert_eq!(answer.unwrap(), echo.answer_from(ip, at_a.ipv4()).unwrap()),
+        Err(_) if cfg!(target_os = "linux") => {}
+        Err(_) => panic!("no answer"),
+    }
+    assert!(at_b.is_silent().await);
+}
+
+/// What others may do on a computer does not depend on the address they use for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn subnets_do_not_open_the_computer_itself() {
+    let config = "[[network]]\nname = 'home'\nallow = ['udp:53']";
+    let ([(_a, mut at_a), (_b, mut at_b)], ip) = with_subnet(config).await;
+    let service = TcpListener::bind((ip, 0)).await.unwrap();
+    let address = service.local_addr().unwrap();
+    let packet = between((at_a.ipv4(), 4000), (ip, address.port()));
+    at_a.send(&packet).await;
+    let answer = at_a.recv().await;
+    assert_eq!((&answer[20..22], &answer[28..]), (&[3, 13][..], &packet[..]));
+    let from = at_a.ipv4();
+    let (mut program, first) = Program::start_to(at_a, from, address).await;
+    let answer = program.port.recv().await;
+    assert_eq!((&answer[20..22], &answer[28..]), (&[3, 13][..], &first[..answer.len() - 28]));
+    assert!(at_b.is_silent().await);
+    assert!(timeout(Duration::from_millis(100), service.accept()).await.is_err());
 }

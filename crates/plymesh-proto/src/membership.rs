@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
+use std::str::FromStr;
 
 use zeroize::Zeroizing;
 
@@ -191,6 +192,23 @@ impl Subnet {
         let ((a, width), (b, other)) = (to_bits(self.addr), to_bits(addr));
         let host_bits = width.saturating_sub(self.prefix.into());
         width == other && (host_bits == 128 || a >> host_bits == b >> host_bits)
+    }
+}
+
+impl fmt::Display for Subnet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+impl FromStr for Subnet {
+    type Err = Error;
+
+    /// For example `192.168.1.0/24`.
+    fn from_str(s: &str) -> Result<Self, Error> {
+        let parts = s.split_once('/').and_then(|(ip, n)| Some((ip.parse().ok()?, n.parse().ok()?)));
+        let (addr, prefix) = parts.ok_or(Error::Decode("not a subnet"))?;
+        Self::new(addr, prefix)
     }
 }
 
@@ -553,5 +571,11 @@ mod tests {
         assert!(!contains(net("::", 0).unwrap(), "1.1.1.1"));
         let host = net("10.0.0.1", 32).unwrap();
         assert!(contains(host, "10.0.0.1") && !contains(host, "10.0.0.2"));
+        for text in ["10.0.1.0/24", "10.0.0.1/32", "::/0", "fd00::/64"] {
+            assert_eq!(text.parse::<Subnet>().unwrap().to_string(), text);
+        }
+        for bad in ["", "10.0.1.0", "10.0.1.0/", "10.0.1.1/24", "10.0.1.0/33", "x/24"] {
+            assert!(bad.parse::<Subnet>().is_err(), "{bad}");
+        }
     }
 }

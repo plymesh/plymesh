@@ -843,12 +843,14 @@ dependencies = [
  "plymesh-relay",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
  "tun-rs",
  "windows-service",
+ "windows-sys 0.61.2",
  "winreg",
 ]
 

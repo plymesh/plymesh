@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::time::timeout;
 
-use crate::admin::{NetworkStatus, RelayStatus, Reply};
+use crate::admin::{NetworkStatus, RelayStatus, Reply, RouteStatus};
 
 /// For the system to find the address of a name.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -42,6 +42,7 @@ pub async fn check(reply: &Reply) -> Vec<Finding> {
         all.extend(network(n, !reply.relays.is_empty()));
         if n.interface.is_some() && !n.is_removed {
             all.extend(route(n));
+            all.extend(subnets(n));
             all.extend(names(n).await);
         }
     }
@@ -109,6 +110,33 @@ fn network(n: &NetworkStatus, has_relays: bool) -> Vec<Finding> {
         all.push(bad(format!("{name}: cannot reach {shown}{more}"), help));
     }
     all
+}
+
+/// Subnets of others that this computer wants to use.
+fn subnets(n: &NetworkStatus) -> Vec<Finding> {
+    let look = |r: &RouteStatus| {
+        let start = format!("{}: the subnet {} behind {}", n.name, r.subnet, r.member);
+        let member = n.members.iter().find(|m| m.name == r.member);
+        let is_away = member.is_none_or(|m| m.route.is_none() && !m.is_on_demand);
+        match &r.error {
+            _ if !r.is_approved => {
+                let help = "somebody has ended this. Ask the one who manages the network, or use \
+                            \"network route use\" with --stop";
+                bad(format!("{start} is not offered any more"), help)
+            }
+            Some(error) => {
+                let help = "another program, for example a VPN, may use the same addresses. Stop \
+                            it, or do without the subnet";
+                bad(format!("{start} cannot be used: {error}"), help)
+            }
+            None if r.is_here => good(format!("{start} is where this computer is itself")),
+            None if is_away => {
+                bad(format!("{start} cannot be reached"), format!("{} is offline", r.member))
+            }
+            None => good(format!("{start} can be used")),
+        }
+    };
+    n.routes.iter().filter(|r| r.is_used).map(look).collect()
 }
 
 /// Whether the system sends packets for the network into its interface.
@@ -188,7 +216,32 @@ mod tests {
             names_error: None,
             open: None,
             members,
+            routes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn subnets_are_checked() {
+        let route = |member: &str| RouteStatus {
+            subnet: "192.168.1.0/24".into(),
+            member: member.into(),
+            is_own: false,
+            is_approved: true,
+            is_used: true,
+            is_here: false,
+            error: None,
+        };
+        let mut n = network(vec![member("nas", Some("direct")), member("laptop", None)]);
+        n.routes = vec![
+            route("nas"),
+            RouteStatus { is_here: true, ..route("laptop") },
+            RouteStatus { is_used: false, is_approved: false, ..route("nas") },
+            route("laptop"),
+            RouteStatus { error: Some("no reason".into()), ..route("nas") },
+            RouteStatus { is_approved: false, ..route("nas") },
+        ];
+        let is_bad: Vec<_> = subnets(&n).iter().map(|f| f.help.is_some()).collect();
+        assert_eq!(is_bad, [false, false, true, true, true]);
     }
 
     async fn problems(reply: &Reply) -> Vec<String> {

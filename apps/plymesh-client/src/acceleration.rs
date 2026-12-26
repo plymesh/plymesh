@@ -36,7 +36,7 @@ const MAX_TO_NODE: usize = 192;
 /// How often packets were read that wait for a connection. The system repeats what is lost.
 const MAX_WAITING: usize = 256;
 /// For a program on this computer to accept a connection.
-const CONNECT: Duration = Duration::from_secs(20);
+pub const CONNECT: Duration = Duration::from_secs(20);
 /// For the other side, which may need as much as that.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// For a request.
@@ -45,12 +45,14 @@ const REQUEST: Duration = Duration::from_secs(10);
 const LINGER: Duration = Duration::from_secs(1);
 
 // How it went to connect to the program.
-const OPEN: u8 = 0;
-const REFUSED: u8 = 1;
+pub const OPEN: u8 = 0;
+pub const REFUSED: u8 = 1;
 const PROHIBITED: u8 = 2;
-const SILENT: u8 = 3;
-/// Or anything else. It works with packets.
-const UNABLE: u8 = 4;
+pub const SILENT: u8 = 3;
+/// There is no way to a computer in a subnet.
+pub const UNREACHABLE: u8 = 4;
+/// Or anything else. Between members, it works with packets.
+pub const UNABLE: u8 = 255;
 
 /// The two programs, which believe to be connected with each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -101,12 +103,14 @@ struct Entry {
     /// If a program on this computer has started it, the number of its first packet.
     first: Option<u32>,
     packets: mpsc::Sender<Batch>,
-    task: AbortHandle,
+    task: Option<AbortHandle>,
 }
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -141,7 +145,16 @@ impl Connections {
     /// Ends those for which this is not true.
     pub fn retain(&self, f: impl Fn(&NetworkId, &NodeId, &Ends) -> bool) {
         if !self.is_empty() {
-            self.change(|all| all.retain(|ends, e| f(&e.network, &e.node, ends)));
+            self.change(|all| {
+                all.retain(|ends, e| {
+                    let stays = f(&e.network, &e.node, ends);
+                    if !stays {
+                        // Without packets it ends itself, and tells the program here.
+                        e.task = None;
+                    }
+                    stays
+                });
+            });
         }
     }
 
@@ -194,7 +207,9 @@ impl Connections {
                     let is_it = all.get(&ends).is_some_and(|e| e.number == number);
                     if is_it { all.remove(&ends) } else { None }
                 });
-                if let Some((link, mut packet)) = rest {
+                if let Some((link, mut packet)) = rest
+                    && old.is_some()
+                {
                     limit_segments(&mut packet, Packer::MAX_WHOLE);
                     link.send(std::iter::once((0, &packet[..])));
                 }
@@ -202,12 +217,13 @@ impl Connections {
             }
         };
         self.change(|all| {
-            let task = tokio::spawn(task).abort_handle();
+            let task = Some(tokio::spawn(task).abort_handle());
             all.insert(ends, Entry { number, network, node, first, packets, task });
         });
     }
 
-    /// Takes the first packet of a connection to a member. Returns whether this is possible.
+    /// Takes the first packet of a connection to a member, or to a computer in one of its
+    /// subnets. Returns whether this is possible.
     pub fn start(
         self: &Arc<Self>,
         network: NetworkId,
@@ -215,6 +231,7 @@ impl Connections {
         link: &Link,
         segment: &Segment,
         packet: &Packet<'_>,
+        is_member: bool,
     ) -> bool {
         let node = link.connection.peer();
         let is_to_node = |e: &&Entry| e.node == node && e.first.is_some();
@@ -222,14 +239,14 @@ impl Connections {
             let all = lock(&self.all);
             all.len() >= MAX_CONNECTIONS || all.values().filter(is_to_node).count() >= MAX_TO_NODE
         };
-        if link.prefers_packets() || is_full() {
+        if is_member && link.prefers_packets() || is_full() {
             return false;
         }
         let ends = Ends { here: segment.source, there: segment.destination };
         let (link, interface) = (link.clone(), Arc::downgrade(interface));
         let packet = packet.bytes().to_vec();
         self.insert(ends, network, node, Some(segment.number), |packets| {
-            reach(network, ends, packet, Carrier { packets, interface, link })
+            reach(network, ends, packet, Carrier { packets, interface, link }, is_member)
         });
         true
     }
@@ -301,7 +318,13 @@ pub async fn read_request(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Ends> 
 }
 
 /// Asks the other side to connect, and accepts the connection here only after that.
-async fn reach(network: NetworkId, ends: Ends, packet: Vec<u8>, carrier: Carrier) -> Rest {
+async fn reach(
+    network: NetworkId,
+    ends: Ends,
+    packet: Vec<u8>,
+    carrier: Carrier,
+    is_member: bool,
+) -> Rest {
     let link = carrier.link.clone();
     let _in_use = link.hold();
     let ask = async {
@@ -317,8 +340,14 @@ async fn reach(network: NetworkId, ends: Ends, packet: Vec<u8>, carrier: Carrier
         Ok((recv.read_u8().await?, send, recv))
     };
     let answer = timeout(PATIENCE, ask).await.map_err(io::Error::from).flatten();
+    let p = Packet::parse(&packet).ok()?;
     let (result, send, recv) = match answer {
         Ok(a) => a,
+        Err(error) if !is_member => {
+            debug!(node = %link.connection.peer(), %error, "it does not connect to a subnet");
+            carrier.tell(unreachable(&p, Unreachable::Host, p.destination())).await;
+            return None;
+        }
         Err(error) => {
             // It may be an older version.
             debug!(node = %link.connection.peer(), %error, "using packets for connections");
@@ -326,7 +355,6 @@ async fn reach(network: NetworkId, ends: Ends, packet: Vec<u8>, carrier: Carrier
             return Some((link, packet));
         }
     };
-    let p = Packet::parse(&packet).ok()?;
     match result {
         OPEN => {
             let tcp = Tcp::accept(&p, Instant::now())?;
@@ -338,7 +366,8 @@ async fn reach(network: NetworkId, ends: Ends, packet: Vec<u8>, carrier: Carrier
         }
         // The system tries it again, as long as the program waits.
         SILENT => {}
-        _ => return Some((link, packet)),
+        _ if is_member && result != UNREACHABLE => return Some((link, packet)),
+        _ => carrier.tell(unreachable(&p, Unreachable::Host, p.destination())).await,
     }
     None
 }
