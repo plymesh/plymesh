@@ -361,7 +361,8 @@ mod tests {
         Config::prepare(&dir);
         assert_eq!(Config::load(&dir).unwrap().accelerate, Acceleration::default());
         // What is there stays.
-        fs::write(dir.join(CONFIG_FILE), "port = 7").unwrap();
+        // Some editors put a mark at the beginning.
+        fs::write(dir.join(CONFIG_FILE), "\u{feff}port = 7").unwrap();
         Config::prepare(&dir);
         assert_eq!(Config::load(&dir).unwrap().port, Some(7));
         fs::remove_dir_all(&dir).unwrap();
