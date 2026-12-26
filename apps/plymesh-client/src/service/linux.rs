@@ -7,6 +7,10 @@ pub use super::unix::run;
 
 const PROGRAM: &str = "/usr/local/bin/plymesh-client";
 const UNIT: &str = "/etc/systemd/system/plymesh-client.service";
+/// Only if there is polkit, which decides who can change the settings for names.
+const RULES: &str = "/etc/polkit-1/rules.d/50-plymesh-client.rules";
+/// As in sysusers.d(5).
+const USER: &str = "u plymesh-client - \"Plymesh client\"";
 pub const LOG: &str = "\"journalctl -u plymesh-client\"";
 
 pub fn directory() -> io::Result<PathBuf> {
@@ -27,7 +31,13 @@ pub fn install(users: &[String]) -> io::Result<()> {
     }
     let users = ids(users)?;
     copy(&std::env::current_exe()?, Path::new(PROGRAM))?;
+    // If it is not there. It stays, because the files belong to it.
+    call("systemd-sysusers", &["--inline", USER])?;
     fs::write(UNIT, unit(&users))?;
+    let rules = Path::new(RULES);
+    if rules.parent().is_some_and(Path::exists) {
+        fs::write(rules, include_str!("polkit.rules"))?;
+    }
     call("systemctl", &["daemon-reload"])?;
     call("systemctl", &["enable", NAME])?;
     call("systemctl", &["restart", NAME]).map(|_| ())
@@ -40,6 +50,7 @@ pub fn uninstall() -> io::Result<()> {
     }
     call("systemctl", &["disable", "--now", NAME])?;
     fs::remove_file(UNIT)?;
+    let _ = fs::remove_file(RULES);
     call("systemctl", &["daemon-reload"]).map(|_| ())
 }
 

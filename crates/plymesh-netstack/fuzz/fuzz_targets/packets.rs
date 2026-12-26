@@ -4,6 +4,7 @@ use std::hash::{BuildHasherDefault, DefaultHasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
+use plymesh_netstack::dns::{self, Name};
 use plymesh_netstack::{
     Filter, MAX_DATAGRAM, MTU, Packer, Packet, Unpacker, Unreachable, limit_segments, unreachable,
 };
@@ -14,6 +15,17 @@ fn look_at(bytes: &[u8]) {
     let filter = Filter::new(vec!["tcp:22".parse().expect("valid")]);
     filter.lets_in(&p, Instant::now());
     filter.sent(&p, Instant::now());
+    let find = |name: &str| match name.len() % 4 {
+        0 => Name::Is(vec![p.source(), p.destination()]),
+        1 => Name::Is(Vec::new()),
+        2 => Name::Unknown,
+        _ => Name::Foreign,
+    };
+    if let Some(reply) = dns::answer(&p, find) {
+        let reply = Packet::parse(&reply).expect("answers are valid");
+        assert!(reply.bytes().len() <= bytes.len() + 80 && reply.destination() == p.source());
+        assert!(dns::answer(&reply, find).is_none());
+    }
     let from = match p.source() {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),

@@ -10,7 +10,7 @@ use crate::interface::About;
 
 const PROGRAM_RULE: &str = "Plymesh";
 /// Shows no window.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const NO_WINDOW: u32 = 0x0800_0000;
 
 /// A program that comes with the system. Others with this name could be anywhere.
 pub fn tool(name: &str) -> String {
@@ -21,7 +21,7 @@ pub fn tool(name: &str) -> String {
 fn netsh(command: &str, name: &str, rest: &[String]) -> bool {
     let mut call = Command::new(tool("netsh.exe"));
     call.args(["advfirewall", "firewall", command, "rule"]).arg(format!("name={name}"));
-    call.args(rest).creation_flags(CREATE_NO_WINDOW);
+    call.args(rest).creation_flags(NO_WINDOW);
     call.output().is_ok_and(|o| o.status.success())
 }
 

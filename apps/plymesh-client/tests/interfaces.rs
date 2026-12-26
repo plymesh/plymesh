@@ -295,6 +295,69 @@ async fn computers_can_refuse_connections() {
     }
 }
 
+/// The addresses that a name has, or the code of the error.
+async fn look_up(at: &mut Port, name: &str, kind: u8) -> Result<Vec<u8>, u8> {
+    let mut question = vec![1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        question.push(label.len() as u8);
+        question.extend_from_slice(label.as_bytes());
+    }
+    question.extend([0, 0, kind, 0, 1]);
+    let server = at.0.about.server.into();
+    let mut packet = between((at.ipv4(), 4000), (server, 53));
+    packet.truncate(28);
+    packet[24..26].copy_from_slice(&(8 + question.len() as u16).to_be_bytes());
+    packet.extend(&question);
+    let len = packet.len() as u16;
+    packet[2..4].copy_from_slice(&len.to_be_bytes());
+    at.send(&packet).await;
+    let answer = at.recv().await;
+    let p = Packet::parse(&answer).unwrap();
+    assert_eq!((p.source(), p.destination()), (server, at.ipv4()));
+    let message = &answer[28..];
+    let code = message[3] & 15;
+    if code != 0 {
+        return Err(code);
+    }
+    let rest = &message[question.len()..];
+    Ok(if message[7] == 0 { Vec::new() } else { rest[12..].to_vec() })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn members_have_names() {
+    let [(a, mut at_a), (_b, mut at_b)] = two().await;
+    let zone = a.computer.network().await.zone;
+    assert_eq!(zone.as_deref(), Some("home.internal"));
+    let bytes = |ip: IpAddr| match ip {
+        IpAddr::V4(a) => a.octets().to_vec(),
+        IpAddr::V6(a) => a.octets().to_vec(),
+    };
+    let (own, other) = ((at_a.ipv4(), at_a.ipv6()), (at_b.ipv4(), at_b.ipv6()));
+    for at in [&mut at_a, &mut at_b] {
+        for (name, (v4, v6)) in [("a.home.internal", own), ("B.Home.internal", other)] {
+            assert_eq!(look_up(at, name, 1).await, Ok(bytes(v4)));
+            assert_eq!(look_up(at, name, 28).await, Ok(bytes(v6)));
+            assert_eq!(look_up(at, name, 16).await, Ok(Vec::new()));
+        }
+        assert_eq!(look_up(at, "c.home.internal", 1).await, Err(3));
+        assert_eq!(look_up(at, "x.b.home.internal", 1).await, Err(3));
+        assert_eq!(look_up(at, "home.internal", 1).await, Ok(Vec::new()));
+        assert_eq!(look_up(at, "b.xhome.internal", 1).await, Err(5));
+        assert_eq!(look_up(at, "example.com", 1).await, Err(5));
+    }
+    // New members have names at once, and lose them when they leave.
+    let mut c = Machine::new().await;
+    c.computer.join(&a.computer.invite().await, "c").await.unwrap();
+    let at_c = c.interface().await;
+    assert_eq!(look_up(&mut at_a, "c.home.internal", 1).await, Ok(bytes(at_c.ipv4())));
+    a.computer.remove("c").await.unwrap();
+    assert_eq!(look_up(&mut at_a, "c.home.internal", 1).await, Err(3));
+    // Nothing else is there.
+    let packet = between((at_a.ipv4(), 4000), (at_a.0.about.server.into(), 54));
+    at_a.send(&packet).await;
+    assert!(is_refusal(&at_a.recv().await, &packet));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn removed_members_get_nothing() {
     let [(a, mut at_a), (_b, mut at_b)] = two().await;

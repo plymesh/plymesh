@@ -12,6 +12,7 @@ mod firewall;
 pub mod forward;
 pub mod interface;
 pub mod logging;
+mod names;
 mod networks;
 pub mod own;
 mod peers;

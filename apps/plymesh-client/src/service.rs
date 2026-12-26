@@ -12,7 +12,7 @@ use plymesh_local::{ENTRY_FILE, service_directory};
 use crate::client::{Client, Local};
 use crate::config::Config;
 use crate::interface::Interfaces;
-use crate::logging;
+use crate::{logging, names};
 
 #[cfg(target_os = "linux")]
 #[path = "service/linux.rs"]
@@ -68,6 +68,7 @@ pub fn install(users: &[String]) -> io::Result<PathBuf> {
 /// Its files stay, with the key and the networks. Returns where they are.
 pub fn uninstall() -> io::Result<PathBuf> {
     system::uninstall()?;
+    names::clean();
     system::directory()
 }
 
@@ -82,6 +83,7 @@ async fn serve(users: Vec<u32>, stopped: impl Future<Output = ()>) -> io::Result
         true => logging::to_stderr(level)?,
         false => logging::to_file(level, &directory.join("client.log"))?,
     }
+    names::clean();
     let run = async {
         let entry = service_directory().ok_or(io::ErrorKind::NotFound)?;
         let local = Local::Service { directory: entry, users };
@@ -111,9 +113,12 @@ fn wait_until(is_done: impl Fn() -> bool) -> bool {
 }
 
 /// Runs a program of the system, and returns what it prints.
-fn call(program: &str, args: &[&str]) -> io::Result<String> {
-    let named = |e| io::Error::other(format!("{program}: {e}"));
-    let output = std::process::Command::new(program).args(args).output().map_err(named)?;
+pub(crate) fn call(program: &str, args: &[&str]) -> io::Result<String> {
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{program}: {e}"));
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, crate::firewall::NO_WINDOW);
+    let output = command.args(args).output().map_err(named)?;
     if !output.status.success() {
         let text = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!("{program} {}: {}", args.join(" "), text.trim())));

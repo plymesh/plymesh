@@ -275,6 +275,12 @@ fn show_networks(reply: &Reply) {
         if let Some(name) = &n.interface {
             println!("  interface {name}");
         }
+        if let Some(zone) = &n.zone {
+            println!("  names <computer>.{zone}");
+        }
+        if let Some(error) = &n.names_error {
+            println!("  names do not work outside of this program: {error}");
+        }
         if let Some(error) = &n.interface_error {
             println!("  no interface: {error}");
         }

@@ -99,6 +99,10 @@ impl<'a> Packet<'a> {
         self.protocol
     }
 
+    pub(crate) fn is_part(&self) -> bool {
+        self.is_part
+    }
+
     /// What comes after the header, if it is the beginning of that.
     pub(crate) fn content(&self) -> Option<&'a [u8]> {
         (!self.is_later_part).then(|| &self.bytes[self.header..])

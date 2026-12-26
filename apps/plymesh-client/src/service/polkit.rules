@@ -1,0 +1,10 @@
+// Lets the service tell systemd-resolved who knows the names of its networks.
+polkit.addRule(function(action, subject) {
+  var allowed = [
+    "org.freedesktop.resolve1.set-dns-servers",
+    "org.freedesktop.resolve1.set-domains",
+  ];
+  if (subject.user == "plymesh-client" && allowed.indexOf(action.id) >= 0) {
+    return polkit.Result.YES;
+  }
+});

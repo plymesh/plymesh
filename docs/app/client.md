@@ -97,7 +97,7 @@ plymesh-client network backup home.backup
 ```sh
 sudo plymesh-client service install     # Windows：在管理员终端中运行，不需要 sudo
 plymesh-client network join plymesh1…   # 与之前一样，命令现在由服务执行
-ping 10.84.52.3                         # network list 显示的地址
+ping nas.home.internal                  # <电脑>.<网络>.internal，也可以用 network list 显示的地址
 ```
 
 两边都有虚拟网卡才能这样访问。TCP 和 UDP 都可以，例如 SSH、网页、远程桌面、游戏。IPv4 和 IPv6 都有。
@@ -111,7 +111,7 @@ ping 10.84.52.3                         # network list 显示的地址
   ```
 
   本机发起的连接不受影响，`ping` 总是可用。其他人连接别的端口时，会立即得到“不允许”。端口转发和传文件不经过虚拟网卡，由各自的命令授权。
-- 只有这个网络的地址经过虚拟网卡，不影响其他上网流量和 DNS。
+- 只有这个网络的地址经过虚拟网卡，只有 `.<网络>.internal` 结尾的名字由客户端回答，不影响其他上网流量和域名。
 - 对方离线时，程序会立即得到“无法到达”，不会一直等。
 - 本机已经有相同的地址范围时不建立网卡，`network list` 会显示原因。换一个 `--range` 重新创建网络，或停用另一个程序。
 
@@ -125,7 +125,8 @@ ping 10.84.52.3                         # network list 显示的地址
 
 - [配置](#配置)放进这个目录，再运行一次 `service install` 生效。
 - 升级：用新版本的程序再运行一次 `service install`。目录中的内容不变。
-- `service uninstall` 停止并移除服务，保留目录和程序。
+- `service uninstall` 停止并移除服务，保留目录和程序。Linux 上还保留服务使用的系统用户 `plymesh-client`，因为目录属于它。
+- Linux 上，名字需要 `systemd-resolved` 和 polkit 0.106 以上。没有时仍可以用地址访问，`network list` 会显示原因。
 - Windows 上还需要 [Wintun](https://www.wintun.net/) 的 `wintun.dll`（按处理器选择，通常是 `amd64`），与 `plymesh-client.exe` 放在一起再安装。
 
 没有 systemd 的 Linux 可以用 root 运行 `plymesh-client run --interfaces`，由系统自己的方式保持运行。
@@ -215,6 +216,9 @@ token = "…"
 |---|---|
 | `plymesh-client is not running` | 先运行 `plymesh-client run`，并使用同一个用户和目录，或安装[系统服务](#系统服务和虚拟网卡) |
 | `the client does not take commands from this user` | 服务只听从安装它的用户和管理员，用 `service install --user <名字>` 重新指定 |
+| 名字用不了，`network list` 显示 `names do not work` | 后面是原因。Linux 上通常是没有使用 `systemd-resolved`；公司管理的 Windows 可能由组策略决定。请改用地址 |
+| 名字在浏览器中用不了，`ping` 可以 | 浏览器自己加密查询域名（DoH），请在浏览器中关闭，或把 `internal` 设为例外 |
+| 连接成员时立即得到“不允许”或“无法到达” | 对方用 `allow` 限制了端口，或对方离线 |
 | `network list` 中没有 `interface` | 客户端没有以系统服务运行 |
 | `status` 中对方是 `offline` | 对方没有运行，没有添加本机，或两边都没有中继又不在同一局域网。重试的间隔最长为 1 分钟 |
 | 加入网络时 `cannot reach the computer that manages the network` | 管理网络的电脑没有运行，邀请码已过期或用过，或者不在同一局域网又没有中继 |

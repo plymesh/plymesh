@@ -1,13 +1,14 @@
 [Unit]
 Description=Plymesh client
 Wants=network-online.target
-After=network-online.target
+After=network-online.target systemd-resolved.service
 # Never gives up, because nobody may be there to start it again.
 StartLimitIntervalSec=0
 
 [Service]
 ExecStart={program} service run{users}
-DynamicUser=yes
+# Not a dynamic one, because D-Bus does not talk to those on all systems.
+User=plymesh-client
 StateDirectory=plymesh
 StateDirectoryMode=0700
 RuntimeDirectory=plymesh
@@ -30,6 +31,8 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service

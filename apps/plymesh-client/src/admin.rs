@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::networks::{Overview, now};
 use crate::sessions::Sessions;
 use crate::state::wrong;
-use crate::tunnel;
+use crate::{names, tunnel};
 
 /// In minutes.
 const MAX_INVITATION: u32 = 7 * 24 * 60;
@@ -136,6 +136,12 @@ pub struct NetworkStatus {
     pub interface: Option<String>,
     /// Why there is none, although there should be.
     pub interface_error: Option<String>,
+    /// With an interface, the names of members end with this for all programs.
+    #[serde(default)]
+    pub zone: Option<String>,
+    /// Why they do not.
+    #[serde(default)]
+    pub names_error: Option<String>,
     /// Ports that others can connect to through the interface, if these are not all.
     #[serde(default)]
     pub open: Option<Vec<String>>,
@@ -307,12 +313,19 @@ fn show(sessions: &Sessions, n: Overview) -> NetworkStatus {
     };
     let mut members: Vec<_> = n.members.into_iter().map(member).collect();
     members.sort_by(|a, b| a.name.cmp(&b.name));
-    let (interface, interface_error) = match n.interface {
-        Some(tunnel::State::Works(name)) => (Some(name), None),
-        Some(tunnel::State::Fails(error)) => (None, Some(error)),
-        None => (None, None),
-    };
+    let (mut interface, mut interface_error, mut zone, mut names) = (None, None, None, None);
+    match n.interface {
+        Some(tunnel::State::Works { name, names_error }) => {
+            interface = Some(name);
+            zone = names_error.is_none().then(|| names::zone(&n.name));
+            names = names_error;
+        }
+        Some(tunnel::State::Fails(error)) => interface_error = Some(error),
+        None => {}
+    }
     NetworkStatus {
+        zone,
+        names_error: names,
         interface,
         interface_error,
         open: n.open,

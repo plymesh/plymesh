@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use plymesh::proto::membership::{NetworkId, Subnet};
 use plymesh::{Endpoint, NodeId};
+use plymesh_netstack::dns::{self, Name};
 use plymesh_netstack::{
     Filter, Packer, Packet, Unpacker, Unreachable, limit_segments, unreachable,
 };
@@ -20,8 +21,8 @@ use tracing::{info, warn};
 
 use crate::config::Filters;
 use crate::interface::{About, Interface, Interfaces, Reader, Writer, is_taken};
-use crate::lock;
 use crate::peers::{Link, Peers};
+use crate::{lock, names};
 
 /// How long packets wait for a connection.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -40,6 +41,8 @@ pub struct Plan {
     pub range: Subnet,
     pub own: Vec<IpAddr>,
     pub others: Vec<(NodeId, Vec<IpAddr>)>,
+    /// The names of all members, with this computer.
+    pub names: Vec<(String, Vec<IpAddr>)>,
 }
 
 impl Plan {
@@ -50,7 +53,15 @@ impl Plan {
         let ipv6 =
             self.own.iter().find_map(|a| if let IpAddr::V6(a) = a { Some(*a) } else { None });
         let network = self.name.clone();
-        Some(About { network, ipv4: (ipv4?, self.range.prefix()), ipv6: (ipv6?, IPV6_PREFIX) })
+        Some(About {
+            network,
+            ipv4: (ipv4?, self.range.prefix()),
+            ipv6: (ipv6?, IPV6_PREFIX),
+            server: match self.range.addr() {
+                IpAddr::V4(a) => first(a),
+                IpAddr::V6(_) => return None,
+            },
+        })
     }
 
     /// Which addresses belong to the network.
@@ -60,17 +71,23 @@ impl Plan {
         vec![(self.range.addr(), self.range.prefix()), (Ipv6Addr::from(ipv6).into(), IPV6_PREFIX)]
     }
 
-    /// The first address, which no member has. Messages about packets come from there.
+    /// The first address, which no member has. Messages about packets come from there, and it
+    /// knows names.
     fn gateway(&self, like: IpAddr) -> Option<IpAddr> {
-        let first = |(ip, _): (IpAddr, u8)| match ip {
-            IpAddr::V4(a) => IpAddr::V4(Ipv4Addr::from(u32::from(a) + 1)),
+        let gateway = |(ip, _): (IpAddr, u8)| match ip {
+            IpAddr::V4(a) => IpAddr::V4(first(a)),
             IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from(u128::from(a) + 1)),
         };
-        self.ranges().into_iter().map(first).find(|ip| ip.is_ipv4() == like.is_ipv4())
+        self.ranges().into_iter().map(gateway).find(|ip| ip.is_ipv4() == like.is_ipv4())
     }
 }
 
 const IPV6_PREFIX: u8 = 64;
+
+/// The first address of a range that a computer could have.
+fn first(range: Ipv4Addr) -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(range) + 1)
+}
 
 /// A network whose interface works.
 struct Active {
@@ -85,6 +102,20 @@ impl Active {
     fn new(plan: Plan, interface: Arc<Interface>, filter: Option<Arc<Filter>>) -> Self {
         let each = plan.others.iter().flat_map(|(node, all)| all.iter().map(|ip| (*ip, *node)));
         Self { by_address: each.collect(), plan, interface, filter }
+    }
+}
+
+impl Active {
+    /// Who has this name, such as `nas.home.internal`.
+    fn find(&self, name: &str) -> Name {
+        let zone = names::zone(&self.plan.name);
+        let Some(start) = name.strip_suffix(&zone) else { return Name::Foreign };
+        if start.is_empty() {
+            return Name::Is(Vec::new());
+        }
+        let Some(member) = start.strip_suffix('.') else { return Name::Foreign };
+        let found = self.plan.names.iter().find(|(n, _)| n == member);
+        found.map_or(Name::Unknown, |(_, all)| Name::Is(all.clone()))
     }
 }
 
@@ -171,8 +202,12 @@ impl Switch {
 /// What has become of the interface of a network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
-    /// With its name.
-    Works(String),
+    Works {
+        /// What the system calls it.
+        name: String,
+        /// Why the system does not know the names of members.
+        names_error: Option<String>,
+    },
     Fails(String),
 }
 
@@ -181,6 +216,13 @@ struct Running {
     about: About,
     interface: Arc<Interface>,
     reader: AbortHandle,
+}
+
+impl Running {
+    fn state(&self) -> State {
+        let names_error = self.interface.names_error().map(str::to_owned);
+        State::Works { name: self.interface.name.clone(), names_error }
+    }
 }
 
 impl Drop for Running {
@@ -253,7 +295,7 @@ impl Tunnel {
                     continue;
                 }
                 let (state, new) = match self.create(plan).await {
-                    Ok(r) => (State::Works(r.interface.name.clone()), Some(r)),
+                    Ok(r) => (r.state(), Some(r)),
                     Err(e) => (State::Fails(e.to_string()), None),
                 };
                 let old = lock(&self.switch.states).insert(plan.id, state.clone());
@@ -261,6 +303,9 @@ impl Tunnel {
                     && old.as_ref() != Some(&state)
                 {
                     warn!(network = plan.name, error, "there is no virtual interface");
+                }
+                if let State::Works { names_error: Some(error), .. } = &state {
+                    warn!(network = plan.name, error, "the system does not know the names");
                 }
                 all_work &= new.is_some();
                 running.extend(new.map(|r| (plan.id, r)));
@@ -327,6 +372,12 @@ impl Tunnel {
                     continue;
                 }
                 let Some(node) = a.by_address.get(&p.destination()) else {
+                    if a.plan.gateway(p.source()) == Some(p.destination())
+                        && let Some(answer) = dns::answer(&p, |name| a.find(name))
+                    {
+                        answers.push(&answer);
+                        continue;
+                    }
                     self.refuse(&a.plan, &p, &mut answers);
                     continue;
                 };

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod checksum;
+pub mod dns;
 mod filter;
 mod icmp;
 mod pack;

@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::lock;
+use crate::names::Names;
 
 /// Packets that are read together at most.
 const BATCH: usize = 128;
@@ -23,6 +24,8 @@ pub struct About {
     pub network: String,
     pub ipv4: (Ipv4Addr, u8),
     pub ipv6: (Ipv6Addr, u8),
+    /// Answers questions about names. No computer has this address.
+    pub server: Ipv4Addr,
 }
 
 /// Where interfaces come from.
@@ -54,6 +57,7 @@ pub struct Interface {
     kind: Kind,
     /// What the system calls it.
     pub name: String,
+    names: Result<Option<Names>, String>,
     /// New memory for each packet would take more time than everything else.
     spare: Mutex<Vec<Buffers>>,
 }
@@ -66,7 +70,8 @@ impl Interfaces {
             Self::None => Err(io::ErrorKind::Unsupported.into()),
             Self::System => {
                 let (device, name) = system::create(about)?;
-                Ok(Interface::new(Kind::System(device), name))
+                let names = Names::new(about, &name).map(Some).map_err(|e| e.to_string());
+                Ok(Interface { names, ..Interface::new(Kind::System(device), name) })
             }
             Self::Memory(all) => {
                 let ((send, outgoing), (arrived, recv)) = (mpsc::channel(256), mpsc::channel(256));
@@ -85,7 +90,12 @@ impl Interfaces {
 
 impl Interface {
     fn new(kind: Kind, name: String) -> Self {
-        Self { kind, name, spare: Mutex::default() }
+        Self { kind, name, names: Ok(None), spare: Mutex::default() }
+    }
+
+    /// Why the system does not know the names of members.
+    pub fn names_error(&self) -> Option<&str> {
+        self.names.as_ref().err().map(String::as_str)
     }
 
     pub fn writer(&self) -> Writer<'_> {

@@ -145,7 +145,9 @@ fn plans(all: &[Network]) -> Vec<Plan> {
     let plan = |n: &Network| {
         let own = n.roster.get(&n.own())?.addresses.clone();
         let others = n.others().map(|m| (m.node, m.addresses.clone())).collect();
-        Some(Plan { id: n.id, name: n.name().to_owned(), range: n.roster.range, own, others })
+        let names = n.roster.members.iter().map(|m| (m.name.clone(), m.addresses.clone()));
+        let (name, range) = (n.name().to_owned(), n.roster.range);
+        Some(Plan { id: n.id, name, range, own, others, names: names.collect() })
     };
     all.iter().filter(|n| !n.is_removed()).filter_map(plan).collect()
 }
