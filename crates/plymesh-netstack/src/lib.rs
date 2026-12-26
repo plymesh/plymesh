@@ -12,12 +12,14 @@ mod icmp;
 mod pack;
 mod packet;
 mod tcp;
+mod udp;
 
 pub use filter::{Filter, InvalidPorts, Ports};
-pub use icmp::{Unreachable, unreachable};
+pub use icmp::{Echo, Unreachable, unreachable};
 pub use pack::{MAX_DATAGRAM, Packer, Unpacker, is_packed};
 pub use packet::{Invalid, Packet, limit_segments};
 pub use tcp::{Progress, Segment, Tcp, refusal};
+pub use udp::{Datagram, Parts, split};
 
 /// Size of the largest packet of a virtual interface. IPv6 needs at least this much, and so
 /// does QUIC.

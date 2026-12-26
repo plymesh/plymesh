@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use plymesh_netstack::dns::{self, Name};
 use plymesh_netstack::{
-    Filter, MAX_DATAGRAM, MTU, Packer, Packet, Unpacker, Unreachable, limit_segments, unreachable,
+    Datagram, Echo, Filter, MAX_DATAGRAM, MTU, Packer, Packet, Parts, Unpacker, Unreachable,
+    limit_segments, refusal, split, unreachable,
 };
 
 fn look_at(bytes: &[u8]) {
@@ -35,6 +36,19 @@ fn look_at(bytes: &[u8]) {
         assert!(answer.bytes().len() <= MTU && answer.destination() == p.source());
         assert!(unreachable(&answer, Unreachable::Host, from).is_none());
     }
+    if let Some(answer) = refusal(&p) {
+        let answer = Packet::parse(&answer).expect("answers are valid");
+        assert!(answer.destination() == p.source() && refusal(&answer).is_none());
+    }
+    if let Some(d) = Datagram::of(&p) {
+        let again = d.packet().expect("it was a packet before");
+        assert_eq!(Datagram::of(&Packet::parse(&again).expect("valid")), Some(d));
+    }
+    if let Some(e) = Echo::of(&p) {
+        let answer = e.answer_from(p.destination(), p.source()).expect("it was a packet before");
+        assert_eq!(Echo::answer(&answer), Some(e));
+    }
+    let _ = Echo::answer(bytes);
     let mut limited = bytes.to_vec();
     limit_segments(&mut limited, Packer::MAX_WHOLE);
     assert_eq!(limited.len(), bytes.len());
@@ -56,6 +70,19 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let mut unpacker = Unpacker::default();
     for p in &parts {
         unpacker.push(p, look_at);
+    }
+    // Parts of packets, which may not fit to each other.
+    let (mut incomplete, now) = (Parts::default(), Instant::now());
+    for p in parts.iter().filter_map(|p| Packet::parse(p).ok()) {
+        if let Some(whole) = incomplete.add(&p, now) {
+            let valid = Packet::parse(&whole).expect("a packet");
+            assert!(incomplete.add(&valid, now).is_none());
+            let (mut again, mut last) = (Parts::default(), None);
+            split(whole.clone(), 7, |part| {
+                last = again.add(&Packet::parse(&part).expect("a part"), now);
+            });
+            assert!(whole.len() <= MTU || last == Some(whole));
+        }
     }
     // What is valid arrives.
     let valid = |p: &&&[u8]| Packet::parse(p).is_ok() && p.len() <= MTU;

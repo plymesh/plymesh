@@ -4,7 +4,8 @@
 use std::net::{IpAddr, SocketAddr};
 
 use crate::UDP;
-use crate::packet::{Packet, wrap};
+use crate::packet::Packet;
+use crate::udp::Datagram;
 
 const PORT: u16 = 53;
 /// In seconds. Addresses of members rarely change, but members come and go.
@@ -194,16 +195,7 @@ pub fn answer(packet: &Packet<'_>, find: impl FnOnce(&str) -> Name) -> Option<Ve
         Ok(question) => question.answer(find(&question.name)),
         Err(answer) => answer?,
     };
-    datagram(to, from, &message)
-}
-
-/// Nothing if the addresses are of different kinds.
-fn datagram(from: SocketAddr, to: SocketAddr, content: &[u8]) -> Option<Vec<u8>> {
-    let len = 8 + content.len();
-    let size = (len as u16).to_be_bytes();
-    let mut udp = [from.port().to_be_bytes(), to.port().to_be_bytes(), size, [0; 2]].concat();
-    udp.extend_from_slice(content);
-    wrap(from.ip(), to.ip(), UDP, udp, 6)
+    Datagram { source: to, destination: from, data: &message }.packet()
 }
 
 #[cfg(test)]
@@ -229,7 +221,8 @@ mod tests {
 
     fn to_server(message: &[u8]) -> Vec<u8> {
         let from = "10.0.0.5:4000".parse().unwrap();
-        datagram(from, "10.0.0.1:53".parse().unwrap(), message).unwrap()
+        let destination = "10.0.0.1:53".parse().unwrap();
+        Datagram { source: from, destination, data: message }.packet().unwrap()
     }
 
     fn find(name: &str) -> Name {
@@ -350,12 +343,12 @@ mod tests {
     fn ipv6_works_too() {
         let from = "[fd00::5]:4000".parse().unwrap();
         let to = "[fd00::1]:53".parse().unwrap();
-        let p = datagram(from, to, &ask("nas.home.internal", A, false)).unwrap();
+        let data = &ask("nas.home.internal", A, false)[..];
+        let p = Datagram { source: from, destination: to, data }.packet().unwrap();
         let answer = answer(&Packet::parse(&p).unwrap(), find).unwrap();
         let p = Packet::parse(&answer).unwrap();
         let udp = p.content().unwrap();
         let sum = checksum::pseudo(p.source(), p.destination(), UDP, udp.len());
         assert_eq!(checksum::finish(sum + checksum::sum(&[udp])), 0);
-        assert!(datagram(from, "10.0.0.1:53".parse().unwrap(), &[]).is_none());
     }
 }

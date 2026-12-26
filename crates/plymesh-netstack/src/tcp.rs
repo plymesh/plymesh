@@ -67,16 +67,23 @@ impl Segment {
     }
 }
 
-/// The answer to the first packet of a connection that nobody accepts. Nothing if the packet
-/// does not start one.
+/// The answer to a packet of a connection that does not exist, or that nobody accepts. Nothing
+/// if there must not be one.
 pub fn refusal(packet: &Packet<'_>) -> Option<Vec<u8>> {
-    let segment = Segment::of(packet).filter(Segment::is_start)?;
+    let segment = Segment::of(packet).filter(|s| s.flags & RST == 0)?;
+    let ack = segment.number.wrapping_add(1).to_be_bytes();
+    let (number, ack, flags) = match segment.flags & ACK {
+        0 if segment.is_start() => ([0; 4], ack, RST | ACK),
+        0 => return None,
+        // What the other side expects next.
+        _ => (*packet.content()?.get(8..)?.first_chunk()?, [0; 4], RST),
+    };
     let mut tcp = Vec::with_capacity(20);
     tcp.extend(segment.destination.port().to_be_bytes());
     tcp.extend(segment.source.port().to_be_bytes());
-    tcp.extend([0; 4]);
-    tcp.extend(segment.number.wrapping_add(1).to_be_bytes());
-    tcp.extend([0x50, RST | ACK, 0, 0, 0, 0, 0, 0]);
+    tcp.extend(number);
+    tcp.extend(ack);
+    tcp.extend([0x50, flags, 0, 0, 0, 0, 0, 0]);
     wrap(packet.destination(), packet.source(), TCP, tcp, 16)
 }
 
@@ -1000,6 +1007,16 @@ mod tests {
             a.poll(now, answers.iter().map(|p| &p[..]), &mut |p| packets.push(p.to_vec()));
             b.poll(now, packets.iter().map(|p| &p[..]), &mut |_| {});
             assert_eq!(b.progress(), Progress::Reset);
+
+            // The other side has forgotten the connection.
+            let (mut a, _, answers) = pair(kind, now);
+            a.write(b"hello");
+            let mut packets = Vec::new();
+            a.poll(now, answers.iter().map(|p| &p[..]), &mut |p| packets.push(p.to_vec()));
+            let answer = refusal(&Packet::parse(&packets[0]).unwrap()).unwrap();
+            assert!(refusal(&Packet::parse(&answer).unwrap()).is_none());
+            a.poll(now, [&answer[..]], &mut |_| {});
+            assert_eq!(a.progress(), Progress::Reset);
         }
     }
 

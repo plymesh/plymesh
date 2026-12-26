@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use crate::packet::Packet;
+use crate::packet::{Packet, header};
 use crate::{ICMP, ICMP_V6, MTU, checksum};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +73,67 @@ pub fn unreachable(packet: &Packet<'_>, why: Unreachable, from: IpAddr) -> Optio
     }
 }
 
+/// The question of `ping`, or the answer. Only of IPv4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Echo<'a> {
+    /// Tells programs apart that do this at the same time.
+    pub id: u16,
+    pub number: u16,
+    pub data: &'a [u8],
+}
+
+const ECHO: u8 = 8;
+const ECHO_ANSWER: u8 = 0;
+
+impl<'a> Echo<'a> {
+    /// Nothing if the packet is no question.
+    pub fn of(packet: &Packet<'a>) -> Option<Self> {
+        let is_right = packet.protocol() == ICMP && packet.source().is_ipv4() && !packet.is_part();
+        Self::read(packet.content().filter(|_| is_right)?, ECHO)
+    }
+
+    /// From what a socket for ICMP has received, with or without the header of IP.
+    pub fn answer(received: &'a [u8]) -> Option<Self> {
+        let header =
+            received.first().filter(|b| *b >> 4 == 4).map_or(0, |b| usize::from(b & 15) * 4);
+        Self::read(received.get(header..)?, ECHO_ANSWER)
+    }
+
+    fn read(message: &'a [u8], wanted: u8) -> Option<Self> {
+        let ([kind, 0, _, _, a, b, c, d], data) = message.split_first_chunk::<8>()? else {
+            return None;
+        };
+        let (id, number) = (u16::from_be_bytes([*a, *b]), u16::from_be_bytes([*c, *d]));
+        (*kind == wanted).then_some(Self { id, number, data })
+    }
+
+    fn write(&self, kind: u8) -> Vec<u8> {
+        let mut out = vec![kind, 0, 0, 0];
+        out.extend([self.id.to_be_bytes(), self.number.to_be_bytes()].concat());
+        out.extend_from_slice(self.data);
+        let sum = checksum::finish(checksum::sum(&[&out]));
+        out[2..4].copy_from_slice(&sum.to_be_bytes());
+        out
+    }
+
+    /// The question for a socket.
+    pub fn question(&self) -> Vec<u8> {
+        self.write(ECHO)
+    }
+
+    /// The answer as a packet, which may be too large for an interface.
+    pub fn answer_from(&self, from: IpAddr, to: IpAddr) -> Option<Vec<u8>> {
+        let message = self.write(ECHO_ANSWER);
+        if !from.is_ipv4() || message.len() > 65535 - 20 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(20 + message.len());
+        header(&mut out, from, to, ICMP, message.len())?;
+        out.extend(message);
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +193,27 @@ mod tests {
         part[7] = 1;
         let part = Packet::parse(&part).unwrap();
         assert!(unreachable(&part, Unreachable::Host, "10.0.0.3".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn pings_are_answered() {
+        let ask = Echo { id: 5, number: 6, data: b"hello" };
+        let packet = ip("10.0.0.1", "192.168.1.9", ICMP, &ask.question());
+        let packet = Packet::parse(&packet).unwrap();
+        assert_eq!(Echo::of(&packet), Some(ask));
+        let answer = ask.answer_from(packet.destination(), packet.source()).unwrap();
+        let p = Packet::parse(&answer).unwrap();
+        assert_eq!((p.source(), p.destination()), (packet.destination(), packet.source()));
+        assert_eq!(checksum::finish(checksum::sum(&[&answer[..20]])), 0);
+        assert_eq!(checksum::finish(checksum::sum(&[&answer[20..]])), 0);
+        // This is no question.
+        assert_eq!(Echo::of(&p), None);
+        // Systems differ in what sockets receive.
+        assert_eq!(Echo::answer(&answer), Some(ask));
+        assert_eq!(Echo::answer(&answer[20..]), Some(ask));
+        for bad in [&answer[..27], &answer[20..27], &[], &[0x4f; 8], packet.bytes()] {
+            assert_eq!(Echo::answer(bad), None);
+        }
+        assert!(ask.answer_from(packet.source(), "fd00::1".parse().unwrap()).is_none());
     }
 }
