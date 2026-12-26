@@ -197,6 +197,8 @@ fn carried_networks_are_not_used() {
     w.nodes[nodes[0]].exclude(vec![([10, 0, 0, 0].into(), 16)], w.now);
     let own = &w.nodes[nodes[0]].candidates.list;
     assert!(!own.is_empty() && own.iter().all(|c| c.addr.ip().to_string().starts_with("10.1.")));
+    let told = w.nodes[nodes[0]].addr().direct;
+    assert!(!told.is_empty() && told.iter().all(|a| a.ip().to_string().starts_with("10.1.")));
     let ends = connected(&mut w, nodes[0], nodes[1]);
     w.run(4 * SECOND);
     let check = |w: &World| {

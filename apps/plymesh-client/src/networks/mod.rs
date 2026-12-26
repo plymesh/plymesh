@@ -39,6 +39,9 @@ const JOIN: &str = "join";
 const DIRECTORY: &str = "networks";
 /// How often to look for certificates that have expired.
 const CHECK: Duration = Duration::from_secs(60);
+/// How soon others learn that this computer has other addresses. Without a relay, they need them
+/// to find it when it starts again.
+const CHECK_ADDRESSES: Duration = Duration::from_secs(3);
 /// For reaching the computer that manages a network.
 const REACH: Duration = Duration::from_secs(30);
 /// For its answer, and for that of a relay.
@@ -359,7 +362,16 @@ impl Networks {
                 }
             }
             self.refresh();
-            sleep(CHECK).await;
+            let next = Instant::now() + CHECK;
+            let mut addresses = self.peers.address().direct;
+            while Instant::now() < next {
+                sleep(CHECK_ADDRESSES).await;
+                let current = self.peers.address().direct;
+                if current != addresses {
+                    addresses = current;
+                    self.changed.send_replace(());
+                }
+            }
         }
     }
 

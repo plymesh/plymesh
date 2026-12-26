@@ -719,7 +719,8 @@ impl Engine {
         if self.relay_only {
             return addr;
         }
-        for c in self.local.iter().copied().chain(self.observed()) {
+        let all = self.local.iter().copied().chain(self.observed());
+        for c in all.filter(|c| !self.nics.is_excluded(c.addr)) {
             match c.transport {
                 Transport::Udp => addr.direct.insert(c.addr),
                 Transport::Tcp => addr.tcp.insert(c.addr),

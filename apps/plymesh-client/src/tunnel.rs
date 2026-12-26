@@ -14,7 +14,7 @@ use plymesh_netstack::{Packer, Packet, Unpacker, Unreachable, limit_segments, un
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::interface::{About, Interface, Interfaces, Reader, Writer, is_taken};
 use crate::lock;
@@ -105,7 +105,7 @@ impl Switch {
         }
         let node = link.connection.peer();
         let networks = link.networks();
-        let mut out: Vec<_> = active.iter().map(|_| Writer::default()).collect();
+        let mut out: Vec<_> = active.iter().map(|a| a.interface.writer()).collect();
         let mut dropped = 0;
         for d in datagrams {
             unpacker.push(d, |bytes| {
@@ -121,12 +121,12 @@ impl Switch {
                     None => dropped += 1,
                 }
             });
-            for (a, out) in active.iter().zip(&mut out).filter(|(_, out)| out.is_full()) {
-                write(out, &a.interface).await;
+            for out in out.iter_mut().filter(|out| out.is_full()) {
+                out.write().await;
             }
         }
-        for (a, mut out) in active.iter().zip(out) {
-            write(&mut out, &a.interface).await;
+        for mut out in out {
+            out.write().await;
         }
         if dropped > 0 && self.dropped.fetch_add(dropped, Ordering::Relaxed) == 0 {
             // Once is enough, because it could be often.
@@ -141,12 +141,6 @@ impl Switch {
     /// What has become of the interface of a network, if there should be one.
     pub fn state(&self, network: &NetworkId) -> Option<State> {
         lock(&self.states).get(network).cloned()
-    }
-}
-
-async fn write(out: &mut Writer, interface: &Interface) {
-    if let Err(error) = out.write(interface).await {
-        debug!(interface = interface.name, %error, "cannot hand over packets");
     }
 }
 
@@ -290,7 +284,7 @@ impl Tunnel {
             let active = self.switch.active();
             // It may not be known yet.
             let Some(a) = active.iter().find(|a| a.plan.id == id) else { continue };
-            let (mut batches, mut answers) = (Vec::<Batch>::new(), Writer::default());
+            let (mut batches, mut answers) = (Vec::<Batch>::new(), interface.writer());
             for bytes in packets {
                 limit_segments(bytes, Packer::MAX_WHOLE);
                 let Ok(p) = Packet::parse(bytes) else { continue };
@@ -318,12 +312,12 @@ impl Tunnel {
                 }
             }
             batches.into_iter().for_each(Batch::send);
-            write(&mut answers, &interface).await;
+            answers.write().await;
         }
     }
 
     /// Tells a program on this computer that nobody gets its packet.
-    fn refuse(&self, plan: &Plan, packet: &Packet<'_>, answers: &mut Writer) {
+    fn refuse(&self, plan: &Plan, packet: &Packet<'_>, answers: &mut Writer<'_>) {
         let from = plan.gateway(packet.source());
         let answer = from.and_then(|from| unreachable(packet, Unreachable::Host, from));
         answer.iter().for_each(|a| answers.push(a));
@@ -381,9 +375,9 @@ impl Tunnel {
             }
             None => {
                 let Some(a) = active.iter().find(|a| a.plan.id == id) else { return };
-                let mut answers = Writer::default();
+                let mut answers = a.interface.writer();
                 packets.for_each(|p| self.refuse(&a.plan, &p, &mut answers));
-                write(&mut answers, &a.interface).await;
+                answers.write().await;
             }
         }
     }

@@ -7,11 +7,14 @@ use std::sync::Mutex;
 
 use plymesh_netstack::MTU;
 use tokio::sync::mpsc;
+use tracing::debug;
 
 use crate::lock;
 
 /// Packets that are read together at most.
 const BATCH: usize = 128;
+/// Memory that is kept for writing, for this many batches.
+const MAX_SPARE: usize = 2;
 
 /// What an interface should be like.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +54,8 @@ pub struct Interface {
     kind: Kind,
     /// What the system calls it.
     pub name: String,
+    /// New memory for each packet would take more time than everything else.
+    spare: Mutex<Vec<Buffers>>,
 }
 
 impl Interfaces {
@@ -61,20 +66,30 @@ impl Interfaces {
             Self::None => Err(io::ErrorKind::Unsupported.into()),
             Self::System => {
                 let (device, name) = system::create(about)?;
-                Ok(Interface { kind: Kind::System(device), name })
+                Ok(Interface::new(Kind::System(device), name))
             }
             Self::Memory(all) => {
                 let ((send, outgoing), (arrived, recv)) = (mpsc::channel(256), mpsc::channel(256));
                 let other = MemoryInterface { about: about.clone(), send, recv };
                 all.send(other).map_err(|_| io::ErrorKind::BrokenPipe)?;
                 let kind = Kind::Memory(Mutex::new(Some(outgoing)), arrived);
-                Ok(Interface { kind, name: "memory".into() })
+                Ok(Interface::new(kind, "memory".into()))
             }
         }
     }
 
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
+    }
+}
+
+impl Interface {
+    fn new(kind: Kind, name: String) -> Self {
+        Self { kind, name, spare: Mutex::default() }
+    }
+
+    pub fn writer(&self) -> Writer<'_> {
+        Writer { interface: self, buffers: None }
     }
 }
 
@@ -127,30 +142,66 @@ impl Reader {
     }
 }
 
-/// Packets that are written together.
+/// The first of `packets` are in use.
 #[derive(Default)]
-pub struct Writer(system::Writer);
+struct Buffers {
+    packets: Vec<Vec<u8>>,
+    count: usize,
+    more: system::More,
+}
 
-impl Writer {
+/// Packets that are written together.
+pub struct Writer<'a> {
+    interface: &'a Interface,
+    /// Often there is nothing to write.
+    buffers: Option<Buffers>,
+}
+
+impl Writer<'_> {
     pub fn push(&mut self, packet: &[u8]) {
-        self.0.push(packet);
+        let spare = || lock(&self.interface.spare).pop().unwrap_or_default();
+        let Buffers { packets, count, .. } = self.buffers.get_or_insert_with(spare);
+        if *count == packets.len() {
+            packets.push(Vec::with_capacity(system::ROOM));
+        }
+        let out = &mut packets[*count];
+        out.clear();
+        out.resize(system::HEADER, 0);
+        out.extend_from_slice(packet);
+        *count += 1;
     }
 
     pub fn is_full(&self) -> bool {
-        self.0.len() >= BATCH
+        self.buffers.as_ref().is_some_and(|b| b.count >= BATCH)
     }
 
     /// What the system does not take is lost.
-    pub async fn write(&mut self, interface: &Interface) -> io::Result<()> {
-        if self.0.len() == 0 {
-            return Ok(());
+    pub async fn write(&mut self) {
+        let Some(Buffers { packets, count, more }) = &mut self.buffers else { return };
+        let packets = &mut packets[..std::mem::take(count)];
+        if packets.is_empty() {
+            return;
         }
-        match &interface.kind {
-            Kind::System(device) => self.0.write(device).await,
+        let result = match &self.interface.kind {
+            Kind::System(device) => system::write(device, packets, more).await,
             Kind::Memory(_, sender) => {
-                self.0.take(|p| drop(sender.try_send(p.to_vec())));
+                packets.iter().for_each(|p| drop(sender.try_send(p[system::HEADER..].to_vec())));
                 Ok(())
             }
+        };
+        if let Err(error) = result {
+            debug!(interface = self.interface.name, %error, "cannot hand over packets");
+        }
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        let Some(mut buffers) = self.buffers.take() else { return };
+        buffers.count = 0;
+        let mut spare = lock(&self.interface.spare);
+        if spare.len() < MAX_SPARE {
+            spare.push(buffers);
         }
     }
 }
@@ -208,34 +259,13 @@ mod system {
         Ok(())
     }
 
-    #[derive(Default)]
-    pub struct Writer {
-        table: GROTable,
-        packets: Vec<Vec<u8>>,
-    }
+    /// The next segments of a connection are only added to a packet if there is room for them.
+    pub const ROOM: usize = HEADER + u16::MAX as usize;
+    pub const HEADER: usize = VIRTIO_NET_HDR_LEN;
+    pub type More = GROTable;
 
-    impl Writer {
-        pub fn push(&mut self, packet: &[u8]) {
-            let mut out = Vec::with_capacity(VIRTIO_NET_HDR_LEN + packet.len());
-            out.resize(VIRTIO_NET_HDR_LEN, 0);
-            out.extend_from_slice(packet);
-            self.packets.push(out);
-        }
-
-        pub fn len(&self) -> usize {
-            self.packets.len()
-        }
-
-        pub fn take(&mut self, mut f: impl FnMut(&[u8])) {
-            self.packets.drain(..).for_each(|p| f(&p[VIRTIO_NET_HDR_LEN..]));
-        }
-
-        pub async fn write(&mut self, device: &Device) -> io::Result<()> {
-            let (table, all) = (&mut self.table, &mut self.packets);
-            let result = device.send_multiple(table, all, VIRTIO_NET_HDR_LEN).await;
-            self.packets.clear();
-            result.map(|_| ())
-        }
+    pub async fn write(d: &Device, packets: &mut [Vec<u8>], table: &mut More) -> io::Result<()> {
+        d.send_multiple(table, packets, HEADER).await.map(|_| ())
     }
 }
 
@@ -278,28 +308,15 @@ mod system {
         Ok(())
     }
 
-    #[derive(Default)]
-    pub struct Writer(Vec<Vec<u8>>);
+    pub const ROOM: usize = MTU;
+    pub const HEADER: usize = 0;
+    pub type More = ();
 
-    impl Writer {
-        pub fn push(&mut self, packet: &[u8]) {
-            self.0.push(packet.to_vec());
+    pub async fn write(d: &Device, packets: &mut [Vec<u8>], (): &mut More) -> io::Result<()> {
+        let mut result = Ok(());
+        for packet in packets {
+            result = d.send(packet).await.map(|_| ());
         }
-
-        pub fn len(&self) -> usize {
-            self.0.len()
-        }
-
-        pub fn take(&mut self, mut f: impl FnMut(&[u8])) {
-            self.0.drain(..).for_each(|p| f(&p));
-        }
-
-        pub async fn write(&mut self, device: &Device) -> io::Result<()> {
-            let mut result = Ok(());
-            for packet in self.0.drain(..) {
-                result = device.send(&packet).await.map(|_| ());
-            }
-            result
-        }
+        result
     }
 }
