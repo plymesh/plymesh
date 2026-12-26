@@ -34,6 +34,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tun-rs = { version = "2.8.21", features = ["async_tokio"] }
 windows-service = "0.8.1"
+winreg = { version = "0.56", features = ["transactions"] }
 windows-sys = "0.61"
 zeroize = "1"
 

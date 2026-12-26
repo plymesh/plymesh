@@ -33,3 +33,4 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service.workspace = true
+winreg.workspace = true

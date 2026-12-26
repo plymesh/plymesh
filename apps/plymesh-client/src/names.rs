@@ -118,6 +118,10 @@ mod system {
 mod system {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_WRITE};
+    use winreg::transaction::Transaction;
+
     use super::*;
     use crate::firewall::tool;
     use crate::service::call;
@@ -150,18 +154,22 @@ mod system {
         let mut hasher = DefaultHasher::new();
         zone.hash(&mut hasher);
         let hash = format!("{:016x}", hasher.finish());
-        let entry = Entry(format!(r"{TABLE}\{MARK}{}-{}}}", &hash[..4], &hash[4..]));
-        for (name, kind, value) in [
-            ("Comment", "REG_SZ", "Plymesh"),
-            ("Version", "REG_DWORD", "2"),
-            ("Name", "REG_MULTI_SZ", &format!(".{zone}")),
-            ("GenericDNSServers", "REG_SZ", &server.to_string()),
-            // Only the servers matter.
-            ("ConfigOptions", "REG_DWORD", "8"),
-        ] {
-            reg(&["add", &entry.0, "/v", name, "/t", kind, "/d", value, "/f"])?;
-        }
-        Ok(entry)
+        let path = format!(r"{TABLE}\{MARK}{}-{}}}", &hash[..4], &hash[4..]);
+        let (_, inner) = path.split_once('\\').ok_or(io::ErrorKind::InvalidInput)?;
+        // Windows reads the table whenever something changes, and does not know any names at
+        // all while an entry is incomplete.
+        let all = Transaction::new()?;
+        let root = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let (key, _) = root.create_subkey_transacted_with_flags(inner, &all, KEY_WRITE)?;
+        key.set_value("Comment", &"Plymesh")?;
+        key.set_value("Version", &2_u32)?;
+        key.set_value("Name", &vec![format!(".{zone}")])?;
+        key.set_value("GenericDNSServers", &server.to_string())?;
+        // Only the servers matter.
+        key.set_value("ConfigOptions", &8_u32)?;
+        drop(key);
+        all.commit()?;
+        Ok(Entry(path))
     }
 
     pub fn clean() -> io::Result<()> {
