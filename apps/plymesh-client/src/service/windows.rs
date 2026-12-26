@@ -19,6 +19,8 @@ use crate::firewall::{self, tool};
 pub const LOG: &str = "client.log in the directory \"data\" of the service";
 const PROGRAM: &str = "plymesh-client.exe";
 const LIBRARY: &str = "wintun.dll";
+/// Who can control the service, for the next version.
+const USERS: &str = "users.txt";
 /// Error codes of Windows.
 const ACCESS_DENIED: i32 = 5;
 const DOES_NOT_EXIST: i32 = 1060;
@@ -76,13 +78,114 @@ fn protect(directory: &Path, readers: &[String]) -> io::Result<()> {
     call(&tool("icacls.exe"), &args).map(|_| ())
 }
 
+/// The one who works with this computer. Whoever has agreed to run this as an administrator may
+/// be somebody else.
+fn user() -> Option<String> {
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SESSION, WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
+    };
+
+    let ask = |what| {
+        let (mut text, mut size) = (std::ptr::null_mut(), 0);
+        // SAFETY: The pointers belong to variables that live until this returns. The first
+        // argument means this computer.
+        let is_ok = unsafe {
+            WTSQuerySessionInformationW(
+                std::ptr::null_mut(),
+                WTS_CURRENT_SESSION,
+                what,
+                &mut text,
+                &mut size,
+            )
+        };
+        if is_ok == 0 || text.is_null() {
+            return None;
+        }
+        // SAFETY: It has returned that many bytes there, which stay until they are freed.
+        let units = unsafe { std::slice::from_raw_parts(text, size as usize / 2) };
+        let name = String::from_utf16_lossy(units.split(|u| *u == 0).next().unwrap_or_default());
+        // SAFETY: It is from above, and nothing uses it any more.
+        unsafe { WTSFreeMemory(text.cast()) };
+        Some(name).filter(|n| !n.is_empty())
+    };
+    // There is nobody if this comes from the network.
+    let session = ask(WTSDomainName).zip(ask(WTSUserName));
+    let this = || std::env::var("USERDOMAIN").ok().zip(std::env::var("USERNAME").ok());
+    session.or_else(this).map(|(domain, name)| format!("{domain}\\{name}"))
+}
+
+/// Adds a directory to where the system looks for programs, or removes it.
+fn change_path(directory: &Path, is_there: bool) {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ};
+
+    const KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    let change = || -> io::Result<()> {
+        let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let key = machine.open_subkey_with_flags(KEY, KEY_READ | KEY_WRITE)?;
+        let mut value = key.get_raw_value("Path")?;
+        if value.vtype != REG_EXPAND_SZ && value.vtype != REG_SZ {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let units: Vec<_> =
+            value.bytes.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        // Nothing else in there may get lost.
+        let old = String::from_utf16(&units).map_err(io::Error::other)?;
+        let old = old.trim_end_matches('\0');
+        let Some(new) = with_directory(old, &directory.to_string_lossy(), is_there) else {
+            return Ok(());
+        };
+        value.bytes = new.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        key.set_raw_value("Path", &value)?;
+        tell_about_path();
+        Ok(())
+    };
+    // The program also works without it.
+    if let Err(error) = change() {
+        eprintln!("note: {} is not in PATH: {error}", directory.display());
+    }
+}
+
+/// Nothing if it does not change.
+fn with_directory(path: &str, directory: &str, is_there: bool) -> Option<String> {
+    let is_it = |p: &&str| p.trim_end_matches('\\').eq_ignore_ascii_case(directory);
+    match (path.split(';').any(|p| is_it(&p)), is_there) {
+        (false, true) => Some(format!(
+            "{}{directory}",
+            match path {
+                "" => String::new(),
+                _ => format!("{};", path.trim_end_matches(';')),
+            }
+        )),
+        (true, false) => Some(path.split(';').filter(|p| !is_it(p)).collect::<Vec<_>>().join(";")),
+        _ => None,
+    }
+}
+
+/// New terminals use it then, without a restart.
+fn tell_about_path() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    };
+
+    let what: Vec<u16> = "Environment\0".encode_utf16().collect();
+    // SAFETY: The text ends with zero and lives until this returns, and there is no result.
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            what.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            1000,
+            std::ptr::null_mut(),
+        )
+    };
+}
+
 pub fn install(users: &[String]) -> io::Result<()> {
     let access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
     let manager = ServiceManager::local_computer(None::<&OsStr>, access).map_err(error)?;
-    let users = match (users, std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
-        ([], Ok(domain), Ok(name)) => vec![format!("{domain}\\{name}")],
-        _ => users.to_vec(),
-    };
     let program = std::env::current_exe()?;
     let library = program.with_file_name(LIBRARY);
     if !library.exists() {
@@ -98,6 +201,16 @@ pub fn install(users: &[String]) -> io::Result<()> {
     old.as_ref().map_or(Ok(()), stop)?;
 
     let (home, data) = (home()?, directory()?);
+    let list = home.join(USERS);
+    let users = match (users, &old) {
+        ([], Some(_)) => fs::read_to_string(&list).ok(),
+        _ => None,
+    }
+    .map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+    .filter(|users| !users.is_empty())
+    .unwrap_or_else(|| {
+        if users.is_empty() { user().into_iter().collect() } else { users.to_vec() }
+    });
     let entry = service_directory().ok_or(io::ErrorKind::NotFound)?;
     if entry.exists() {
         // Other users may have had access.
@@ -110,6 +223,8 @@ pub fn install(users: &[String]) -> io::Result<()> {
     let target = home.join(PROGRAM);
     copy(&program, &target)?;
     copy(&library, &home.join(LIBRARY))?;
+    fs::write(&list, users.join("\n"))?;
+    change_path(&home, true);
 
     let info = ServiceInfo {
         name: NAME.into(),
@@ -153,6 +268,8 @@ pub fn uninstall() -> io::Result<()> {
     let service = open(access)?;
     stop(&service)?;
     firewall::forbid_program();
+    let _ = fs::remove_file(home()?.join(USERS));
+    change_path(&home()?, false);
     service.delete().map_err(error)
 }
 
@@ -202,4 +319,27 @@ fn handle(_: Vec<OsString>) {
         .and_then(|runtime| runtime.block_on(serve(Vec::new(), stopped)));
     let code = if result.is_ok() { good } else { ServiceExitCode::ServiceSpecific(1) };
     report(ServiceState::Stopped, code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_else_in_the_path_changes() {
+        let (home, path) = (r"C:\Program Files\Plymesh", r"%SystemRoot%\system32;;C:\a b\;C:\x");
+        let new = with_directory(path, home, true).unwrap();
+        assert_eq!(new, format!("{path};{home}"));
+        assert_eq!(with_directory(&new, home, true), None);
+        assert_eq!(with_directory(&new.to_lowercase(), home, true), None);
+        assert_eq!(with_directory(&new, home, false).unwrap(), path);
+        assert_eq!(with_directory(path, home, false), None);
+        assert_eq!(with_directory("", home, true).unwrap(), home);
+        assert_eq!(with_directory(r"C:\a;", home, true).unwrap(), format!(r"C:\a;{home}"));
+    }
+
+    #[test]
+    fn somebody_uses_this_computer() {
+        assert!(user().is_some_and(|u| u.len() > 2 && u.contains('\\')));
+    }
 }

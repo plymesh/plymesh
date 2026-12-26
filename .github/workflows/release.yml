@@ -1,0 +1,142 @@
+name: Release
+
+# Makes the files that users download, and installs them on new machines. For a version, such as
+# v0.1.0, they are attached to a draft, which somebody has to publish.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: ['packaging/**', 'scripts/**', '.github/workflows/release.yml', 'apps/plymesh-client/src/service/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, image: manylinux_2_28_x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, image: manylinux_2_28_aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      # With an old glibc, so that the programs run on old systems, too.
+      - run: >
+          docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/${{ matrix.image }}
+          sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal &&
+          . "$HOME/.cargo/env" && cargo build --release --locked -p plymesh-client -p plymesh-relay'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: programs-${{ matrix.target }}
+          path: |
+            target/release/plymesh-client
+            target/release/plymesh-relay
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked -p plymesh-client -p plymesh-relay
+      - uses: actions/upload-artifact@v7
+        with:
+          name: programs-x86_64-pc-windows-msvc
+          path: |
+            target/release/plymesh-client.exe
+            target/release/plymesh-relay.exe
+
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          ./scripts/package-tools.sh target/tools
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p plymesh-client -p plymesh-relay --target $target
+            mkdir -p programs/$target
+            cp target/$target/release/plymesh-{client,relay} programs/$target/
+          done
+          PATH=$PWD/target/tools:$PATH ./scripts/package.sh programs out
+      - uses: actions/upload-artifact@v7
+        with: { name: files-macos, path: out }
+
+  package:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: programs-*, path: artifacts }
+      - run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          mkdir programs
+          for a in artifacts/programs-*; do mv "$a" "programs/${a#artifacts/programs-}"; done
+          ./scripts/package-tools.sh target/tools
+          sudo apt-get install -y nsis
+          PATH=$PWD/target/tools:$PATH ./scripts/package.sh programs out
+      - uses: actions/upload-artifact@v7
+        with: { name: files-others, path: out }
+
+  # On machines that never had it.
+  install:
+    needs: [package, macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: files-*, path: files, merge-multiple: true }
+      - run: |
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) ./scripts/test-package.sh files/*-amd64.deb ;;
+            Linux-ARM64) ./scripts/test-package.sh files/*-arm64.deb ;;
+            macOS-*) ./scripts/test-package.sh files/*.pkg ;;
+          esac
+      # These have no systemd, so this is only about the dependencies.
+      - name: Old and other distributions
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          for image in debian:11 ubuntu:20.04; do
+            docker run --rm -v "$PWD/files:/files" $image sh -c 'dpkg -i /files/*-amd64.deb && plymesh-client --version'
+          done
+          for image in almalinux:8 fedora:latest; do
+            docker run --rm -v "$PWD/files:/files" $image sh -c 'dnf install -y /files/*-amd64.rpm && plymesh-client --version'
+          done
+
+  install-windows:
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: files-others, path: files }
+      - run: ./scripts/test-package.ps1 (Get-Item files/*.exe)
+
+  draft:
+    needs: [install, install-windows]
+    if: github.ref_type == 'tag' && github.repository == 'plymesh/plymesh'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: files-*, path: files, merge-multiple: true }
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "the tag does not fit to version $version"; exit 1; }
+          cd files
+          sha256sum * > SHA256SUMS
+          case "$version" in *-*) set -- --prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" "$@" *

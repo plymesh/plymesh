@@ -141,6 +141,7 @@ pub fn addresses(data: &[u8]) {
     }
     let _ = text.parse::<Proxy>();
     if let Ok(a) = text.parse::<RelayAddr>() {
-        assert_eq!(a.to_string(), text);
+        // Without what only later versions know.
+        assert_eq!(a.to_string().parse(), Ok(a));
     }
 }

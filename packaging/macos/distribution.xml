@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>Plymesh</title>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+  <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+  <volume-check><allowed-os-versions><os-version min="12.0"/></allowed-os-versions></volume-check>
+  <license file="LICENSE"/>
+  <choices-outline><line choice="client"/></choices-outline>
+  <choice id="client" title="Plymesh"><pkg-ref id="com.github.plymesh.client"/></choice>
+  <pkg-ref id="com.github.plymesh.client">client.pkg</pkg-ref>
+</installer-gui-script>

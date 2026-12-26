@@ -34,5 +34,10 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_System_RemoteDesktop",
+    "Win32_UI_WindowsAndMessaging",
+] }
 winreg.workspace = true

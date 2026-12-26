@@ -52,8 +52,8 @@ const NAME: &str = "plymesh-client";
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Installs this program as a service and starts it, or replaces the one that is there. These
-/// users can control it, as well as administrators. If there are none, it is the one who asks
-/// for this. Returns where the service keeps its files.
+/// users can control it, as well as administrators. If there are none, they stay the same, and
+/// for a new service it is the one who asks for this. Returns where the service keeps its files.
 pub fn install(users: &[String]) -> io::Result<PathBuf> {
     let directory = system::directory()?;
     system::install(users)?;
@@ -142,7 +142,17 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
     drop(new);
     #[cfg(unix)]
     fs::set_permissions(&temporary, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-    fs::rename(&temporary, to).map_err(named)
+    // Windows does not replace programs that run, but they can get another name.
+    let old = to.with_extension("old");
+    if cfg!(windows) {
+        let _ = fs::remove_file(&old);
+        let _ = fs::rename(to, &old);
+    }
+    let result = fs::rename(&temporary, to).map_err(named);
+    if cfg!(windows) {
+        let _ = if result.is_ok() { fs::remove_file(&old) } else { fs::rename(&old, to) };
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -157,14 +167,25 @@ mod unix {
         Err(io::Error::new(io::ErrorKind::PermissionDenied, "this has to be run with sudo"))
     }
 
-    /// The IDs of the users, or of the one who used sudo.
-    pub fn ids(users: &[String]) -> io::Result<Vec<String>> {
+    /// The IDs of the users. If there are none, of those that are in this file already, or of the
+    /// one who used sudo.
+    pub fn ids(users: &[String], installed: &str) -> io::Result<Vec<String>> {
         if users.is_empty() {
-            return Ok(std::env::var("SUDO_UID").into_iter().collect());
+            let old = fs::read_to_string(installed).map(|text| ids_in(&text)).unwrap_or_default();
+            let new = || std::env::var("SUDO_UID").into_iter().collect();
+            return Ok(if old.is_empty() { new() } else { old });
         }
         // It must not take a name for an option.
         let id = |u: &String| Ok(call("id", &["-u", "--", u])?.trim().to_owned());
         users.iter().map(id).collect()
+    }
+
+    /// Those in a unit or a property list that has started the service until now.
+    fn ids_in(text: &str) -> Vec<String> {
+        let words = text.split(|c: char| c.is_whitespace() || "<>".contains(c));
+        let words: Vec<_> = words.filter(|w| !["", "string", "/string"].contains(w)).collect();
+        let users = words.windows(2).filter(|w| w[0] == "--user" && w[1].parse::<u32>().is_ok());
+        users.map(|w| w[1].to_owned()).collect()
     }
 
     pub fn run(users: Vec<u32>) -> io::Result<()> {
@@ -172,5 +193,17 @@ mod unix {
             let stopped = crate::stopped()?;
             serve(users, stopped).await
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn users_stay_the_same() {
+            let unit = "ExecStart=/usr/bin/x service run --user 1000 --user 5\nUser=x\n";
+            let list = "<string>--user</string>\n    <string>501</string>\n  </array>";
+            assert_eq!(super::ids_in(unit), ["1000", "5"]);
+            assert_eq!(super::ids_in(list), ["501"]);
+            assert!(super::ids_in("ExecStart=/x service run\nUser=--user x").is_empty());
+        }
     }
 }

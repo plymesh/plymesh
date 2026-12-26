@@ -108,7 +108,9 @@ impl RelayAddr {
             if port.is_none_or(|(_, port)| port.parse::<u16>().is_err()) {
                 return Err(InvalidAddr("a relay needs a host name and a port"));
             }
-            if host.contains(['&', '?', '@', ' ']) {
+            // Others may send this, and somebody may see it in a terminal.
+            let is_wrong = |c: char| "&?@".contains(c) || c.is_whitespace() || c.is_control();
+            if host.contains(is_wrong) {
                 return Err(InvalidAddr("not a host name"));
             }
         }
@@ -270,6 +272,7 @@ mod tests {
             format!("{id}?relay={id}@example.org"),
             format!("{id}?relay={id}@:1"),
             format!("{id}?relay={id}@"),
+            format!("{id}?relay={id}@a\u{1b}[2J:1"),
             format!("{id}?addr=example.org:1"),
         ] {
             assert!(bad.parse::<NodeAddr>().is_err(), "{bad}");

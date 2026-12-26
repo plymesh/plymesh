@@ -8,6 +8,8 @@ use super::*;
 /// Not in `/usr/local`, where others than root may be able to replace it.
 const PROGRAM: &str = "/Library/Application Support/Plymesh/plymesh-client";
 const DIRECTORY: &str = "/Library/Application Support/Plymesh/data";
+/// So that a new terminal finds the program.
+const PATHS: &str = "/etc/paths.d/plymesh";
 const PLIST: &str = "/Library/LaunchDaemons/plymesh-client.plist";
 pub const LOG: &str = "/Library/Application Support/Plymesh/data/client.log";
 
@@ -44,7 +46,7 @@ fn stop() -> io::Result<()> {
 
 pub fn install(users: &[String]) -> io::Result<()> {
     check_root()?;
-    let users = ids(users)?;
+    let users = ids(users, PLIST)?;
     let parent = Path::new(DIRECTORY).parent().unwrap_or(Path::new("/"));
     fs::create_dir_all(parent)?;
     fs::DirBuilder::new().recursive(true).mode(0o700).create(DIRECTORY)?;
@@ -52,6 +54,9 @@ pub fn install(users: &[String]) -> io::Result<()> {
     stop()?;
     // It stays after a crash, but the new service has to write its own.
     let _ = fs::remove_file(service_directory().unwrap_or_default().join(ENTRY_FILE));
+    if Path::new(PATHS).parent().is_some_and(Path::exists) {
+        fs::write(PATHS, "/Library/Application Support/Plymesh\n")?;
+    }
     fs::write(PLIST, plist(&users))?;
     call("launchctl", &["bootstrap", "system", PLIST]).map(|_| ())
 }
@@ -64,6 +69,7 @@ pub fn uninstall() -> io::Result<()> {
     stop()?;
     // The system does not have it from the start. It stays if somebody else has files there.
     let _ = fs::remove_dir("/etc/resolver");
+    let _ = fs::remove_file(PATHS);
     fs::remove_file(PLIST)
 }
 

@@ -1,0 +1,3 @@
+# Otherwise the programs do not start on a new Windows, which has no VCRUNTIME140.dll.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
