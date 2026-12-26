@@ -21,7 +21,7 @@
 | `crates/plymesh-udp` | 一次发送多个 UDP 包（Linux、Windows），供核心库和中继使用，不面向开发者 | 开发中 |
 | `crates/plymesh` | 核心 P2P 库，对外入口 | 开发中 |
 | `crates/plymesh-local` | 应用使用本机 `plymesh-client` 的接口，不依赖 `plymesh` | 开发中 |
-| `crates/plymesh-netstack` | 用户态网络栈、子网路由 | 未创建 |
+| `crates/plymesh-netstack` | 检查 IP 包，把它们装入数据报。只处理内存中的数据，不碰系统接口，不含 `unsafe` | 开发中 |
 | `crates/plymesh-ffi` | 其他语言的绑定 | 未创建 |
 | `apps/plymesh-relay` | 自建中继服务端 | 开发中 |
 | `apps/plymesh-client` | 开箱即用的客户端：一台机器上的应用共用的节点、端口转发和文件传输。以后的组网功能也在这里 | 开发中 |
