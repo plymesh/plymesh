@@ -84,8 +84,9 @@ fn wait(to: Ipv4Addr, data: &[u8]) -> io::Result<bool> {
     // SAFETY: The system has written one of these to the beginning, and otherwise it is zero,
     // which is valid, too.
     let answer = unsafe { &*answers.as_ptr().cast::<ICMP_ECHO_REPLY>() };
-    // It could also be that a router does not know the way.
-    Ok(count > 0 && answer.Status == 0)
+    // It could also be that a router does not know the way. Some computers leave out a part of
+    // the data.
+    Ok(count > 0 && answer.Status == 0 && answer.DataSize == size)
 }
 
 #[cfg(test)]

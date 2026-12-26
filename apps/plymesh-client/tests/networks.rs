@@ -8,10 +8,12 @@ use plymesh::Endpoint;
 use plymesh::proto::membership::{Member, NetworkKey};
 use plymesh_client::admin::{Command, RouteStatus};
 use plymesh_client::forward;
+use plymesh_client::interface::Interfaces;
 use plymesh_relay::server::Server;
 use plymesh_relay::state::StateDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
@@ -341,7 +343,14 @@ async fn relays_can_serve_a_network() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn subnets_need_an_agreement() {
-    let [mut a, mut b, mut c] = three("").await;
+    let mut a = Computer::new("").await;
+    a.create("home", "a").await;
+    // Only this one uses something.
+    let (interfaces, _others) = unbounded_channel();
+    let new = (Computer::new(""), Computer::with("", Interfaces::Memory(interfaces)));
+    let (mut b, mut c) = tokio::join!(new.0, new.1);
+    b.join(&a.invite().await, "b").await.unwrap();
+    c.join(&a.invite().await, "c").await.unwrap();
     let lan = "192.168.77.0/24";
     for (wrong, why) in [
         ("192.168.77.5/24", "its network is 192.168.77.0/24"),
@@ -364,6 +373,7 @@ async fn subnets_need_an_agreement() {
     a.approve("b", lan, false).await.unwrap();
     c.sees_route("approved", |r| r.len() == 1 && r[0].is_approved && !r[0].is_used).await;
     c.use_subnet(lan, false).await.unwrap();
+    assert!(a.use_subnet(lan, false).await.unwrap_err().contains("needs a virtual interface"));
 
     // The one who manages the network does not have to ask. Then there is a choice.
     a.offer(lan, false).await.unwrap();

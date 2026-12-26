@@ -483,7 +483,13 @@ impl Networks {
             node,
             is_approved: n.subnets_of(&node).contains(&subnet),
             is_used: used.contains(&(subnet, node)),
-            state: self.switch.route(&n.id, &subnet).filter(|_| used.contains(&(subnet, node))),
+            state: match used.contains(&(subnet, node)) {
+                true if !self.switch.has_interfaces => {
+                    Some(RouteState::Fails("this computer has no virtual interface".into()))
+                }
+                true => self.switch.route(&n.id, &subnet),
+                false => None,
+            },
         };
         all.into_iter().map(show).collect()
     }
@@ -897,6 +903,10 @@ impl Networks {
         is_used: bool,
     ) -> io::Result<()> {
         let subnet = network::parse_subnet(subnet)?;
+        if is_used && !self.switch.has_interfaces {
+            let text = "this needs a virtual interface, see \"plymesh-client service install\"";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, text));
+        }
         self.change(name, |n| {
             let node = through.map(|t| find_member(n, t)).transpose()?;
             n.use_subnet(subnet, node, is_used)

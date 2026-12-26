@@ -203,14 +203,13 @@ fn networks_can_be_managed() {
     assert!(b.run(&route(&["list"])).unwrap().contains("there are none"));
     a.run(&route(&["advertise", lan])).unwrap();
     let end = Instant::now() + PATIENCE;
-    while b.run(&route(&["use", lan, "--through", "nas"])).is_err() {
+    while !b.run(&route(&["list"])).unwrap().contains("behind nas, see") {
         assert!(Instant::now() < end);
         sleep(Duration::from_millis(100));
     }
-    let list = b.run(&route(&["list"])).unwrap();
-    assert!(list.contains("home: subnet 192.168.77.0/24 behind nas"), "{list}");
+    let error = b.run(&route(&["use", lan, "--through", "nas"])).unwrap_err();
+    assert!(error.contains("needs a virtual interface"), "{error}");
     assert!(b.run(&route(&["approve", "nas", lan, "--stop"])).is_err());
-    b.run(&route(&["use", lan, "home", "--stop"])).unwrap();
     a.run(&route(&["advertise", lan, "--stop"])).unwrap();
     assert!(a.run(&route(&["list"])).unwrap().contains("there are none"));
 

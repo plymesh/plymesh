@@ -796,3 +796,46 @@ async fn subnets_do_not_open_the_computer_itself() {
     assert!(at_b.is_silent().await);
     assert!(timeout(Duration::from_millis(100), service.accept()).await.is_err());
 }
+
+/// It takes no privileges to let others use a subnet.
+#[tokio::test(flavor = "multi_thread")]
+async fn subnets_need_no_interface_there() {
+    let (mut a, b) = tokio::join!(Machine::with(""), Computer::new(""));
+    a.computer.create("home", "a").await;
+    b.join(&a.computer.invite().await, "b").await.unwrap();
+    let mut at_a = a.interface().await;
+    let ip = real_address();
+    let subnet = format!("{ip}/32");
+    b.offer(&subnet, false).await.unwrap();
+    a.computer.sees_route("requested", |r| r.len() == 1).await;
+    a.computer.approve("b", &subnet, false).await.unwrap();
+    b.sees_route("approved", |r| r[0].is_approved).await;
+    a.computer.use_subnet(&subnet, false).await.unwrap();
+    a.computer.sees_route("used", |r| r[0].is_used && r[0].error.is_none()).await;
+    sleep(Duration::from_millis(200)).await;
+
+    let service = UdpSocket::bind((ip, 0)).await.unwrap();
+    let (from, to) = ((at_a.ipv4(), 6000).into(), service.local_addr().unwrap());
+    let question = Datagram { source: from, destination: to, data: b"hello" };
+    at_a.send(&question.packet().unwrap()).await;
+    let mut buf = [0; 10];
+    let (n, peer) = timeout(PATIENCE, service.recv_from(&mut buf)).await.unwrap().unwrap();
+    service.send_to(&buf[..n], peer).await.unwrap();
+    let answer = next_message(&mut at_a, &mut Parts::default()).await;
+    assert_eq!(answer, (to, from, b"hello".to_vec()));
+
+    let service = TcpListener::bind((ip, 0)).await.unwrap();
+    let address = service.local_addr().unwrap();
+    let from = at_a.ipv4();
+    let (mut program, _) = Program::start_to(at_a, from, address).await;
+    let accept = timeout(PATIENCE, service.accept());
+    let (stream, ()) = tokio::join!(accept, program.until(Progress::Open));
+    stream.unwrap().unwrap();
+    // The computer itself cannot be reached in this way, as before.
+    let itself = b.network().await.members.into_iter().find(|m| m.name == "b").unwrap();
+    let itself = itself.addresses[0].parse().unwrap();
+    program.port.send(&between((from, 7000), (itself, address.port()))).await;
+    program.port.send(&udp(from, itself, 7000)).await;
+    let is_quiet = timeout(Duration::from_millis(500), service.accept()).await.is_err();
+    assert!(is_quiet);
+}

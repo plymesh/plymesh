@@ -102,7 +102,8 @@ fn first(range: Ipv4Addr) -> Ipv4Addr {
 struct Active {
     plan: Plan,
     by_address: HashMap<IpAddr, NodeId>,
-    interface: Arc<Interface>,
+    /// Without one, this computer can still pass on something to its subnets.
+    interface: Option<Arc<Interface>>,
     /// If others cannot connect to everything.
     filter: Option<Arc<Filter>>,
     /// Subnets that the system sends packets for to the interface, the smallest first.
@@ -113,7 +114,7 @@ struct Active {
 impl Active {
     fn new(
         plan: Plan,
-        interface: Arc<Interface>,
+        interface: Option<Arc<Interface>>,
         filter: Option<Arc<Filter>>,
         mut routes: Vec<(Subnet, NodeId)>,
     ) -> Self {
@@ -173,11 +174,12 @@ pub struct Switch {
     /// Of networks that may not exist.
     filters: Filters,
     acceleration: Acceleration,
+    pub has_interfaces: bool,
 }
 
 impl Switch {
-    pub fn new(filters: Filters, acceleration: Acceleration) -> Self {
-        Self { filters, acceleration, ..Self::default() }
+    pub fn new(filters: Filters, acceleration: Acceleration, has_interfaces: bool) -> Self {
+        Self { filters, acceleration, has_interfaces, ..Self::default() }
     }
 
     /// The names of networks that have settings.
@@ -213,7 +215,8 @@ impl Switch {
         }
         let node = link.connection.peer();
         let networks = link.networks();
-        let mut out: Vec<_> = active.iter().map(|a| a.interface.writer()).collect();
+        let mut out: Vec<_> =
+            active.iter().map(|a| a.interface.as_ref().map(|i| i.writer())).collect();
         let (mut dropped, mut refused) = (0, Vec::new());
         let now = std::time::Instant::now();
         for d in datagrams {
@@ -263,14 +266,18 @@ impl Switch {
                         // So that the other side does not have to wait.
                         refused.extend(unreachable(&p, Unreachable::Prohibited, p.destination()));
                     }
-                    _ => out[i].push(bytes),
+                    _ => {
+                        if let Some(out) = &mut out[i] {
+                            out.push(bytes);
+                        }
+                    }
                 }
             });
-            for out in out.iter_mut().filter(|out| out.is_full()) {
+            for out in out.iter_mut().flatten().filter(|out| out.is_full()) {
                 out.write().await;
             }
         }
-        for mut out in out {
+        for mut out in out.into_iter().flatten() {
             out.write().await;
         }
         if !refused.is_empty() {
@@ -303,11 +310,16 @@ impl Switch {
             }
             let filter = a.filter.as_ref().filter(|_| is_member || self.is_own(to));
             let is_open = filter.is_none_or(|f| f.accepts_tcp(ends.here.port()));
-            Ok(is_open.then(|| (id, ends, a.interface.clone(), way)))
+            let place = match (way, &a.interface) {
+                (Some(way), _) => Place::Subnet(way),
+                (None, Some(interface)) => Place::Here(id, interface.clone()),
+                (None, None) => return Err(Code::Unavailable),
+            };
+            Ok(is_open.then_some((ends, place)))
         };
         match result.await {
-            Ok(Some((_, ends, _, Some(way)))) => self.gateway.connect(way, ends, stream),
-            Ok(Some((id, ends, interface, None))) => {
+            Ok(Some((ends, Place::Subnet(way)))) => self.gateway.connect(way, ends, stream),
+            Ok(Some((ends, Place::Here(id, interface)))) => {
                 self.connections.accept(id, ends, &interface, stream);
             }
             Ok(None) => acceleration::prohibit(stream.send).await,
@@ -338,6 +350,12 @@ impl Switch {
     pub fn state(&self, network: &NetworkId) -> Option<State> {
         lock(&self.states).get(network).cloned()
     }
+}
+
+/// Where a connection of another member goes.
+enum Place {
+    Here(NetworkId, Arc<Interface>),
+    Subnet(Way),
 }
 
 /// What has become of the interface of a network.
@@ -419,9 +437,6 @@ impl Tunnel {
 
     /// Creates and removes interfaces so that they fit to the networks.
     pub async fn run(self: Arc<Self>, mut plans: watch::Receiver<Vec<Plan>>) {
-        if self.interfaces.is_none() {
-            return;
-        }
         let mut running: HashMap<NetworkId, Running> = HashMap::new();
         let mut unknown: HashSet<_> = self.switch.filters.keys().collect();
         let mut next_try = Instant::now();
@@ -441,12 +456,14 @@ impl Tunnel {
             // Before anybody can use them, because of the filters.
             let local = if has_subnets { self.look(&wanted).await } else { Vec::new() };
             self.publish(&wanted, &running);
-            if Instant::now() >= next_try {
+            let has_interfaces = !self.interfaces.is_none();
+            if has_interfaces && Instant::now() >= next_try {
                 self.create_missing(&wanted, &mut running).await;
                 next_try = Instant::now() + RETRY;
             }
             self.update_routes(&wanted, &mut running, &local).await;
-            let all_work = wanted.iter().all(|p| running.contains_key(&p.id));
+            let is_missing = |p: &Plan| has_interfaces && !running.contains_key(&p.id);
+            let all_work = !wanted.iter().any(is_missing);
             tokio::select! {
                 changed = plans.changed() => {
                     if changed.is_err() {
@@ -573,11 +590,14 @@ impl Tunnel {
 
     fn publish(&self, plans: &[Plan], running: &HashMap<NetworkId, Running>) {
         let active = plans.iter().filter_map(|p| {
-            let r = running.get(&p.id)?;
+            let r = running.get(&p.id);
+            if r.is_none() && p.offered.is_empty() {
+                return None;
+            }
             let filter = self.switch.filters.get(&p.name).cloned().flatten();
-            let works = |s: &Subnet| r.routes.get(s) == Some(&RouteState::Works);
+            let works = |s: &Subnet| r.is_some_and(|r| r.routes.get(s) == Some(&RouteState::Works));
             let routes = p.used.iter().filter(|(s, _)| works(s)).copied().collect();
-            Some(Active::new(p.clone(), r.interface.clone(), filter, routes))
+            Some(Active::new(p.clone(), r.map(|r| r.interface.clone()), filter, routes))
         });
         let active: Vec<_> = active.collect();
         let routes = running.iter().flat_map(|(id, r)| {
@@ -586,7 +606,8 @@ impl Tunnel {
         });
         *lock(&self.switch.routes) = routes.collect();
         // Connections must not go through what they carry.
-        let mut excluded: Vec<_> = active.iter().flat_map(|a| a.plan.ranges()).collect();
+        let with_interface = active.iter().filter(|a| a.interface.is_some());
+        let mut excluded: Vec<_> = with_interface.flat_map(|a| a.plan.ranges()).collect();
         if matches!(self.interfaces, Interfaces::System) {
             let routes = active.iter().flat_map(|a| &a.routes);
             excluded.extend(routes.map(|(subnet, _)| (subnet.addr(), subnet.prefix())));
@@ -717,9 +738,10 @@ impl Tunnel {
     /// There is no other way into subnets.
     fn accelerate(&self, a: &Active, link: &Link, packet: &Packet<'_>, is_member: bool) -> Taken {
         let Some(s) = Segment::of(packet).filter(Segment::is_start) else { return Taken::No };
+        let Some(interface) = &a.interface else { return Taken::No };
         let is_wanted = !is_member || self.switch.acceleration.includes(s.destination.port());
         let connections = &self.switch.connections;
-        match is_wanted && connections.start(a.plan.id, &a.interface, link, &s, packet, is_member) {
+        match is_wanted && connections.start(a.plan.id, interface, link, &s, packet, is_member) {
             true => Taken::Yes,
             false if is_member => Taken::No,
             false => Taken::Never,
@@ -788,7 +810,8 @@ impl Tunnel {
             }
             None => {
                 let Some(a) = active.iter().find(|a| a.plan.id == id) else { return };
-                let mut answers = a.interface.writer();
+                let Some(interface) = &a.interface else { return };
+                let mut answers = interface.writer();
                 packets.for_each(|p| self.refuse(&a.plan, &p, &mut answers));
                 answers.write().await;
             }
