@@ -836,22 +836,38 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "if-addrs",
- "libc",
  "plymesh",
+ "plymesh-control",
  "plymesh-local",
  "plymesh-netstack",
+ "plymesh-network",
  "plymesh-relay",
+ "plymesh-system",
  "serde",
  "serde_json",
  "socket2",
  "tokio",
  "toml",
  "tracing",
- "tracing-subscriber",
  "tun-rs",
- "windows-service",
  "windows-sys 0.61.2",
  "winreg",
+]
+
+[[package]]
+name = "plymesh-control"
+version = "0.0.0"
+dependencies = [
+ "if-addrs",
+ "plymesh",
+ "plymesh-local",
+ "plymesh-network",
+ "plymesh-system",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -888,6 +904,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "plymesh-network"
+version = "0.0.0"
+dependencies = [
+ "plymesh-proto",
+ "tokio",
+]
+
+[[package]]
 name = "plymesh-proto"
 version = "0.0.0"
 dependencies = [
@@ -915,6 +939,23 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "plymesh-system"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "libc",
+ "plymesh-local",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows-service",
+ "windows-sys 0.61.2",
+ "winreg",
 ]
 
 [[package]]

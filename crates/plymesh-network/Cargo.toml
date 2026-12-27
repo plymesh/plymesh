@@ -1,0 +1,17 @@
+[package]
+name = "plymesh-network"
+description = "Virtual networks of Plymesh nodes: members, their names and addresses"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+plymesh-proto.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

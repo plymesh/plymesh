@@ -45,18 +45,24 @@ jobs:
           test "$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1/)" = 404
           docker cp "$(docker compose -f deploy/compose.yaml ps -q relay)":/usr/local/bin/plymesh-relay .
           docker compose -f deploy/compose.yaml down
-      - name: Client in a container
+      - name: Client and control in containers
         run: |
-          docker compose -f deploy/client.compose.yaml up --build --detach
+          for name in client control; do
+            docker compose -f deploy/$name.compose.yaml up --build --detach
+          done
           sleep 3
           client() { docker compose -f deploy/client.compose.yaml exec -T client plymesh-client "$@"; }
-          client network create test --computer nas
+          control() { docker compose -f deploy/control.compose.yaml exec -T control plymesh-control "$@"; }
+          control network create test
+          client network join "$(control key create test)" --computer nas
           client network route advertise 192.168.1.0/24
-          client network route list
-          docker compose -f deploy/client.compose.yaml restart
-          sleep 3
-          client network list | grep nas
-          docker compose -f deploy/client.compose.yaml down -v
+          sleep 1
+          control route approve test nas 192.168.1.0/24
+          for name in client control; do docker compose -f deploy/$name.compose.yaml restart; done
+          sleep 5
+          client network route list | grep 192.168.1.0/24
+          control member list | grep nas
+          for name in client control; do docker compose -f deploy/$name.compose.yaml down -v; done
       - name: systemd
         run: |
           sudo install plymesh-relay /usr/local/bin/
@@ -69,7 +75,7 @@ jobs:
           sudo systemctl stop plymesh-relay
           test "$(systemctl is-failed plymesh-relay)" = inactive
 
-  # Publishes what docs/app/relay.md and client.md describe: the newest code as `main`, versions with their
+  # Publishes what docs/app describes: the newest code as `main`, versions with their
   # number and as `latest`, and each of them also with the commit.
   image:
     needs: [check, deploy]
@@ -88,20 +94,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: |
-          for name in relay client; do
+          for name in relay client control; do
             image=ghcr.io/plymesh/plymesh-$name:$TAG
             docker build -f deploy/Dockerfile --target $name --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image" .
             docker run --rm "$image" --version
           done
       - run: echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
-      - run: docker push "ghcr.io/plymesh/plymesh-relay:$TAG" && docker push "ghcr.io/plymesh/plymesh-client:$TAG"
+      - run: for name in relay client control; do docker push "ghcr.io/plymesh/plymesh-$name:$TAG"; done
 
   # Combines the images for both kinds of processors.
   publish:
     needs: image
     strategy:
       matrix:
-        name: [relay, client]
+        name: [relay, client, control]
     runs-on: ubuntu-latest
     permissions:
       packages: write

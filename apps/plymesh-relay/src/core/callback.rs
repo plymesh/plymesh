@@ -364,7 +364,7 @@ impl Core {
                 });
                 let (name, since) = (approval.group.clone(), since.unwrap_or(unix));
                 let proof = Proof::Approved { group: name, since };
-                self.register(join.client, join.request, (group, limit), proof, now)
+                self.register(join.client, join.request, (group, limit), (proof, false), now)
             }
             false => refused(join.request, Refusal::Busy),
         };

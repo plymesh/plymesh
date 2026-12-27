@@ -1,4 +1,4 @@
-//! Messages for whoever looks after the client.
+//! Messages for whoever looks after a program.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
@@ -70,12 +70,12 @@ mod tests {
 
     #[test]
     fn files_do_not_grow_forever() {
-        let dir = std::env::temp_dir().join(format!("plymesh-client-log-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("plymesh-log-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("client.log");
         let line = vec![b'x'; 1 << 20];
         for _ in 0..12 {
-            // As if the client started again.
+            // As if the program started again.
             LogFile::open(&path).unwrap().write_all(&line).unwrap();
         }
         let mut sizes: Vec<_> =

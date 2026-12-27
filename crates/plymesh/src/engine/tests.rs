@@ -446,6 +446,7 @@ fn options(key: Arc<SecretKey>, relays: Vec<(RelayAddr, Vec<Access>)>) -> Option
         protocols: vec![PROTOCOL.to_vec()],
         filter: Arc::new(|_, _| true),
         relays,
+        guests: false,
         proxy: None,
         relay_only: false,
         settings: Settings::default(),
@@ -1471,6 +1472,12 @@ fn closing_tells_the_peers() {
     assert_eq!(w.relay.clients.len(), 2);
     // It no longer answers.
     assert_eq!(w.connect(1, w.by_relay(0)), Err(ConnectError::TimedOut));
+    w.relay_up = false;
+    w.run(60 * SECOND);
+    assert_eq!(w.connect(1, w.by_relay(0)), Err(ConnectError::RelayUnreachable));
+    // It is not to blame if there could have been another way.
+    let both = NodeAddr { direct: w.direct(0).direct, ..w.by_relay(0) };
+    assert_eq!(w.connect(1, both), Err(ConnectError::TimedOut));
 }
 
 /// Anyone can send anything to a node.

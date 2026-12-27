@@ -163,6 +163,9 @@ impl Engine {
         let mut relays = Vec::new();
         for r in addr.relays.clone() {
             if let Ok(i) = self.add_relay(r, vec![Access::Listed], false, now) {
+                if let Some(h) = self.relays.get_mut(&i) {
+                    h.relay.visit(addr.node, now);
+                }
                 self.find(i, addr.node, now);
                 relays.push(i);
             }
@@ -190,7 +193,7 @@ impl Engine {
         let mut refused = Vec::new();
         for (key, p) in &mut self.peers {
             let Some(d) = p.dial.as_ref().filter(|d| d.is_relay_only()) else { continue };
-            let refusal = |i: &u64| self.relays.get(i)?.relay.refusal();
+            let refusal = |i: &u64| self.relays.get(i)?.relay.refusal_for(&key.0);
             let given = d.relays.iter().filter(|i| !d.others.contains(i));
             let mut all = given.map(refusal);
             let is_useless = |i: &u64| {
@@ -251,8 +254,13 @@ impl Engine {
     }
 
     pub(super) fn on_dial_timers(&mut self, key: &Key, now: Time) {
-        let Some(d) = self.peers.get_mut(key).and_then(|p| p.dial.as_mut()) else { return };
+        let Some(p) = self.peers.get_mut(key) else { return };
+        let Some(d) = p.dial.as_mut() else { return };
         if now >= d.deadline {
+            let is_online = |i: &u64| self.relays.get(i).is_some_and(|h| h.relay.is_online());
+            if d.is_relay_only() && !d.relays.is_empty() && !d.relays.iter().any(is_online) {
+                p.error = Some(ConnectError::RelayUnreachable);
+            }
             return self.end_dial(key, now);
         }
         if let Some((id, until)) = d.chosen {

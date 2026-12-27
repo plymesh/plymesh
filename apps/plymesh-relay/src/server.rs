@@ -166,7 +166,7 @@ impl Server {
         if !settings.public
             && settings.nodes.is_empty()
             && settings.tokens.is_empty()
-            && settings.networks.is_empty()
+            && settings.issuers.is_empty()
             && settings.callback.is_none()
         {
             warn!("the configuration allows no node to use this relay");
@@ -535,7 +535,7 @@ impl Server {
         }
         for list in self.core.take_revocation_lists() {
             if let Err(error) = self.state.save(&list) {
-                error!(network = %list.network, %error, "could not save the revocation list");
+                error!(issuer = %list.issuer, %error, "could not save the revocation list");
             }
         }
     }

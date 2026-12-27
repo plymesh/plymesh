@@ -1,0 +1,38 @@
+[Unit]
+Description=Plymesh control
+Wants=network-online.target
+After=network-online.target
+# Never gives up, because nobody may be there to start it again.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart={program} service run{users}
+User=plymesh-control
+StateDirectory=plymesh-control
+StateDirectoryMode=0700
+RuntimeDirectory=plymesh-control
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

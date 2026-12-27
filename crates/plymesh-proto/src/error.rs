@@ -31,8 +31,8 @@ pub enum Error {
     Expired,
     /// The path was not opened on this session.
     UnknownPath,
-    /// A certificate or revocation list is not acceptable.
-    Certificate(crate::membership::Invalid),
+    /// A permit, certificate or revocation list is not acceptable.
+    Certificate(crate::issuer::Invalid),
     /// The cryptographic library failed.
     Crypto,
 }
@@ -55,7 +55,7 @@ impl std::fmt::Display for Error {
             Error::Closed => f.write_str("already closed"),
             Error::Expired => f.write_str("session lifetime exceeded"),
             Error::UnknownPath => f.write_str("unknown path"),
-            Error::Certificate(e) => write!(f, "certificate not acceptable: {e:?}"),
+            Error::Certificate(e) => write!(f, "not acceptable: {e:?}"),
             Error::Crypto => f.write_str("cryptographic operation failed"),
         }
     }

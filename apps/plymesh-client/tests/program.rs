@@ -7,6 +7,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant};
 
+mod common;
+
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Is killed at the end.
@@ -40,15 +42,15 @@ impl Running {
         Self { input: child.stdin.take().unwrap(), child, lines }
     }
 
-    fn wait_for(&self, text: &str) {
+    fn wait_for(&self, text: &str) -> String {
         let deadline = Instant::now() + PATIENCE;
         let mut seen = Vec::new();
         while let Ok(line) = self.lines.recv_timeout(deadline - Instant::now()) {
             let is_there = line.contains(text);
-            seen.push(line);
             if is_there {
-                return;
+                return line;
             }
+            seen.push(line);
         }
         panic!("no {text:?} in {seen:#?}");
     }
@@ -164,37 +166,37 @@ fn the_example_works() {
 }
 
 #[test]
-fn networks_can_be_managed() {
+fn networks_can_be_joined() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let control = runtime.block_on(common::Control::new(""));
+    let code = runtime.block_on(control.code());
     let (a, b) = (Computer::new("net-a"), Computer::new("net-b"));
     assert!(a.run(&["network", "list"]).unwrap().contains("in no network"));
     for bad in [&["network"][..], &["network", "join"], &["network", "list", "--all"]] {
         assert!(a.run(bad).unwrap_err().starts_with("Usage"), "{bad:?}");
     }
-    assert!(a.run(&["network", "create", "Not A Name"]).is_err());
-    let create = ["network", "create", "home", "--range", "10.9.0.0/24", "--computer", "nas"];
-    assert!(a.run(&create).unwrap().contains("pn1"));
-    let code = a.run(&["network", "invite", "--minutes", "5"]).unwrap();
-    assert!(code.starts_with("plymesh1") && code.lines().count() == 1, "{code}");
+    let join = ["network", "join", &code, "--computer", "nas"];
+    assert_eq!(a.run(&join).unwrap(), "joined, this computer is nas.home");
     // In two parts, like a copy with a line break.
     let (first, second) = code.split_at(40);
-    let joined = b.run(&["network", "join", first, second, "--computer", "laptop"]).unwrap();
-    assert_eq!(joined, "joined, this computer is laptop.home");
+    let join = ["network", "join", first, second, "--computer", "laptop", "--name", "office"];
+    assert_eq!(b.run(&join).unwrap(), "joined, this computer is laptop.office");
     let list = b.run(&["network", "list"]).unwrap();
-    assert!(list.contains("home  10.9.0.0/24") && list.contains("10.9.0.3"), "{list}");
+    assert!(list.contains("office  10.") && list.contains("nas"), "{list}");
 
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        // Until they are connected.
-        let result = b.run(&["doctor"]);
-        if result.as_ref().is_ok_and(|text| text.contains("home: connected to 1 others")) {
-            break;
+    let wait_until = |what: &str, f: &dyn Fn() -> bool| {
+        let end = Instant::now() + PATIENCE;
+        while !f() {
+            assert!(Instant::now() < end, "not {what}");
+            sleep(Duration::from_millis(50));
         }
-        assert!(Instant::now() < deadline, "{result:?}");
-        sleep(Duration::from_millis(50));
-    }
+    };
+    let is_connected = || {
+        let text = b.run(&["doctor"]);
+        text.is_ok_and(|text| text.contains("office: connected to 1 others"))
+    };
+    wait_until("connected", &is_connected);
 
-    let file = a.dir.join("home.backup");
-    // The computer that manages the network agrees with itself.
     let route = |rest: &[&'static str]| [&["network", "route"], rest].concat();
     let lan = "192.168.77.0/24";
     for bad in [&[][..], &["list", "x"], &["use"], &["advertise", lan, "home", "x"], &["x", lan]] {
@@ -202,25 +204,18 @@ fn networks_can_be_managed() {
     }
     assert!(b.run(&route(&["list"])).unwrap().contains("there are none"));
     a.run(&route(&["advertise", lan])).unwrap();
-    let end = Instant::now() + PATIENCE;
-    while !b.run(&route(&["list"])).unwrap().contains("behind nas, see") {
-        assert!(Instant::now() < end);
-        sleep(Duration::from_millis(100));
-    }
+    runtime.block_on(control.sees_request("nas"));
+    runtime.block_on(control.approve_subnet("nas", lan, false)).unwrap();
+    let is_offered = || b.run(&route(&["list"])).unwrap().contains("behind nas, see");
+    wait_until("offered", &is_offered);
     let error = b.run(&route(&["use", lan, "--through", "nas"])).unwrap_err();
     assert!(error.contains("needs a virtual interface"), "{error}");
-    assert!(b.run(&route(&["approve", "nas", lan, "--stop"])).is_err());
     a.run(&route(&["advertise", lan, "--stop"])).unwrap();
     assert!(a.run(&route(&["list"])).unwrap().contains("there are none"));
 
-    let backup = ["network", "backup", file.to_str().unwrap()];
-    a.run(&backup).unwrap();
-    // It is not replaced.
-    assert!(a.run(&backup).is_err() && b.run(&["network", "backup", "x"]).is_err());
-    let restored = b.run(&["network", "restore", file.to_str().unwrap()]).unwrap();
-    assert_eq!(restored, "this computer manages home now");
-    b.run(&["network", "remove", "nas"]).unwrap();
-    assert_eq!(b.run(&["network", "leave", "--destroy"]).unwrap(), "left home");
+    assert_eq!(b.run(&["network", "leave"]).unwrap(), "left office");
+    assert!(b.run(&["network", "list"]).unwrap().contains("in no network"));
+    runtime.block_on(control.sees("alone", |n| n.members.len() == 1));
 }
 
 #[test]
@@ -263,4 +258,46 @@ fn commands_do_what_they_say() {
 
     a.run(&["peer", "remove", "bob"]).unwrap();
     assert!(a.run(&["status"]).unwrap().contains("none, see"));
+}
+
+/// Neither computer has a client that runs.
+#[test]
+fn codes_are_enough() {
+    let dir =
+        |name: &str| std::env::temp_dir().join(format!("plymesh-pt-{}-{name}", std::process::id()));
+    let (a, b) = (dir("code-a"), dir("code-b"));
+    std::fs::create_dir_all(&b).unwrap();
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = service.local_addr().unwrap().port();
+    spawn(move || service.accept().unwrap().0.write_all(b"welcome\n").unwrap());
+    let web = format!("web={port}");
+    for bad in [&["share", "--code"][..], &["share", "--once", &web], &["receive", "--once"]] {
+        let out = client(&a, bad).output().unwrap();
+        assert!(String::from_utf8(out.stderr).unwrap().starts_with("Usage"), "{bad:?}");
+    }
+    let sharing = Running::new(&mut client(&a, &["share", "--code", &web]));
+    let code = sharing.wait_for("plymesh1");
+    let forwarding = Running::new(&mut client(&b, &["forward", "0", &code, "web"]));
+    let line = forwarding.wait_for("listening on ");
+    let connection = std::net::TcpStream::connect(&line["listening on ".len()..]).unwrap();
+    let mut answer = String::new();
+    BufReader::new(connection).read_line(&mut answer).unwrap();
+    assert_eq!(answer, "welcome\n");
+
+    let file = b.join("letter.txt");
+    std::fs::write(&file, "dear bob").unwrap();
+    let inbox = b.join("inbox");
+    let receive = ["receive", inbox.to_str().unwrap(), "--code", "--once"];
+    let receiving = Running::new(&mut client(&a, &receive));
+    let code = receiving.wait_for("plymesh1");
+    let send = |code: &str| client(&b, &["send", code, file.to_str().unwrap()]).output().unwrap();
+    let sent = send(&code);
+    assert!(sent.status.success(), "{sent:?}");
+    receiving.wait_for("letter.txt (8 bytes)");
+    // The next command is another computer, as far as anybody can tell.
+    let error = String::from_utf8(send(&code).stderr).unwrap();
+    assert!(error.contains("used it already") && !error.contains(&code), "{error}");
+    std::fs::remove_dir_all(&b).unwrap();
+    // Nothing is left of the clients.
+    assert!(!a.exists());
 }

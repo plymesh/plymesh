@@ -10,7 +10,7 @@
 //! connected here. Those of a [`mesh`](super::mesh) belong together and also pass on packets
 //! for each other.
 //!
-//! The newest revocation lists of the networks that two relays share are kept the same.
+//! The newest revocation lists of the groups that two relays share are kept the same.
 
 mod dial;
 
@@ -21,7 +21,7 @@ use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{Assembler, close};
 use plymesh_proto::handshake::{Config, Established};
 use plymesh_proto::identity::NodeId;
-use plymesh_proto::membership::{NetworkId, RevocationList};
+use plymesh_proto::issuer::{IssuerId, RevocationList};
 use plymesh_proto::peering::Message;
 use plymesh_proto::session::{Event, destination};
 use plymesh_proto::{Forwarded, RelayTag, Relayed, Time};
@@ -553,7 +553,7 @@ impl Core {
                 if !s.refused {
                     let peer = &p.settings.name;
                     match is_in_mesh {
-                        // Not every relay of a mesh has to have every network.
+                        // Not every relay of a mesh has to have every group.
                         true => debug!(%peer, %group, "the other relay does not have this group"),
                         false => {
                             warn!(%peer, %group, "the other relay is not configured to share this group");
@@ -563,8 +563,8 @@ impl Core {
                 (s.theirs, s.refused, s.due) = (None, true, now + ASK_ANYWAY);
                 return;
             }
-            Message::List { network, sequence, index, count, data } => {
-                match self.on_peer_list(tag, network, sequence, (index, count, data), now) {
+            Message::List { issuer, sequence, index, count, data } => {
+                match self.on_peer_list(tag, issuer, sequence, (index, count, data), now) {
                     Some(answer) => answer,
                     None => return,
                 }
@@ -591,12 +591,12 @@ impl Core {
     fn on_peer_list(
         &mut self,
         tag: RelayTag,
-        network: NetworkId,
+        issuer: IssuerId,
         sequence: u64,
         (index, count, data): (u8, u8, Vec<u8>),
         now: Time,
     ) -> Option<Message> {
-        let group = Group::Network(network);
+        let group = Group::Issuer(issuer);
         let ours = self.sequence(&group);
         let s = self.peers.get_mut(&tag)?.shares.iter_mut().find(|s| s.group == group)?;
         if ours >= sequence {
@@ -608,9 +608,9 @@ impl Core {
         let Some((_, assembler)) = &mut s.list else { return None };
         let signed = assembler.add(index, count, data).ok()??;
         s.list = None;
-        // It is signed by the network, so it does not matter where it comes from.
-        let list = RevocationList::verify(&signed, &network).ok()?;
-        self.apply_list(network, list, signed, now);
+        // It is signed by the issuer, so it does not matter where it comes from.
+        let list = RevocationList::verify(&signed, &issuer).ok()?;
+        self.apply_list(issuer, list, signed, now);
         Some(Message::Shares { group, sequence: self.sequence(&group) })
     }
 
@@ -640,7 +640,7 @@ impl Core {
     fn deliver(&mut self, hop: RelayTag, f: &Forwarded<'_>, now: Time) -> bool {
         let source = f.inner.source.relay();
         let Some((target, to)) = self.find(&f.inner.destination) else { return false };
-        let found = self.registrations.get(&target).filter(|r| !r.is_invited());
+        let found = self.registrations.get(&target).filter(|r| r.host().is_none());
         let Some(group) = found.map(|r| r.group) else { return false };
         let may_send = |p: &Peer| p.shares(&group);
         let is_valid = f.route.is_empty()
@@ -680,7 +680,7 @@ impl Core {
             let groups = &self.groups;
             let newest = |group: &Group| {
                 let g = groups.get(group).and_then(|g| Some((g.revoked.as_ref()?, &g.signed)));
-                let (Some((list, signed)), Group::Network(id)) = (g, group) else {
+                let (Some((list, signed)), Group::Issuer(id)) = (g, group) else {
                     return (0, Vec::new());
                 };
                 let parts = Message::list(*id, list.sequence, signed);

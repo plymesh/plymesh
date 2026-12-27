@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,6 +13,8 @@ use plymesh_local::{
     Action, Answer, Code, Event, Hello, Kind, Refused, Stream, Welcome, read_datagram, read_line,
     write_datagram, write_line,
 };
+use plymesh_system::commands::{Challenge, read_line_with};
+use plymesh_system::files::{is_same, new_secret};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{
@@ -22,11 +25,11 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
+use crate::codes::{Codes, OpenCode, Visit};
 use crate::networks::Networks;
-use crate::own::{Challenge, read_line_with};
 use crate::peers::{Channel, InUse, Incoming, Link, Peers, send_datagram};
-use crate::state::{State, is_same, new_secret};
-use crate::{admin, lock, wire};
+use crate::state::State;
+use crate::{PROGRAM, admin, lock, wire};
 
 /// Applications with this prefix are commands of the client.
 pub const OWN_PREFIX: &str = "plymesh/";
@@ -68,6 +71,7 @@ pub struct Sessions {
     pub state: Arc<State>,
     pub peers: Arc<Peers>,
     pub networks: Arc<Networks>,
+    codes: Arc<Codes>,
     node: NodeId,
     /// What applications must know to be let in.
     secret: String,
@@ -95,8 +99,25 @@ struct Session {
     app: String,
     /// Who can reach it if it is a command of the client. Otherwise, [`State`] knows.
     nodes: Option<HashSet<NodeId>>,
+    /// With which others can reach it, too.
+    code: Option<OpenCode>,
+    /// The code of another computer that it uses.
+    visit: Option<(String, Arc<Visit>)>,
     out: mpsc::Sender<Vec<u8>>,
     end: Arc<Notify>,
+}
+
+/// What an application may do, see [`Session`].
+#[derive(Default)]
+struct Admitted {
+    nodes: Option<HashSet<NodeId>>,
+    code: Option<OpenCode>,
+    visit: Option<(String, Arc<Visit>)>,
+    /// If the user had to approve it.
+    token: Option<String>,
+    /// The text of `code`, and what the user should know.
+    text: Option<String>,
+    notes: Vec<String>,
 }
 
 /// A stream that an application has, or is about to take.
@@ -148,6 +169,16 @@ fn refuse<T>(code: Code, text: impl Into<String>) -> Outcome<T> {
     Err(Refused { code, reset: None, text: text.into() })
 }
 
+/// Something about a code did not work.
+fn fail<T>(e: &io::Error) -> Outcome<T> {
+    let code = match e.kind() {
+        io::ErrorKind::InvalidInput => Code::Invalid,
+        io::ErrorKind::PermissionDenied => Code::Denied,
+        _ => Code::Offline,
+    };
+    refuse(code, e.to_string())
+}
+
 fn answer(id: Option<u64>, outcome: Outcome) -> Answer {
     match outcome {
         Ok(a) => Answer { id, ok: true, ..a },
@@ -174,13 +205,14 @@ impl Sessions {
         state: Arc<State>,
         peers: Arc<Peers>,
         networks: Arc<Networks>,
+        codes: Arc<Codes>,
         node: NodeId,
         secret: String,
         own: String,
     ) -> Self {
         let (next, registry) = (AtomicU64::new(0), Mutex::default());
         let (early, long) = (Mutex::default(), Semaphore::new(MAX_LONG));
-        Self { state, peers, networks, node, secret, own, next, registry, early, long }
+        Self { state, peers, networks, codes, node, secret, own, next, registry, early, long }
     }
 
     /// The first line of a connection. Those that wait for too long make room for others.
@@ -209,16 +241,34 @@ impl Sessions {
         let mut reader = BufReader::with_capacity(BUFFER, reader);
         let Some(mut line) = self.first_line(&mut reader).await else { return };
         if let Ok(challenge) = serde_json::from_slice::<Challenge>(&line) {
-            if write_line(&mut writer, &challenge.answer(&self.own)).await.is_err() {
+            if write_line(&mut writer, &challenge.answer(PROGRAM, &self.own)).await.is_err() {
                 return;
             }
             let Some(next) = self.first_line(&mut reader).await else { return };
             line = next;
         }
         if let Some(request) = admin::Request::parse(&line) {
-            let reply = match is_same(&request.own, &self.own) {
-                true => admin::run(&self, request.command).await,
-                false => admin::Reply::error("this is not permitted"),
+            if !is_same(&request.own, &self.own) {
+                let reply = admin::Reply::error("this is not permitted");
+                let _ = write_line(&mut writer, &reply).await;
+                return;
+            }
+            // It may take very long, until somebody ends the command.
+            let can_wait = matches!(request.command, admin::Command::Join { .. });
+            let (progress, mut news) = mpsc::unbounded_channel();
+            let mut work = pin!(admin::run(&self, request.command, &progress));
+            let reply = loop {
+                tokio::select! {
+                    biased;
+                    Some(text) = news.recv() => {
+                        let reply = admin::Reply::progress(text);
+                        if write_line(&mut writer, &reply).await.is_err() && can_wait {
+                            return;
+                        }
+                    }
+                    reply = &mut work => break reply,
+                    () = ended(&mut reader), if can_wait => return,
+                }
             };
             let _ = write_line(&mut writer, &reply).await;
             return;
@@ -257,7 +307,7 @@ impl Sessions {
         mut writer: Writer,
     ) {
         let app = hello.app.clone();
-        let (nodes, token) = match self.admit(hello, &mut reader, &mut writer).await {
+        let admitted = match self.admit(hello, &mut reader, &mut writer).await {
             Ok(Some(x)) => x,
             // It is gone.
             Ok(None) => return,
@@ -269,12 +319,15 @@ impl Sessions {
         let welcome = Welcome {
             version: format::VERSION,
             node: self.node.to_string(),
-            token,
+            token: admitted.token,
             max_datagram: MAX_DATAGRAM - CHANNEL_NUMBER,
+            code: admitted.text,
+            notes: admitted.notes,
         };
         let (out, lines) = mpsc::channel(MAX_LINES);
         let end = Arc::new(Notify::new());
-        let session = Session { app: app.clone(), nodes, out, end: end.clone() };
+        let Admitted { nodes, code, visit, .. } = admitted;
+        let session = Session { app: app.clone(), nodes, code, visit, out, end: end.clone() };
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         let is_full = {
             let mut registry = lock(&self.registry);
@@ -298,22 +351,23 @@ impl Sessions {
             () = end.notified() => {}
         }
         let mut registry = lock(&self.registry);
-        registry.sessions.remove(&number);
+        let ended = registry.sessions.remove(&number);
         registry.names.retain(|_, (s, _)| *s != number);
         // Those that it has continue, because it may just have written its last bytes.
         registry.streams.retain(|_, s| s.session != number || s.open.is_none());
+        drop(registry);
+        // With its code.
+        drop(ended);
         info!(app, "an application has stopped");
     }
 
-    /// Whether the application may talk to the client. Returns who can reach it if it is a
-    /// command of the client, and a new token if the user had to approve it.
-    #[allow(clippy::type_complexity)]
+    /// Whether the application may talk to the client. Returns nothing if it is gone.
     async fn admit(
         self: &Arc<Self>,
         hello: Hello,
         reader: &mut Reader,
         writer: &mut Writer,
-    ) -> Outcome<Option<(Option<HashSet<NodeId>>, Option<String>)>> {
+    ) -> Outcome<Option<Admitted>> {
         if !is_same(&hello.secret, &self.secret) {
             return refuse(Code::Denied, "the secret is wrong");
         }
@@ -326,13 +380,25 @@ impl Sessions {
             }
             let find = |n: &String| self.find(n);
             let nodes = hello.nodes.iter().map(find).collect::<Outcome<_>>()?;
-            return Ok(Some((Some(nodes), None)));
+            let mut admitted = Admitted { nodes: Some(nodes), ..Admitted::default() };
+            if let Some(text) = hello.code {
+                let visit = self.codes.visit(&text).or_else(|e| fail(&e))?;
+                // Tell the user about mistakes now.
+                visit.reach().await.or_else(|e| fail(&e))?;
+                admitted.visit = Some((text, Arc::new(visit)));
+            }
+            if let Some(offer) = hello.offer {
+                let opened = self.codes.open(offer.once).await;
+                let (code, text, notes) = opened.or_else(|e| fail(&e))?;
+                (admitted.code, admitted.text, admitted.notes) = (Some(code), Some(text), notes);
+            }
+            return Ok(Some(admitted));
         }
         if hello.app.starts_with(OWN_PREFIX) {
             return refuse(Code::Denied, "this name is reserved");
         }
         if hello.token.is_some_and(|token| self.state.is_approved(&hello.app, &token)) {
-            return Ok(Some((None, None)));
+            return Ok(Some(Admitted::default()));
         }
         let (sender, approved) = oneshot::channel();
         {
@@ -354,7 +420,7 @@ impl Sessions {
         if token.is_none() {
             lock(&self.registry).approvals.remove(&hello.app);
         }
-        Ok(token.map(|token| (None, Some(token))))
+        Ok(token.map(|token| Admitted { token: Some(token), ..Admitted::default() }))
     }
 
     /// Finds a node by its name or ID. Those that the user has added are the first.
@@ -488,9 +554,23 @@ impl Sessions {
         if !is_name(&name) {
             return refuse(Code::Invalid, "this cannot be a name");
         }
-        let node = self.find(node)?;
-        let Some(link) = self.peers.reach(&node, REACH).await else {
-            return refuse(Code::Offline, "the node cannot be reached");
+        let visit = {
+            let registry = lock(&self.registry);
+            let visit = registry.sessions.get(&session).and_then(|s| s.visit.as_ref());
+            visit.filter(|(text, _)| text == node).map(|(_, visit)| visit.clone())
+        };
+        let (node, link) = match visit {
+            Some(visit) => {
+                let link = visit.reach().await.or_else(|e| fail(&e))?;
+                (link.connection.peer(), link)
+            }
+            None => {
+                let node = self.find(node)?;
+                let Some(link) = self.peers.reach(&node, REACH).await else {
+                    return refuse(Code::Offline, "the node cannot be reached");
+                };
+                (node, link)
+            }
         };
         let channel = (kind == Kind::Datagrams).then(|| link.channel());
         let number = channel.as_ref().map(|c| c.number);
@@ -543,9 +623,11 @@ impl Sessions {
         let key = (header.app.clone(), header.name.clone());
         let registry = lock(&self.registry);
         let found = registry.names.get(&key).copied();
-        let nodes = found.and_then(|(s, _)| registry.sessions.get(&s)?.nodes.as_ref());
-        let is_allowed = match nodes {
-            Some(nodes) => nodes.contains(node),
+        let session = found.and_then(|(s, _)| registry.sessions.get(&s));
+        let is_allowed = match session.and_then(|s| Some((s.nodes.as_ref()?, &s.code))) {
+            Some((nodes, code)) => {
+                nodes.contains(node) || code.as_ref().is_some_and(|c| c.admits(node))
+            }
             None => self.state.is_allowed(&header.app, node),
         };
         if !is_allowed {

@@ -1,20 +1,19 @@
 //! What the client remembers: its key, the nodes that the user has added, and which
 //! applications the user has approved.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
-use aws_lc_rs::digest::{SHA256, digest};
-use aws_lc_rs::rand::fill;
 use plymesh::{NodeAddr, NodeId, SecretKey};
+use plymesh_system::files::{Lock, create_private, error, hash, new_secret, read, write, wrong};
 use serde::{Deserialize, Serialize};
+
+use crate::{PROGRAM, lock};
 
 const KEY_FILE: &str = "key";
 const STATE_FILE: &str = "state.json";
-const LOCK_FILE: &str = "lock";
 /// Most nodes that can be added.
 const MAX_PEERS: usize = 256;
 
@@ -56,72 +55,7 @@ pub struct State {
     directory: PathBuf,
     data: Mutex<Data>,
     /// No other client can use the directory.
-    lock: File,
-}
-
-fn error(path: &Path, e: &io::Error) -> io::Error {
-    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
-}
-
-pub fn wrong(text: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, text.into())
-}
-
-/// Replaces the file in one step, so that a crash leaves the old or the new one. Only the user
-/// can read it. On Windows, the directory decides about that.
-pub fn write(path: &Path, data: &[u8]) -> io::Result<()> {
-    let temporary = path.with_extension("tmp");
-    let result = (|| {
-        match fs::remove_file(&temporary) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&temporary)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    result.map_err(|e| error(path, &e))
-}
-
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-pub fn unhex(text: &str) -> Option<Vec<u8>> {
-    let digits: Vec<_> =
-        text.chars().map(|c| Some(c.to_digit(16)? as u8)).collect::<Option<_>>()?;
-    let is_even = digits.len().is_multiple_of(2);
-    is_even.then(|| digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect())
-}
-
-/// Creates a directory that other users cannot look into. An existing one stays as it is.
-pub fn create_private(directory: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(directory).map_err(|e| error(directory, &e))
-}
-
-/// Something that nobody can guess.
-pub fn new_secret() -> io::Result<String> {
-    let mut bytes = [0; 32];
-    fill(&mut bytes).map_err(|_| io::Error::other("no random numbers available"))?;
-    Ok(hex(&bytes))
-}
-
-/// Comparing hashes tells nobody how much of a secret was right.
-fn hash(secret: &str) -> String {
-    hex(digest(&SHA256, secret.as_bytes()).as_ref())
-}
-
-pub fn is_same(a: &str, b: &str) -> bool {
-    hash(a) == hash(b)
+    lock: Lock,
 }
 
 fn is_peer_name(name: &str) -> bool {
@@ -134,19 +68,10 @@ fn is_peer_name(name: &str) -> bool {
 impl State {
     pub fn open(directory: &Path) -> io::Result<Self> {
         create_private(directory)?;
-        let path = directory.join(LOCK_FILE);
-        let lock = File::create(&path).map_err(|e| error(&path, &e))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                let text = "plymesh-client is already running";
-                return Err(io::Error::new(io::ErrorKind::AddrInUse, text));
-            }
-            Err(TryLockError::Error(e)) => return Err(error(&path, &e)),
-        }
+        let lock = Lock::new(directory, PROGRAM)?;
         let path = directory.join(STATE_FILE);
-        let data = match fs::read_to_string(&path) {
-            Ok(text) => {
+        let data = match read(&path)? {
+            Some(text) => {
                 let data: Data =
                     serde_json::from_str(&text).map_err(|e| error(&path, &e.into()))?;
                 let is_good = |p: &SavedPeer| p.address.parse::<NodeAddr>().is_ok();
@@ -155,16 +80,14 @@ impl State {
                 }
                 data
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Data::default(),
-            Err(e) => return Err(error(&path, &e)),
+            None => Data::default(),
         };
         Ok(Self { directory: directory.to_owned(), data: Mutex::new(data), lock })
     }
 
     /// From now on, another client can use the directory.
     pub fn unlock(&self) {
-        // Otherwise the system does it at the end of the process.
-        let _ = self.lock.unlock();
+        self.lock.release();
     }
 
     pub fn directory(&self) -> &Path {
@@ -174,27 +97,22 @@ impl State {
     /// The key of this node, which is generated the first time.
     pub fn key(&self) -> io::Result<SecretKey> {
         let path = self.directory.join(KEY_FILE);
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                let key = SecretKey::from_secret_str(text.trim());
-                key.map_err(|e| error(&path, &wrong(e.to_string())))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let key = SecretKey::generate().map_err(io::Error::other)?;
-                write(&path, key.to_secret_string().as_bytes())?;
-                Ok(key)
-            }
-            Err(e) => Err(error(&path, &e)),
+        if let Some(text) = read(&path)? {
+            let key = SecretKey::from_secret_str(text.trim());
+            return key.map_err(|e| error(&path, &wrong(e.to_string())));
         }
+        let key = SecretKey::generate().map_err(io::Error::other)?;
+        write(&path, key.to_secret_string().as_bytes())?;
+        Ok(key)
     }
 
     fn read<T>(&self, f: impl FnOnce(&Data) -> T) -> T {
-        f(&self.data.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&lock(&self.data))
     }
 
     /// Nothing changes if it cannot be saved.
     fn change<T>(&self, f: impl FnOnce(&mut Data) -> io::Result<T>) -> io::Result<T> {
-        let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut data = lock(&self.data);
         let mut new = data.clone();
         let out = f(&mut new)?;
         write(&self.directory.join(STATE_FILE), &serde_json::to_vec_pretty(&new)?)?;
@@ -285,7 +203,7 @@ impl State {
 
     /// Whether this is the token that the application got when it was approved.
     pub fn is_approved(&self, app: &str, token: &str) -> bool {
-        let token = hash(token);
+        let token = hash(token.as_bytes());
         self.read(|d| d.apps.iter().any(|a| a.app == app && a.token == token))
     }
 
@@ -296,7 +214,7 @@ impl State {
         self.change(|d| {
             d.apps.retain(|a| a.app != app);
             let (app, nodes) = (app.to_owned(), Vec::new());
-            d.apps.push(SavedApp { app, token: hash(&token), nodes });
+            d.apps.push(SavedApp { app, token: hash(token.as_bytes()), nodes });
             d.apps.sort_by(|a, b| a.app.cmp(&b.app));
             Ok(())
         })?;
@@ -332,6 +250,8 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     struct TempDir(PathBuf);

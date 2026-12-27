@@ -15,29 +15,25 @@ if-addrs.workspace = true
 plymesh = { workspace = true, features = ["toml"] }
 plymesh-local.workspace = true
 plymesh-netstack.workspace = true
+plymesh-network.workspace = true
+plymesh-system.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
+plymesh-control = { path = "../plymesh-control" }
 plymesh-relay = { path = "../plymesh-relay" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 tun-rs.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
-
 [target.'cfg(windows)'.dependencies]
-windows-service.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
-    "Win32_System_RemoteDesktop",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 winreg.workspace = true

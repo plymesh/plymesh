@@ -774,3 +774,32 @@ fn policies_can_name_the_relay_of_the_peer() {
         }
     }
 }
+
+/// Nobody has to connect again if nodes get another relay before they lose the old one.
+#[test]
+fn connections_move_to_a_new_relay() {
+    for seed in 0..10 {
+        let mut w = World::new(2, seed);
+        let a = w.connect(0, w.by_relay(1)).unwrap();
+        let b = w.accept(1);
+        let (old, new) = (w.relay_addr(), w.second_addr());
+        for n in 0..2 {
+            w.nodes[n].set_relay(new.clone(), vec![Access::Listed], w.now).unwrap();
+        }
+        w.run(5 * SECOND);
+        for n in 0..2 {
+            assert!(w.nodes[n].remove_relay(&old.node, w.now));
+        }
+        let (mut last, mut longest) = ((w.now, 0), Duration::ZERO);
+        w.transfer((0, a), (1, b), 1 << 20, |w, received| {
+            if received != last.1 {
+                longest = longest.max(w.now - last.0);
+                last = (w.now, received);
+            }
+        });
+        assert!(longest < 2 * SECOND, "{longest:?}");
+        w.release((0, a));
+        w.release((1, b));
+        w.assert_clean();
+    }
+}

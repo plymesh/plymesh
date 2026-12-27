@@ -1,14 +1,14 @@
 #!/bin/sh
 # Starts the service. Whoever sits at the computer can control it, and a new version keeps those
 # who could do it before.
-client='/Library/Application Support/Plymesh/plymesh-client'
-if [ -e /Library/LaunchDaemons/plymesh-client.plist ]; then
-  exec "$client" service install
+program='/Library/Application Support/@TITLE@/@PROGRAM@'
+if [ -e /Library/LaunchDaemons/@PROGRAM@.plist ]; then
+  exec "$program" service install
 fi
 for user in "$(stat -f %Su /dev/console)" "${SUDO_USER:-}"; do
   case "$user" in
     '' | root | loginwindow | _mbsetupuser) ;;
-    *) exec "$client" service install --user "$user" ;;
+    *) exec "$program" service install --user "$user" ;;
   esac
 done
-exec "$client" service install
+exec "$program" service install

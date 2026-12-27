@@ -14,11 +14,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest::{Context, SHA256};
 use common::TOKEN;
-use plymesh::proto::invite::{Invitation, InviteSecret};
-use plymesh::proto::membership::{Member, NetworkKey, RevocationList};
+use plymesh::proto::issuer::{IssuerKey, Permit};
 use plymesh::{
-    Access, ConnectError, Connection, Endpoint, Line, MAX_DATAGRAM, NodeAddr, Notice, Policy,
-    Protection, Proxy, Refusal, RelayAddr, RelayState, Route, SecretKey, StreamError, Tier,
+    Access, ConnectError, Connection, Endpoint, Line, MAX_DATAGRAM, NodeAddr, Policy, Protection,
+    Proxy, Refusal, RelayAddr, RelayState, Route, SecretKey, StreamError, Tier,
 };
 use server::{Relay, TempDir, free_port};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
@@ -523,17 +522,17 @@ async fn a_mesh_connects_nodes_at_relays_that_are_not_connected() {
 /// and nodes with a token.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_shared_networks_reach_the_other_relay() {
-    let networks = [(); 2].map(|()| NetworkKey::generate().unwrap());
+    let networks = [(); 2].map(|()| IssuerKey::generate().unwrap());
     let ids = networks.each_ref().map(|n| n.id().to_string());
     let dirs = [(); 2].map(|()| TempDir::new());
-    let known = ids.each_ref().map(|id| format!("[[network]]\nid = '{id}'\n")).concat();
-    let both = format!("access = true\nnetworks = ['{}', '{}']\n{known}", ids[0], ids[1]);
+    let known = ids.each_ref().map(|id| format!("[[group]]\nissuer = '{id}'\n")).concat();
+    let both = format!("access = true\ngroups = ['{}', '{}']\n{known}", ids[0], ids[1]);
     let first = Relay::start(&dirs[0], &waiting(&dirs, &both));
-    let one = format!("networks = ['{}']\n{known}", ids[0]);
+    let one = format!("groups = ['{}']\n{known}", ids[0]);
     let second = Relay::start(&dirs[1], &connecting(&relay_addr(&first), &one));
-    let node = |relay: &Relay, network: Option<&NetworkKey>| {
+    let node = |relay: &Relay, network: Option<&IssuerKey>| {
         let key = SecretKey::generate().unwrap();
-        let access = network.map_or_else(token, |n| certificate(n, &key));
+        let access = network.map_or_else(token, |n| permit(n, &key));
         let b = Endpoint::builder().protocol(PROTOCOL).relay(relay_addr(relay), access);
         b.key(key).relay_only().start().unwrap()
     };
@@ -551,83 +550,77 @@ async fn only_shared_networks_reach_the_other_relay() {
     tokio::join!(fails(Some(&networks[1])), fails(None));
 }
 
-/// Without a certificate at first.
+/// Nodes that have no access to the relay reach one that lets them.
 #[tokio::test(flavor = "multi_thread")]
-async fn invited_nodes_get_into_a_network() {
-    let network = NetworkKey::generate().unwrap();
+async fn guests_reach_their_host() {
+    let network = IssuerKey::generate().unwrap();
     let dir = TempDir::new();
     let listen = free_port();
-    let settings = format!("[[network]]\nid = '{}'", network.id());
+    let settings = format!("[[group]]\nissuer = '{}'", network.id());
     let mut relay = Relay::start_at(&dir, listen, &settings);
     let addr = relay_addr(&relay);
-    let member = || {
-        let key = SecretKey::generate().unwrap();
-        let b =
-            Endpoint::builder().protocol(PROTOCOL).relay(addr.clone(), certificate(&network, &key));
-        b.key(key).relay_only().start().unwrap()
-    };
-    let (admin, other) = (member(), member());
-    let pass = InviteSecret::generate().unwrap().pass();
-    let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 600;
-    let invitation = network.invite(&Invitation::new(&pass, admin.node_id(), end)).unwrap();
-    let list = network.revoke(&RevocationList::new(3, Default::default())).unwrap();
-    let notices = vec![Notice::RevocationList(list), Notice::Invitation(invitation.clone())];
-    admin.set_notices(&addr.node, notices).unwrap();
-    timeout(LIMIT, admin.notices_accepted(&addr.node)).await.unwrap().unwrap();
-    // One that the relay does not accept.
-    let foreign = NetworkKey::generate().unwrap();
-    let foreign = foreign.invite(&Invitation::new(&pass, admin.node_id(), end)).unwrap();
-    other.set_notices(&addr.node, vec![Notice::Invitation(foreign)]).unwrap();
-    let answer = timeout(LIMIT, other.notices_accepted(&addr.node)).await.unwrap();
+    let builder = || Endpoint::builder().protocol(PROTOCOL).relay_only();
+    let host = builder().relay(addr.clone(), token()).guests().start().unwrap();
+    timeout(LIMIT, host.guests_allowed(&addr.node)).await.unwrap().unwrap();
+    let to_host = NodeAddr::new(host.node_id()).with_relay(addr.clone());
+
+    // One knows nothing of the relay, and the other one belongs to another group there.
+    let stranger = builder().start().unwrap();
+    let key = SecretKey::generate().unwrap();
+    let access = permit(&network, &key);
+    let member = builder().relay(addr.clone(), access).key(key).start().unwrap();
+    let mut open = Vec::new();
+    for guest in [&stranger, &member] {
+        let there = timeout(LIMIT, guest.connect(to_host.clone(), PROTOCOL)).await;
+        let there = there.unwrap().unwrap();
+        let back = host.accept().await.unwrap();
+        transfer(&there, &back, 100_000).await;
+        open.push((there, back));
+    }
+    // It does not work the other way, and the relay does not take the member for a host.
+    let to_member = NodeAddr::new(member.node_id()).with_relay(addr.clone());
+    let hidden = stranger.connect(to_member, PROTOCOL).await;
+    assert_eq!(hidden.err(), Some(ConnectError::RelayRefused(Refusal::NotAllowed)));
+    member.allow_guests(true);
+    let answer = timeout(LIMIT, member.guests_allowed(&addr.node)).await.unwrap();
     assert_eq!(answer, Err(Refusal::NotAllowed));
 
-    // The relay forgets the invitation, but is told again.
+    // Connections survive if the relay forgets everything.
     relay.stop();
     let relay = Relay::start_at(&dir, listen, &settings);
+    for (there, back) in &open {
+        timeout(LIMIT, transfer(there, back, 100_000)).await.unwrap();
+        assert_eq!(there.route(), Route::Relay(relay.id));
+    }
 
-    let key = SecretKey::generate().unwrap();
-    let access = certificate(&network, &key);
-    let new = Endpoint::builder().protocol(PROTOCOL).key(key).relay_only().start().unwrap();
-    let to = |node: &Endpoint| NodeAddr::new(node.node_id());
-    assert_eq!(new.connect(to(&admin), PROTOCOL).await.err(), Some(ConnectError::NoAddress));
-    new.set_relay(addr.clone(), vec![Access::Invited(pass)]).unwrap();
-    let connect = async {
+    // Not everyone is welcome any more.
+    host.allow_guests(false);
+    let late = builder().start().unwrap();
+    let hidden = timeout(LIMIT, async {
         loop {
-            match new.connect(to(&admin), PROTOCOL).await {
-                Ok(c) => return c,
-                // The other node has not noticed yet that the relay has restarted.
-                Err(_) => sleep(Duration::from_millis(100)).await,
+            match late.connect(to_host.clone(), PROTOCOL).await {
+                Err(e) => return e,
+                Ok(_) => sleep(Duration::from_millis(50)).await,
             }
         }
-    };
-    let there = timeout(LIMIT, connect).await.unwrap();
-    let back = admin.accept().await.unwrap();
-    transfer(&there, &back, 100_000).await;
-    let hidden = new.connect(to(&other), PROTOCOL);
-    assert!(timeout(Duration::from_secs(2), hidden).await.is_err());
-
-    // The connection continues, and others are reachable now.
-    new.set_relay(addr.clone(), vec![access]).unwrap();
-    let to_other = timeout(LIMIT, new.connect(to(&other), PROTOCOL)).await.unwrap().unwrap();
-    transfer(&to_other, &other.accept().await.unwrap(), 100_000).await;
-    transfer(&there, &back, 100_000).await;
-
-    assert!(new.remove_relay(&relay.id) && !new.remove_relay(&relay.id));
-    assert!(new.set_notices(&relay.id, Vec::new()).is_err());
+    });
+    assert_eq!(hidden.await.unwrap(), ConnectError::RelayRefused(Refusal::NotAllowed));
+    assert!(host.remove_relay(&relay.id) && !host.remove_relay(&relay.id));
+    assert!(host.set_revocations(&relay.id, Vec::new()).is_err());
 }
 
 /// The address of the other node names a relay that does not let this one in.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_own_relay_helps_to_reach_nodes_at_others() {
-    let networks = [(); 2].map(|()| NetworkKey::generate().unwrap());
+    let networks = [(); 2].map(|()| IssuerKey::generate().unwrap());
     let id = networks[0].id();
-    let share = format!("networks = ['{id}']\n[[network]]\nid = '{id}'\n");
+    let share = format!("groups = ['{id}']\n[[group]]\nissuer = '{id}'\n");
     let dirs = [(); 2].map(|()| TempDir::new());
     let first = Relay::start(&dirs[0], &waiting(&dirs, &share));
     let second = Relay::start(&dirs[1], &connecting(&relay_addr(&first), &share));
     let node = |relay: &Relay| {
         let key = SecretKey::generate().unwrap();
-        let access = certificate(&networks[0], &key);
+        let access = permit(&networks[0], &key);
         let b = Endpoint::builder().protocol(PROTOCOL).relay(relay_addr(relay), access);
         b.key(key).relay_only().start().unwrap()
     };
@@ -749,23 +742,23 @@ async fn strangers_are_refused() {
     assert_eq!(result.err(), Some(refused));
 }
 
-fn certificate(network: &NetworkKey, key: &SecretKey) -> Access {
+fn permit(network: &IssuerKey, key: &SecretKey) -> Access {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let member = Member::new(key.node_id(), 1, now - 60, now + 3600);
-    Access::Certificate(network.admit(&member).unwrap())
+    let permit = Permit::new(key.node_id(), 1, now - 60, now + 3600);
+    Access::Permit(network.permit(&permit).unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn members_find_each_other_but_not_other_networks() {
-    let networks = [(); 2].map(|()| NetworkKey::generate().unwrap());
-    let ids = networks.each_ref().map(|n| format!("[[network]]\nid = '{}'\n", n.id()));
+    let networks = [(); 2].map(|()| IssuerKey::generate().unwrap());
+    let ids = networks.each_ref().map(|n| format!("[[group]]\nissuer = '{}'\n", n.id()));
     let dir = TempDir::new();
     let relay = Relay::start(&dir, &ids.concat());
     let node = |member_of: &[usize]| {
         let key = SecretKey::generate().unwrap();
         let mut b = Endpoint::builder().protocol(PROTOCOL);
         for n in member_of {
-            b = b.relay(relay_addr(&relay), certificate(&networks[*n], &key));
+            b = b.relay(relay_addr(&relay), permit(&networks[*n], &key));
         }
         b.key(key).start().unwrap()
     };

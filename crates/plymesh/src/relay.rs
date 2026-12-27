@@ -28,7 +28,7 @@ use plymesh_proto::identity::{NodeId, SecretKey};
 use plymesh_proto::session::{Event, PathId, Session, destination};
 use plymesh_proto::{Error, MAX_PACKET, RelayAddress, Time};
 
-use crate::addr::{Access, Notice};
+use crate::addr::Access;
 use crate::nics::Nics;
 
 mod ways;
@@ -55,8 +55,9 @@ const LOOKUP_AGAIN: Duration = Duration::from_secs(1);
 const MAX_LOOKUP_PAUSE: Duration = Duration::from_secs(60);
 /// After the relay refused one registration, for example because it was full.
 const REGISTER_AGAIN: Duration = Duration::from_secs(30);
-/// The same with an invitation, which the relay may only know a moment later.
-const INVITED_AGAIN: Duration = Duration::from_secs(2);
+/// The same for guests. Their host may come a moment later.
+const GUEST_AGAIN: Duration = Duration::from_secs(2);
+const MAX_GUEST_PAUSE: Duration = Duration::from_secs(60);
 /// Before trying a credential again that has expired, which only helps if that was a mistake.
 const EXPIRED_AGAIN: Duration = Duration::from_secs(600);
 /// The relay may have to ask someone else before it answers.
@@ -108,8 +109,8 @@ pub enum Change {
     /// The answer to [`Relay::ask_for_port`].
     Port(SocketAddr),
     Refused,
-    /// The relay has answered all uploads.
-    Uploaded,
+    /// The relay has said whether guests may come.
+    Hosting,
     /// A node that was looked up is not there.
     Missing,
     /// This node has other addresses there, or packets from them take another way.
@@ -127,20 +128,58 @@ pub enum Change {
     },
 }
 
+/// What a registration is for.
+#[derive(Clone, PartialEq, Eq)]
+enum Reason {
+    /// Others can reach this node.
+    Own(Access),
+    /// Only to reach this one, which lets everybody do that.
+    Guest(NodeId),
+}
+
+/// Lets others reach this node that have no access to the relay.
+struct Hosting {
+    request: u32,
+    due: Option<Time>,
+    on: bool,
+    answer: Option<Result<(), Refusal>>,
+}
+
 struct Registration {
-    access: Access,
+    reason: Reason,
     request: u32,
     /// When to send the request (again).
     due: Option<Time>,
     address: Option<RelayAddress>,
     refused: Option<Refusal>,
+    /// Since when it has been refused, for guests.
+    failing: Option<Time>,
     /// How often the request was sent.
     tries: u32,
+    hosting: Option<Hosting>,
 }
 
 impl Registration {
-    fn new(access: Access) -> Self {
-        Self { access, request: 0, due: None, address: None, refused: None, tries: 0 }
+    fn new(reason: Reason) -> Self {
+        let (due, address, refused, hosting) = (None, None, None, None);
+        Self { reason, request: 0, due, address, refused, failing: None, tries: 0, hosting }
+    }
+
+    fn is_own(&self) -> bool {
+        matches!(self.reason, Reason::Own(_))
+    }
+
+    /// The relay has answered.
+    fn is_settled(&self) -> bool {
+        self.address.is_some() || self.refused.is_some()
+    }
+
+    /// Whether this is the way to look for a node.
+    fn leads_to(&self, node: &NodeId) -> bool {
+        match &self.reason {
+            Reason::Own(_) => true,
+            Reason::Guest(host) => host == node,
+        }
     }
 
     /// The relay remembers its answer to a request, so each needs its own number.
@@ -154,13 +193,11 @@ impl Registration {
     }
 }
 
-/// Something that the relay should know.
+/// A revocation list that the relay should know.
 struct Upload {
-    notice: Notice,
+    list: Vec<u8>,
     request: u32,
     due: Time,
-    /// What the relay said the last time.
-    answer: Option<Result<(), Refusal>>,
 }
 
 /// A way to the relay over UDP that is not in use, because the session uses another network
@@ -205,8 +242,6 @@ struct Online {
     knows_ways: bool,
     /// The same for credentials.
     knows_credentials: bool,
-    /// The same for invitations.
-    knows_invitations: bool,
     /// The session has moved to another way, and the relay did not confirm it yet.
     moving: bool,
     /// A TCP connection that is no longer in use. The relay closes it when everything it
@@ -297,8 +332,12 @@ pub struct Relay {
     /// Look for further public addresses, which only direct paths need.
     pub scouts: bool,
     registrations: Vec<Registration>,
-    /// Sent one after another once there is a registration with a certificate.
+    /// Sent one after another once there is a registration with a permit.
     uploads: Vec<Upload>,
+    /// Whether guests may come.
+    hosts: bool,
+    /// Nodes to visit as a guest if there is no other way.
+    visited: Vec<NodeId>,
     state: State,
     attempts: Vec<(Remote, Attempt)>,
     /// Nodes to look for, and since when.
@@ -339,8 +378,10 @@ impl Relay {
                 .with_params(&feature::encode(&[feature::LIMITS]))?,
             nics,
             scouts: true,
-            registrations: access.into_iter().map(Registration::new).collect(),
+            registrations: access.into_iter().map(|a| Registration::new(Reason::Own(a))).collect(),
             uploads: Vec::new(),
+            hosts: false,
+            visited: Vec::new(),
             state: State::Waiting { until: now },
             attempts: Vec::new(),
             wanted: Vec::new(),
@@ -401,10 +442,25 @@ impl Relay {
 
     /// Why the relay does not let this node in, if it is connected but was refused.
     pub fn refusal(&self) -> Option<Refusal> {
-        if self.registrations.iter().any(|r| r.address.is_some()) {
+        let mut own = self.registrations.iter().filter(|r| r.is_own());
+        if own.clone().any(|r| r.address.is_some()) {
             return None;
         }
-        self.registrations.iter().find_map(|r| r.refused)
+        own.find_map(|r| r.refused)
+    }
+
+    /// The same for reaching a certain node.
+    pub fn refusal_for(&self, node: &NodeId) -> Option<Refusal> {
+        let own = self.refusal();
+        if own.is_none() || !self.visited.contains(node) {
+            return own;
+        }
+        let mut guests = self.registrations.iter().filter(|r| r.reason == Reason::Guest(*node));
+        match guests.find_map(|r| r.refused)? {
+            // The node does not have guests, or is not there.
+            Refusal::NotRegistered => own,
+            reason => Some(reason),
+        }
     }
 
     /// Whether the relay wants a new credential.
@@ -414,17 +470,18 @@ impl Relay {
 
     /// Replaces the reasons why this node may use the relay. The addresses stay if possible.
     pub fn set_access(&mut self, access: Vec<Access>, now: Time) {
-        let mut old = std::mem::take(&mut self.registrations);
-        let mut take = |fits: &dyn Fn(&Registration) -> bool| {
+        let mut old: Vec<_> = self.registrations.extract_if(.., |r| r.is_own()).collect();
+        let mut take = |fits: &dyn Fn(&Access) -> bool| {
+            let fits = |r: &Registration| matches!(&r.reason, Reason::Own(a) if fits(a));
             old.iter().position(fits).map(|i| old.swap_remove(i))
         };
-        let same: Vec<_> = access.iter().map(|a| take(&|r| r.access == *a)).collect();
+        let same: Vec<_> = access.iter().map(|a| take(&|old| old == a)).collect();
         for (access, same) in access.into_iter().zip(same) {
             let kind = std::mem::discriminant(&access);
             self.registrations.push(same.unwrap_or_else(|| {
-                let mut r = take(&|r| std::mem::discriminant(&r.access) == kind)
-                    .unwrap_or_else(|| Registration::new(access.clone()));
-                (r.access, r.refused) = (access, None);
+                let mut r = take(&|old| std::mem::discriminant(old) == kind)
+                    .unwrap_or_else(|| Registration::new(Reason::Own(access.clone())));
+                (r.reason, r.refused) = (Reason::Own(access), None);
                 r.restart(&mut self.next_request, now);
                 r
             }));
@@ -440,21 +497,16 @@ impl Relay {
         }
     }
 
-    /// Replaces what the relay should know.
-    pub fn set_notices(&mut self, notices: Vec<Notice>, now: Time) {
+    /// Replaces the revocation lists that the relay should know.
+    pub fn set_revocations(&mut self, lists: Vec<Vec<u8>>, now: Time) {
         let mut old = std::mem::take(&mut self.uploads);
-        for notice in notices {
-            let known = old.iter().position(|u| u.notice == notice).map(|i| old.swap_remove(i));
+        for list in lists {
+            let known = old.iter().position(|u| u.list == list).map(|i| old.swap_remove(i));
             self.uploads.push(known.unwrap_or_else(|| {
                 self.next_request += 1;
-                Upload { notice, request: self.next_request, due: now, answer: None }
+                Upload { list, request: self.next_request, due: now }
             }));
         }
-    }
-
-    /// Whether the relay has accepted everything, once it has answered.
-    pub fn notices(&self) -> Option<Result<(), Refusal>> {
-        self.uploads.iter().try_fold(Ok(()), |all: Result<(), Refusal>, u| Some(all.and(u.answer?)))
     }
 
     /// Sends them again, because the relay may have forgotten them, or did not know this node.
@@ -462,8 +514,109 @@ impl Relay {
         for u in &mut self.uploads {
             self.next_request += 1;
             (u.request, u.due) = (self.next_request, now);
-            // What was accepted before counts, so that nobody waits for it again.
-            u.answer = u.answer.filter(Result::is_ok);
+        }
+    }
+
+    // Guests
+
+    /// Whether nodes without access to the relay may reach this one.
+    pub fn set_hosting(&mut self, on: bool, now: Time) {
+        if std::mem::replace(&mut self.hosts, on) != on {
+            for r in &mut self.registrations {
+                r.hosting = None;
+            }
+            self.update_hosting(true, now);
+        }
+    }
+
+    /// What the relay said about that, as soon as it is known.
+    pub fn hosting(&self) -> Option<Result<(), Refusal>> {
+        let own = || self.registrations.iter().filter(|r| r.is_own());
+        let answers = own().filter_map(|r| r.hosting.as_ref()?.answer);
+        if answers.clone().any(|a| a.is_ok()) {
+            return Some(Ok(()));
+        }
+        let is_settled = |r: &Registration| match &r.hosting {
+            Some(h) => h.answer.is_some(),
+            None => r.refused.is_some(),
+        };
+        let first = answers.clone().find_map(Result::err).or(self.refusal());
+        first.filter(|_| own().all(is_settled)).map(Err)
+    }
+
+    /// Tells the relay for registrations that it was not told about.
+    fn update_hosting(&mut self, has_changed: bool, now: Time) {
+        let on = self.hosts;
+        for r in &mut self.registrations {
+            let is_open = r.is_own() && r.address.is_some();
+            if is_open && r.hosting.is_none() && (on || has_changed) {
+                self.next_request += 1;
+                let request = self.next_request;
+                r.hosting = Some(Hosting { request, due: Some(now), on, answer: None });
+            }
+        }
+    }
+
+    /// The relay has answered.
+    fn on_hosting(&mut self, request: u32, answer: Result<(), Refusal>, now: Time) {
+        let mut all = self.registrations.iter_mut().filter_map(|r| r.hosting.as_mut());
+        let Some(h) = all.find(|h| h.request == request) else { return };
+        h.answer = Some(answer);
+        h.due = None;
+        if answer.is_err() && h.on {
+            // The relay repeats its answer to the same request.
+            self.next_request += 1;
+            (h.request, h.due) = (self.next_request, Some(now + REGISTER_AGAIN));
+        }
+        self.changes.push_back(Change::Hosting);
+    }
+
+    /// Looks for this node as its guest, too, if it cannot be found otherwise.
+    pub fn visit(&mut self, node: NodeId, now: Time) {
+        if !self.visited.contains(&node) {
+            self.visited.push(node);
+            self.update_visits(now);
+        }
+    }
+
+    /// Is not a guest of others any more.
+    pub fn visit_only(&mut self, is_wanted: impl Fn(&NodeId) -> bool, now: Time) {
+        self.visited.retain(&is_wanted);
+        let is_over =
+            |r: &mut Registration| matches!(&r.reason, Reason::Guest(host) if !is_wanted(host));
+        let over: Vec<_> = self.registrations.extract_if(.., is_over).collect();
+        if over.is_empty() {
+            return;
+        }
+        for address in over.into_iter().filter_map(|r| r.address) {
+            if let State::Online(o) = &mut self.state {
+                o.lookups.retain(|_, l| l.from != address);
+            }
+            self.send(&ToRelay::Leave { address }, now);
+        }
+        self.on_registrations_changed(now);
+    }
+
+    /// Becomes a guest where everything else did not lead to the node.
+    fn update_visits(&mut self, now: Time) {
+        let State::Online(o) = &self.state else { return };
+        if !self.registrations.iter().filter(|r| r.is_own()).all(Registration::is_settled) {
+            return;
+        }
+        for host in &self.visited {
+            let reason = Reason::Guest(*host);
+            let own = self.registrations.iter().filter(|r| r.is_own()).filter_map(|r| r.address);
+            let is_missing = |from: RelayAddress| {
+                o.lookups.values().any(|l| l.node == *host && l.from == from && l.is_missing)
+            };
+            if self.registrations.iter().any(|r| r.reason == reason)
+                || !own.into_iter().all(is_missing)
+            {
+                continue;
+            }
+            let mut new = Registration::new(reason);
+            new.restart(&mut self.next_request, now);
+            self.registrations.push(new);
         }
     }
 
@@ -683,8 +836,8 @@ impl Relay {
     }
 
     fn retry_at(&mut self, mut until: Time) {
-        if !self.registrations.is_empty() && self.registrations.iter().all(Registration::is_expired)
-        {
+        let mut own = self.registrations.iter().filter(|r| r.is_own()).peekable();
+        if own.peek().is_some() && own.all(Registration::is_expired) {
             until = until.saturating_add(EXPIRED_AGAIN);
         }
         let attempts = std::mem::take(&mut self.attempts).into_iter().map(|(r, _)| r);
@@ -707,7 +860,8 @@ impl Relay {
         self.unused.extend(others.filter(|r| matches!(r, Remote::Stream { .. })));
         for r in &mut self.registrations {
             r.restart(&mut self.next_request, now);
-            r.refused = None;
+            // The relay may have forgotten who hosts guests.
+            (r.refused, r.hosting) = (None, None);
         }
         self.without_udp = !remote.is_udp();
         let next_ping = if remote.is_udp() { now } else { now + self.udp_pause };
@@ -728,7 +882,6 @@ impl Relay {
             extras: Vec::new(),
             knows_ways: knows(feature::WAYS),
             knows_credentials: knows(feature::CREDENTIALS),
-            knows_invitations: knows(feature::INVITATIONS),
             moving: false,
             leaving: None,
             since: now,
@@ -766,6 +919,10 @@ impl Relay {
     /// Whether the relay has said that it cannot reach this node.
     pub fn lacks(&self, node: &NodeId) -> bool {
         let State::Online(o) = &self.state else { return false };
+        let mut own = self.registrations.iter().filter(|r| r.leads_to(node));
+        if self.visited.contains(node) && !own.any(|r| !r.is_own() && r.refused.is_some()) {
+            return false;
+        }
         let mut all = o.lookups.values().filter(|l| l.node == *node).peekable();
         all.peek().is_some() && all.all(|l| l.is_missing)
     }
@@ -785,7 +942,8 @@ impl Relay {
     fn start_lookups(&mut self, now: Time) {
         let State::Online(o) = &mut self.state else { return };
         for (node, _) in &self.wanted {
-            for address in self.registrations.iter().filter_map(|r| r.address) {
+            let ways = self.registrations.iter().filter(|r| r.leads_to(node));
+            for address in ways.filter_map(|r| r.address) {
                 if !o.lookups.values().any(|l| l.node == *node && l.from == address) {
                     self.next_request += 1;
                     let new = Lookup { node: *node, from: address, due: now, is_missing: false };
@@ -882,8 +1040,10 @@ impl Relay {
             FromRelay::Registered { request, address, observed, limit, .. } => {
                 let waiting = |r: &&mut Registration| r.request == request && r.due.is_some();
                 let Some(r) = self.registrations.iter_mut().find(waiting) else { return };
-                (r.due, r.address, r.refused) = (None, Some(address), None);
-                let is_member = matches!(r.access, Access::Certificate(_));
+                (r.due, r.address, r.refused, r.failing) = (None, Some(address), None, None);
+                // The new reason may not allow guests.
+                r.hosting.take_if(|h| h.on);
+                let is_member = matches!(r.reason, Reason::Own(Access::Permit(_)));
                 // Earlier versions do not tell.
                 let limit = limit.unwrap_or(Limit { rate: 0, is_shared: false });
                 self.changes.push_back(Change::Limited { local: address, limit });
@@ -899,6 +1059,8 @@ impl Relay {
                 o.add_extras(&self.nics, now);
                 self.on_registrations_changed(now);
                 self.start_lookups(now);
+                self.update_hosting(false, now);
+                self.update_visits(now);
                 if is_member {
                     self.restart_uploads(now);
                 }
@@ -917,15 +1079,21 @@ impl Relay {
                     let since = self.wanted.iter().find(|(n, _)| *n == node).map(|(_, at)| *at);
                     let time = now.saturating_sub(since.unwrap_or(now));
                     l.due = now + (time / 20).clamp(LOOKUP_AGAIN, MAX_LOOKUP_PAUSE);
+                    self.update_visits(now);
                 }
             }
             FromRelay::Refused { request, reason } => {
                 o.lookups.remove(&request);
-                self.on_uploaded(request, Err(reason), now);
+                self.on_uploaded(request, false, now);
+                self.on_hosting(request, Err(reason), now);
                 if let Some(r) = self.registrations.iter_mut().find(|r| r.request == request) {
-                    let pause = match r.access {
-                        Access::Invited(_) => INVITED_AGAIN,
-                        _ => REGISTER_AGAIN,
+                    let pause = match &r.reason {
+                        Reason::Own(_) => REGISTER_AGAIN,
+                        // The longer it takes, the less often.
+                        Reason::Guest(_) => {
+                            let time = now.saturating_sub(*r.failing.get_or_insert(now));
+                            (time / 20).clamp(GUEST_AGAIN, MAX_GUEST_PAUSE)
+                        }
                     };
                     r.restart(&mut self.next_request, now + pause);
                     r.refused = Some(reason);
@@ -933,13 +1101,15 @@ impl Relay {
                         r.due = None;
                     }
                     self.changes.push_back(Change::Refused);
+                    self.update_visits(now);
                 }
             }
             FromRelay::Removed { address, reason } => {
                 o.lookups.retain(|_, l| l.from != address);
                 for r in self.registrations.iter_mut().filter(|r| r.address == Some(address)) {
-                    r.restart(&mut self.next_request, now);
-                    (r.address, r.refused) = (None, Some(reason));
+                    let pause = if r.is_own() { Duration::ZERO } else { GUEST_AGAIN };
+                    r.restart(&mut self.next_request, now + pause);
+                    (r.address, r.refused, r.hosting) = (None, Some(reason), None);
                     self.changes.push_back(Change::Refused);
                 }
                 self.on_registrations_changed(now);
@@ -994,30 +1164,30 @@ impl Relay {
                     self.changes.push_back(Change::Observed);
                 }
             }
-            FromRelay::Accepted { request } => self.on_uploaded(request, Ok(()), now),
+            FromRelay::Accepted { request } => {
+                self.on_uploaded(request, true, now);
+                self.on_hosting(request, Ok(()), now);
+            }
             // These are handled elsewhere.
             FromRelay::Challenge { .. } | FromRelay::Attached { .. } => {}
         }
     }
 
-    fn on_uploaded(&mut self, request: u32, answer: Result<(), Refusal>, now: Time) {
+    fn on_uploaded(&mut self, request: u32, is_accepted: bool, now: Time) {
         let Some(u) = self.uploads.iter_mut().find(|u| u.request == request) else { return };
-        u.due = if answer.is_ok() { Time::MAX } else { now + REGISTER_AGAIN };
-        u.answer = Some(answer);
-        if answer.is_err() {
+        u.due = if is_accepted { Time::MAX } else { now + REGISTER_AGAIN };
+        if !is_accepted {
             // The relay repeats its answer to the same request.
             self.next_request += 1;
             u.request = self.next_request;
-        }
-        if self.notices().is_some() {
-            self.changes.push_back(Change::Uploaded);
         }
     }
 
     /// The one to send now. The relay only puts one together at a time.
     fn next_upload(&self) -> Option<&Upload> {
         let is_member = |r: &Registration| {
-            r.address.is_some() && r.due.is_none() && matches!(r.access, Access::Certificate(_))
+            let is_permit = matches!(r.reason, Reason::Own(Access::Permit(_)));
+            r.address.is_some() && r.due.is_none() && is_permit
         };
         let is_busy = self.registrations.iter().any(|r| r.due.is_some() && r.refused.is_none());
         let is_ready = !is_busy && self.registrations.iter().any(is_member);
@@ -1145,51 +1315,46 @@ impl Relay {
             r.due = Some(now + RESEND);
             r.tries += 1;
             let request = r.request;
-            match &r.access {
-                Access::Listed => {
+            match &r.reason {
+                Reason::Own(Access::Listed) => {
                     messages.push(ToRelay::Register { request, access: control::Access::Listed });
                 }
-                Access::Token(t) => {
+                Reason::Own(Access::Token(t)) => {
                     let access = control::Access::Token(t.clone().into_bytes());
                     messages.push(ToRelay::Register { request, access });
                 }
-                Access::Certificate(c) => {
-                    messages.extend(split(request, Document::Certificate, c).unwrap_or_default());
+                Reason::Own(Access::Permit(p)) => {
+                    messages.extend(split(request, Document::Permit, p).unwrap_or_default());
                 }
-                Access::Credential(c) if o.knows_credentials => {
+                Reason::Own(Access::Credential(c)) if o.knows_credentials => {
                     let pause = RESEND * (1 << (r.tries - 1).min(4));
                     r.due = Some(now + pause.min(MAX_CREDENTIAL_RESEND));
                     let parts = split(request, Document::Credential, c.as_bytes());
                     messages.extend(parts.unwrap_or_default());
                 }
-                Access::Invited(pass) if o.knows_invitations => {
-                    let access = control::Access::Invited(*pass);
-                    messages.push(ToRelay::Register { request, access });
-                }
-                Access::Credential(_) | Access::Invited(_) => {
+                Reason::Own(Access::Credential(_)) => {
                     (r.refused, r.due) = (Some(Refusal::NotAllowed), None);
                     self.changes.push_back(Change::Refused);
                 }
+                Reason::Guest(host) => {
+                    let access = control::Access::Guest(*host);
+                    messages.push(ToRelay::Register { request, access });
+                }
             }
         }
-        let knows_invitations = o.knows_invitations;
+        for r in &mut self.registrations {
+            if let (Some(address), Some(h)) = (r.address, &mut r.hosting)
+                && h.due.is_some_and(|at| now >= at)
+            {
+                h.due = Some(now + RESEND);
+                messages.push(ToRelay::Host { request: h.request, address, on: h.on });
+            }
+        }
         let upload = self.next_upload().filter(|u| now >= u.due).map(|u| u.request);
         if let Some(u) = self.uploads.iter_mut().find(|u| Some(u.request) == upload) {
             u.due = now + RESEND;
-            let request = u.request;
-            match &u.notice {
-                Notice::RevocationList(list) => {
-                    let parts = split(request, Document::RevocationList, list);
-                    messages.extend(parts.unwrap_or_default());
-                }
-                Notice::Invitation(i) if knows_invitations => {
-                    let parts = split(request, Document::Invitation, i);
-                    messages.extend(parts.unwrap_or_default());
-                }
-                Notice::Invitation(_) => {
-                    self.on_uploaded(request, Err(Refusal::NotAllowed), now);
-                }
-            }
+            let parts = split(u.request, Document::RevocationList, &u.list);
+            messages.extend(parts.unwrap_or_default());
         }
         let State::Online(o) = &mut self.state else { return };
         for (request, l) in &mut o.lookups {
@@ -1268,8 +1433,11 @@ impl Relay {
             }
             State::Online(o) => {
                 let registrations = self.registrations.iter().filter_map(|r| r.due);
+                let hosting = self.registrations.iter().filter(|r| r.address.is_some());
+                let hosting = hosting.filter_map(|r| r.hosting.as_ref()?.due);
                 let lookups = o.lookups.values().map(|l| l.due);
                 registrations
+                    .chain(hosting)
                     .chain(lookups)
                     .chain(self.next_upload().map(|u| u.due))
                     .chain(o.session.next_wakeup())

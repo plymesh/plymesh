@@ -6,6 +6,7 @@
 #![allow(clippy::single_range_in_vec_init)]
 
 mod addr;
+mod code;
 pub mod coding;
 mod driver;
 mod endpoint;
@@ -28,7 +29,8 @@ mod websocket;
 #[doc = include_str!("../../../docs/sdk/getting-started.md")]
 struct Guide;
 
-pub use addr::{Access, InvalidAddr, NodeAddr, Notice, RelayAddr};
+pub use addr::{Access, InvalidAddr, NodeAddr, RelayAddr};
+pub use code::Unusable;
 pub use endpoint::{Builder, Connection, DatagramError, Endpoint};
 pub use engine::{ConnectError, PathInfo, RelayState, Route};
 pub use lookup::{Lookup, LookupFuture};

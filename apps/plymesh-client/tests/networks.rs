@@ -1,172 +1,228 @@
-//! Computers that form networks, in one process but with the sockets of the system.
+//! Computers in networks that another program manages, in one process but with the sockets of the
+//! system.
 
 use std::fs;
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use plymesh::Endpoint;
-use plymesh::proto::membership::{Member, NetworkKey};
+use plymesh::proto::code::Code;
+use plymesh::{Endpoint, NodeAddr};
 use plymesh_client::admin::{Command, RouteStatus};
-use plymesh_client::forward;
 use plymesh_client::interface::Interfaces;
-use plymesh_relay::server::Server;
-use plymesh_relay::state::StateDir;
+use plymesh_control::commands as control;
+use plymesh_control::network::KeyKind;
+use plymesh_network::messages::CONTROL;
+use plymesh_network::{Member, NetworkKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
 mod common;
 
 use common::*;
 
-/// Whether a service of `to` can be used on `from`.
-async fn transfer(from: &Computer, to: &Computer, name: &str) {
-    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let service = format!("echo={}", server.local_addr().unwrap()).parse().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = server.accept().await {
-            tokio::spawn(async move {
-                let (mut r, mut w) = s.split();
-                let _ = tokio::io::copy(&mut r, &mut w).await;
-            });
-        }
-    });
-    let own = to.own();
-    let nodes = own.or_all(Vec::new()).await.unwrap();
-    let share = forward::share(&own, vec![service], nodes).await.unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let own = from.own();
-    let forward = forward::forward(&own, listener, name.into(), "echo".into());
-    let forward = forward.await.unwrap();
-    let work = async {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream.write_all(b"hello").await.unwrap();
-        let mut answer = [0; 5];
-        stream.read_exact(&mut answer).await.unwrap();
-        assert_eq!(&answer, b"hello");
-    };
-    tokio::select! {
-        () = work => {}
-        e = share => panic!("{e}"),
-        e = forward => panic!("{e}"),
-        () = sleep(PATIENCE) => panic!("nothing arrives"),
-    }
-}
+const TOKEN: &str = "secret-of-the-relay-0123456789abcdef";
+const ONCE: KeyKind = KeyKind { lifetime: None, is_once: true, needs_approval: false };
+const APPROVAL: KeyKind = KeyKind { lifetime: None, is_once: false, needs_approval: true };
 
 #[tokio::test(flavor = "multi_thread")]
 async fn computers_find_each_other_without_a_relay() {
-    let [mut a, mut b, c] = three("").await;
+    let ([_a, mut b, c], mut control) = three("").await;
     transfer(&b, &c, "c").await;
     transfer(&c, &b, "b.home").await;
     let network = b.network().await;
-    assert!(!network.is_admin && !network.is_removed && network.days_left >= 179);
+    assert!(network.control.is_some() && !network.is_removed && network.days_left >= 179);
     let is_known = |m: &plymesh_client::admin::MemberStatus| {
         m.addresses.len() == 2 && m.addresses[0].starts_with("10.")
     };
     assert!(network.members.len() == 3 && network.members.iter().all(is_known));
+    control.sees("connected", |n| n.members.iter().all(|m| m.route.is_some())).await;
+    assert!(c.ask(Command::Status).await.unwrap().peers.len() == 2, "it is not one of them");
 
-    // The others do not need the computer that manages the network.
-    a.stop().await;
+    // Members do not need the program that manages the network, also when they start again.
+    control.stop().await;
     b.stop().await;
     b.start().await;
-    tokio::join!(b.sees(&["c.home"]), c.sees(&["b.home"]));
+    tokio::join!(b.sees(&["a.home", "c.home"]), c.sees(&["a.home", "b.home"]));
     transfer(&b, &c, "c.home").await;
-    a.start().await;
-    a.sees(&["b.home", "c.home"]).await;
+    assert!(b.network().await.control_error.is_some());
+    // They come back by themselves.
+    control.start().await;
+    control.sees("connected again", |n| n.members.iter().all(|m| m.route.is_some())).await;
+    let rename = control::Command::RenameMember {
+        network: "home".into(),
+        member: "c".into(),
+        name: "nas".into(),
+    };
+    control.ask(rename).await.unwrap();
+    b.sees(&["a.home", "nas.home"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invitations_can_be_used_once() {
-    let a = Computer::new("").await;
-    a.create("home", "a").await;
-    let (b, c) = tokio::join!(Computer::new(""), Computer::new(""));
-    let code = a.invite().await;
+async fn keys_let_computers_in() {
+    let (control, a, b) = tokio::join!(Control::new(""), Computer::new(""), Computer::new(""));
+    let (code, once) = (control.code().await, control.try_code(ONCE).await.unwrap());
     // Copied with an error, or not completely.
     let last = if code.ends_with('a') { "b" } else { "a" };
     for wrong in [format!("{}{last}", &code[..code.len() - 1]), code[..50].into()] {
-        assert!(b.join(&wrong, "b").await.unwrap_err().contains("not a complete"));
+        assert!(a.join(&wrong, "a").await.unwrap_err().contains("not a complete"));
     }
-    assert!(a.join(&code, "x").await.unwrap_err().contains("from this computer"));
-    // The name is taken.
-    assert_eq!(b.join(&code, "a").await.unwrap(), "a-2.home");
-    let error = c.join(&code, "c").await.unwrap_err();
+    assert_eq!(a.join(&once, "Tao's PC").await.unwrap(), "tao-s-pc.home");
+    let error = b.join(&once, "b").await.unwrap_err();
     assert!(error.contains("used already"), "{error}");
-    assert!(c.ask(Command::Networks).await.unwrap().networks.is_empty());
-    assert_eq!(a.network().await.members.len(), 2);
-    let invalid = Command::Invite { network: None, minutes: 0 };
-    assert!(a.ask(invalid).await.is_err());
-    assert!(b.ask(Command::Invite { network: None, minutes: 5 }).await.is_err());
+    assert!(b.ask(Command::Networks).await.unwrap().networks.is_empty());
+    // The name is taken.
+    assert_eq!(b.join(&code, "tao-s-pc").await.unwrap(), "tao-s-pc-2.home");
+    // Joining again changes nothing.
+    assert_eq!(b.join(&code, "other").await.unwrap(), "tao-s-pc-2.home");
+    assert_eq!(control.status().await.members.len(), 2);
+
+    let id = control.status().await.keys.into_iter().find(|k| !k.is_once).unwrap().id;
+    let remove = control::Command::RemoveKey { network: "home".into(), id };
+    control.ask(remove).await.unwrap();
+    let c = Computer::new("").await;
+    assert!(c.join(&code, "c").await.unwrap_err().contains("has ended"));
+    // Those who have joined with it stay.
+    a.sees(&["tao-s-pc-2.home"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn computers_wait_for_an_approval() {
+    let (mut control, a, b, c) =
+        tokio::join!(Control::new(""), Computer::new(""), Computer::new(""), Computer::new(""));
+    let code = control.try_code(APPROVAL).await.unwrap();
+    let join = |x: &Computer, name: &str| {
+        let (own, code, computer) = (x.own(), code.clone(), Some(name.to_owned()));
+        let (told, mut notes) = unbounded_channel();
+        let task = tokio::spawn(async move {
+            let show = |text: &str| drop(told.send(text.to_owned()));
+            own.ask_with(Command::Join { code, computer, name: None }, show).await
+        });
+        async move {
+            let note = timeout(PATIENCE, notes.recv()).await.unwrap().unwrap();
+            assert!(note.contains("approve"), "{note}");
+            [task]
+        }
+    };
+    let ([a_joins], [b_joins], [c_joins]) =
+        tokio::join!(join(&a, "a"), join(&b, "b"), join(&c, "c"));
+    control.sees("three wait", |n| n.waiting.len() == 3).await;
+    assert!(a.ask(Command::Networks).await.unwrap().networks.is_empty());
+    control.approve("a", true).await;
+    let answer = timeout(PATIENCE, a_joins).await.unwrap().unwrap().unwrap();
+    assert_eq!(answer.text.unwrap(), "a.home");
+    control.approve("b", false).await;
+    let error = timeout(PATIENCE, b_joins).await.unwrap().unwrap().unwrap_err().to_string();
+    assert!(error.contains("not let in"), "{error}");
+    // The other one still waits after a restart. Then its user has no more patience, and tries
+    // again later.
+    control.stop().await;
+    control.start().await;
+    sleep(Duration::from_millis(500)).await;
+    assert!(!c_joins.is_finished());
+    c_joins.abort();
+    let _ = c_joins.await;
+    control.approve("c", true).await;
+    assert_eq!(c.join(&code, "c").await.unwrap(), "c.home");
+    tokio::join!(a.sees(&["c.home"]), c.sees(&["a.home"]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn removed_members_are_cut_off() {
-    let [a, mut b, mut c] = three("").await;
+    let ([a, mut b, mut c], control) = three("").await;
     b.stop().await;
-    a.remove("c").await.unwrap();
+    let notes = control.remove("c").await.unwrap().notes;
+    // The key that everybody has used is still there.
+    assert!(notes.len() == 1 && notes[0].contains("key remove"), "{notes:?}");
     let soon = Duration::from_secs(5);
     tokio::join!(a.sees_within(&[], soon), c.sees_within(&[], soon));
+    assert!(c.network().await.is_removed);
     // One that was not there hears about it later, and does not accept it any more.
     c.stop().await;
     c.start().await;
     b.start().await;
     tokio::join!(a.sees(&["b.home"]), b.sees(&["a.home"]));
-    let end = Instant::now() + PATIENCE;
-    while !c.network().await.is_removed {
-        assert!(Instant::now() < end, "it does not learn that it was removed");
-        sleep(Duration::from_millis(20)).await;
-    }
     assert!(c.online().await.is_empty() && b.online().await == ["a.home"]);
-    assert!(a.remove("c").await.is_err() && b.remove("a").await.is_err());
-    assert!(a.remove("a").await.is_err());
+    assert!(control.remove("c").await.is_err());
 
-    // With another invitation, it can come back.
-    c.join(&a.invite().await, "c").await.unwrap();
+    // With a key, it can come back.
+    c.join(&control.code().await, "c").await.unwrap();
     tokio::join!(b.sees(&["a.home", "c.home"]), c.sees(&["a.home", "b.home"]));
+}
+
+/// Members tell each other, so that it does not matter if the program stops at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn members_pass_on_what_they_know() {
+    let ([a, mut b, mut c], mut control) = three("").await;
+    b.stop().await;
+    c.stop().await;
+    control.remove("c").await.unwrap();
+    a.sees_network("without c", |n| n.members.len() == 2).await;
+    control.stop().await;
+    b.start().await;
+    c.start().await;
+    b.sees_network("without c", |n| n.members.len() == 2).await;
+    c.sees_network("removed", |n| n.is_removed).await;
+    tokio::join!(a.sees(&["b.home"]), b.sees(&["a.home"]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn members_can_leave() {
-    let [a, b, c] = three("").await;
-    let reply = b.leave(false).await.unwrap();
+    let ([a, b, c], mut control) = three("").await;
+    let reply = b.leave().await.unwrap();
     assert!(reply.notes.is_empty(), "{:?}", reply.notes);
     tokio::join!(a.sees(&["c.home"]), c.sees(&["a.home"]));
     assert!(b.ask(Command::Networks).await.unwrap().networks.is_empty());
-    assert_eq!(a.network().await.members.len(), 2);
-    assert!(a.leave(false).await.unwrap_err().contains("manages"));
-    a.leave(true).await.unwrap();
-    assert!(a.ask(Command::Networks).await.unwrap().networks.is_empty());
+    assert_eq!(control.status().await.members.len(), 2);
+    control.stop().await;
+    assert!(!a.leave().await.unwrap().notes.is_empty());
     c.sees(&[]).await;
-    assert!(!c.leave(false).await.unwrap().notes.is_empty());
+    // Nobody else needs to be asked for deleting it.
+    control.start().await;
+    let delete = |force| control::Command::DeleteNetwork { network: "home".into(), force };
+    assert!(control.ask(delete(false)).await.unwrap_err().contains("--force"));
+    control.ask(delete(true)).await.unwrap();
+    c.sees_network("alone", |n| n.control_error.as_ref().is_some_and(|e| e.contains("not in")))
+        .await;
 }
 
+/// Somebody has put back a copy of its files. Members know what has happened since then.
 #[tokio::test(flavor = "multi_thread")]
-async fn another_computer_can_take_over() {
-    let [mut a, b, c] = three("").await;
-    let backup = Command::BackupNetwork { network: None };
-    let backup = a.ask(backup).await.unwrap().text.unwrap();
-    assert!(b.ask(Command::BackupNetwork { network: None }).await.is_err());
-    a.stop().await;
-    let restore = Command::RestoreNetwork { backup, computer: None, name: None };
-    assert_eq!(b.ask(restore).await.unwrap().text.unwrap(), "home");
-    assert!(b.network().await.is_admin);
-    c.sees(&["b.home"]).await;
+async fn an_old_copy_of_the_files_is_enough() {
+    let ([a, b, c], mut control) = three("").await;
+    control.stop().await;
+    let (files, copy) = (&control.dir.0.join("networks"), TempDir::new());
+    let id = b.network().await.id;
+    let all = || fs::read_dir(files.join(&id)).unwrap().map(Result::unwrap);
+    for file in all() {
+        fs::copy(file.path(), copy.0.join(file.file_name())).unwrap();
+    }
+    control.start().await;
     let d = Computer::new("").await;
-    d.join(&b.invite().await, "d").await.unwrap();
-    d.sees(&["b.home", "c.home"]).await;
-    // The first one accepts that.
-    a.start().await;
-    a.sees(&["b.home", "c.home", "d.home"]).await;
-    assert!(!a.network().await.is_admin);
-    b.remove("a").await.unwrap();
-    d.sees(&["b.home", "c.home"]).await;
+    d.join(&control.code().await, "d").await.unwrap();
+    control.remove("c").await.unwrap();
+    d.sees(&["a.home", "b.home"]).await;
+    control.stop().await;
+    all().for_each(|f| fs::remove_file(f.path()).unwrap());
+    for file in fs::read_dir(&copy.0).unwrap().map(Result::unwrap) {
+        fs::copy(file.path(), files.join(&id).join(file.file_name())).unwrap();
+    }
+
+    control.start().await;
+    let names = |n: &control::NetworkStatus| n.members.iter().map(|m| m.name.clone()).collect();
+    let is_right = |n: &control::NetworkStatus| {
+        let names: Vec<String> = names(n);
+        names == ["a", "b", "d"] && n.members.iter().all(|m| m.route.is_some())
+    };
+    control.sees("up to date", is_right).await;
+    assert!(c.network().await.is_removed);
+    // It continues from there.
+    control.remove("d").await.unwrap();
+    tokio::join!(a.sees(&["b.home"]), b.sees(&["a.home"]), d.sees(&[]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_that_the_user_has_added_stay() {
-    let [a, b, _c] = three("").await;
+    let ([a, b, _c], control) = three("").await;
     let address = |x: &Computer| x.address().to_string();
     let (to_a, to_b) = (address(&a), address(&b));
     a.ask(Command::AddPeer { name: "bob".into(), address: to_b }).await.unwrap();
@@ -174,18 +230,39 @@ async fn nodes_that_the_user_has_added_stay() {
     tokio::join!(a.sees(&["bob", "c.home"]), b.sees(&["alice", "c.home"]));
     // The name in the network can still be used.
     transfer(&a, &b, "b.home").await;
-    a.remove("b").await.unwrap();
+    control.remove("b").await.unwrap();
     tokio::join!(a.sees(&["bob", "c.home"]), b.sees(&["alice"]));
     a.ask(Command::RemovePeer { name: "bob".into() }).await.unwrap();
     a.sees(&["c.home"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_program_can_manage_several_networks() {
+    let (control, a, b) = tokio::join!(Control::new(""), Computer::new(""), Computer::new(""));
+    control.create("work").await;
+    let home = control.code().await;
+    let kind = KeyKind::default();
+    let work = control::Command::CreateKey { network: "work".into(), kind };
+    let work = control.ask(work).await.unwrap().text.unwrap();
+    for (computer, name) in [(&a, "a"), (&b, "b")] {
+        assert_eq!(computer.join(&home, name).await.unwrap(), format!("{name}.home"));
+        assert_eq!(computer.join(&work, name).await.unwrap(), format!("{name}.work"));
+    }
+    a.sees(&["b.home"]).await;
+    control.remove("b").await.unwrap();
+    // It is still in the other one.
+    a.sees(&["b.work"]).await;
+    let networks = b.ask(Command::Networks).await.unwrap().networks;
+    assert!(networks[0].is_removed && !networks[1].is_removed);
+    assert!(networks[1].control.is_some(), "{networks:?}");
 }
 
 /// Whoever does not show that it is a member gets nowhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn strangers_are_sent_away() {
     const PROTOCOL: &[u8] = b"plymesh-client/1";
-    let (a, alone) = tokio::join!(Computer::new(""), Computer::new(""));
-    a.create("home", "a").await;
+    let (a, alone, control) = tokio::join!(Computer::new(""), Computer::new(""), Control::new(""));
+    a.join(&control.code().await, "a").await.unwrap();
     let stranger = || Endpoint::builder().protocol(PROTOCOL).start().unwrap();
     let address = |x: &Computer| x.address();
     // Without a network, there is not even an answer.
@@ -195,7 +272,7 @@ async fn strangers_are_sent_away() {
 
     // A certificate of another network, for this one.
     let key = NetworkKey::generate().unwrap();
-    let certificate = key.admit(&Member::new(end.node_id(), 1, 0, u64::MAX / 2)).unwrap();
+    let certificate = Member::new(end.node_id(), 1, 0, u64::MAX / 2).sign(&key).unwrap();
     let network = a.network().await.id;
     let param = |key: u16, value: &str| {
         [&key.to_be_bytes(), &(value.len() as u16).to_be_bytes(), value.as_bytes()].concat()
@@ -220,18 +297,20 @@ async fn strangers_are_sent_away() {
     assert!(a.online().await.is_empty());
 }
 
-/// Those who only hold connections open do not keep out somebody with an invitation.
+/// Those who only hold connections open do not keep out somebody with a key, or a member.
 #[tokio::test(flavor = "multi_thread")]
 async fn strangers_make_room() {
-    let (a, b) = tokio::join!(Computer::new(""), Computer::new(""));
-    a.create("home", "a").await;
-    let code = a.invite().await;
+    let (control, mut a, b) = tokio::join!(Control::new(""), Computer::new(""), Computer::new(""));
+    let code = control.code().await;
+    a.join(&code, "a").await.unwrap();
+    control.sees("connected", |n| n.members[0].route.is_some()).await;
+    let to = NodeAddr::try_from(&Code::decode(&code).unwrap()).unwrap();
     let mut all = tokio::task::JoinSet::new();
     for _ in 0..70 {
-        let to = a.address();
+        let to = to.clone();
         all.spawn(async move {
-            let end = Endpoint::builder().protocol(b"plymesh-client/1").start().unwrap();
-            let link = timeout(PATIENCE, end.connect(to, b"plymesh-client/1")).await;
+            let end = Endpoint::builder().start().unwrap();
+            let link = timeout(PATIENCE, end.connect(to, CONTROL)).await;
             (end, link.map(Result::ok))
         });
     }
@@ -239,14 +318,23 @@ async fn strangers_make_room() {
     assert!(kept.iter().filter(|(_, link)| matches!(link, Ok(Some(_)))).count() > 64);
     // Earlier than they are sent away.
     timeout(Duration::from_secs(4), b.join(&code, "b")).await.unwrap().unwrap();
+    assert!(control.status().await.members[0].route.is_some());
+    for (_, link) in &kept {
+        if let Ok(Some(link)) = link {
+            timeout(PATIENCE, link.closed()).await.unwrap();
+        }
+    }
+    a.stop().await;
+    a.start().await;
+    control.sees("connected", |n| n.members.iter().all(|m| m.route.is_some())).await;
 }
 
 /// Names of members end with that of the network, which is not always welcome.
 #[tokio::test(flavor = "multi_thread")]
 async fn networks_can_have_another_name_here() {
-    let (a, b) = tokio::join!(Computer::new(""), Computer::new(""));
-    a.create("home", "a").await;
-    let code = a.invite().await;
+    let (control, a, b) = tokio::join!(Control::new(""), Computer::new(""), Computer::new(""));
+    let code = control.code().await;
+    a.join(&code, "a").await.unwrap();
     let join = |name: &str| {
         let (code, computer) = (code.clone(), Some("b".into()));
         b.ask(Command::Join { code, computer, name: Some(name.into()) })
@@ -255,68 +343,18 @@ async fn networks_can_have_another_name_here() {
     assert_eq!(join("office").await.unwrap().text.unwrap(), "b.office");
     tokio::join!(a.sees(&["b.home"]), b.sees(&["a.office"]));
     assert!(join("office").await.unwrap_err().contains("already"));
+    // It keeps the name.
+    assert_eq!(b.join(&code, "b").await.unwrap(), "b.office");
 }
-
-/// A relay in a thread of its own.
-struct Relay {
-    dir: TempDir,
-    listen: SocketAddr,
-    stop: Option<oneshot::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Relay {
-    fn new(settings: &str) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let listen = listener.local_addr().unwrap();
-        drop(listener);
-        let mut this = Self { dir: TempDir::new(), listen, stop: None, thread: None };
-        this.start(settings);
-        this
-    }
-
-    fn start(&mut self, settings: &str) {
-        let path = self.dir.0.join("relay.toml");
-        let text = format!("state_dir = 'state'\nlisten = ['{}']\n{settings}", self.listen);
-        fs::write(&path, text).unwrap();
-        let config = plymesh_relay::config::Config::load(&path).unwrap();
-        let (stop, stopped) = oneshot::channel::<()>();
-        let (started, is_started) = std::sync::mpsc::channel();
-        self.stop = Some(stop);
-        self.thread = Some(std::thread::spawn(move || {
-            tokio::runtime::Runtime::new().unwrap().block_on(async move {
-                let server = Server::new(&config).unwrap();
-                started.send(()).unwrap();
-                server.run(async { drop(stopped.await) }).await;
-            });
-        }));
-        is_started.recv().unwrap();
-    }
-
-    fn address(&self) -> String {
-        let key = StateDir::open(&self.dir.0.join("state")).unwrap().key().unwrap();
-        format!("{}@{}", key.node_id(), self.listen)
-    }
-}
-
-impl Drop for Relay {
-    fn drop(&mut self) {
-        drop(self.stop.take());
-        let _ = self.thread.take().map(std::thread::JoinHandle::join);
-    }
-}
-
-/// Nothing goes directly, so that the relay is all that the computers have.
-const ONLY: &str = "relay_only = true\n";
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invitations_contain_the_token_of_the_relay() {
-    let token = "secret-of-the-relay-0123456789abcdef";
-    let relay = Relay::new(&format!("[access]\ntokens = ['{token}']"));
-    let config = format!("{ONLY}[[relay]]\naddress = '{}'\ntoken = '{token}'", relay.address());
-    let a = Computer::new(&config).await;
-    a.create("home", "a").await;
-    let [mut b, c] = add_two(&a, ONLY).await;
+async fn members_get_the_token_of_the_relay() {
+    let relay = Relay::new(&format!("[access]\ntokens = ['{TOKEN}']"));
+    let control = Control::new(ONLY).await;
+    // Without a relay, nobody can come here.
+    assert!(control.try_code(KeyKind::default()).await.is_err());
+    assert_eq!(control.add_relay(&relay.address(), Some(TOKEN)).await, [""; 0]);
+    let [_a, mut b, c] = add_three(&control, ONLY).await;
     transfer(&b, &c, "c").await;
     // It was saved.
     b.stop().await;
@@ -326,13 +364,16 @@ async fn invitations_contain_the_token_of_the_relay() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn relays_are_blamed_if_they_are_the_problem() {
-    let token = "secret-of-the-relay-0123456789abcdef";
-    let relay = Relay::new(&format!("[access]\ntokens = ['{token}']"));
-    let config = format!("{ONLY}[[relay]]\naddress = '{}'\ntoken = '{token}'", relay.address());
-    let a = Computer::new(&config).await;
-    a.create("home", "a").await;
-    let code = a.invite().await;
-    let b = Computer::new(ONLY).await;
+    let relay = Relay::new(&format!("[access]\ntokens = ['{TOKEN}']"));
+    let control = Control::new(ONLY).await;
+    let notes = control.add_relay(&relay.address(), Some("another-token-0123456789abcdef")).await;
+    assert!(notes.len() == 1 && notes[0].contains("does not accept the token"), "{notes:?}");
+    // The same relay with another token.
+    assert_eq!(control.add_relay(&relay.address(), Some(TOKEN)).await, [""; 0]);
+    assert_eq!(control.status().await.relays.len(), 1);
+    let code = control.code().await;
+    let (a, b) = tokio::join!(Computer::new(ONLY), Computer::new(ONLY));
+    a.join(&code, "a").await.unwrap();
     drop(relay);
     let error = b.join(&code, "b").await.unwrap_err();
     assert!(error.contains("no relay can be used") && error.contains("not answer"), "{error}");
@@ -340,31 +381,29 @@ async fn relays_are_blamed_if_they_are_the_problem() {
     assert!(b.ask(Command::Doctor).await.unwrap().relays.is_empty());
     let relays = a.ask(Command::Doctor).await.unwrap().relays;
     assert!(relays.len() == 1 && relays[0].error.is_some(), "{relays:?}");
+    assert!(control.status().await.relays[0].error.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn relays_can_serve_a_network() {
-    let relay = Relay::new("[access]\ntokens = ['secret-of-the-relay-0123456789abcdef']");
-    let address = relay.address();
-    let config = format!("{ONLY}[[relay]]\naddress = '{address}'\nnetwork = 'home'");
-    // The configuration may be there before the network.
-    let a = Computer::new(&config).await;
-    let id = a.create("home", "a").await;
-    let error = a.ask(Command::Invite { network: None, minutes: 5 }).await.unwrap_err();
-    assert!(error.contains("relay 127.0.0.1"), "{error}");
+    let mut relay = Relay::new(&format!("[access]\ntokens = ['{TOKEN}']"));
+    let control = Control::new(ONLY).await;
+    // The relay need not know the network yet, but then nobody can join.
+    let notes = control.add_relay(&relay.address(), None).await;
+    let id = control.status().await.id;
+    assert!(notes.len() == 1 && notes[0].contains(&format!("issuer = \"{id}\"")), "{notes:?}");
+    assert!(control.try_code(KeyKind::default()).await.unwrap_err().contains("127.0.0.1"));
 
-    let mut relay = relay;
-    drop(relay.stop.take());
-    relay.thread.take().unwrap().join().unwrap();
-    relay.start(&format!("[[network]]\nid = '{id}'"));
+    relay.stop();
+    relay.start(&format!("[[group]]\nissuer = '{id}'"));
     let end = Instant::now() + 2 * PATIENCE;
-    while let Err(e) = a.ask(Command::Invite { network: None, minutes: 5 }).await {
+    while let Err(e) = control.try_code(KeyKind::default()).await {
         assert!(Instant::now() < end, "{e}");
     }
-    let [b, c] = add_two(&a, ONLY).await;
+    let [a, b, c] = add_three(&control, ONLY).await;
     transfer(&c, &b, "b").await;
 
-    a.remove("c").await.unwrap();
+    control.remove("c").await.unwrap();
     let soon = Duration::from_secs(5);
     tokio::join!(
         a.sees_within(&["b.home"], soon),
@@ -372,48 +411,99 @@ async fn relays_can_serve_a_network() {
         c.sees_within(&[], soon)
     );
     assert!(c.network().await.is_removed);
-    // The invitation is only good for reaching the computer that manages the network.
+    // Members have no guests.
+    let own = a.own();
+    let e = own.start(
+        "plymesh/x",
+        plymesh_client::own::Audience {
+            nodes: Vec::new(),
+            offer: Some(plymesh_local::Offer { once: false }),
+        },
+    );
+    let error = e.await.err().unwrap().to_string();
+    assert!(error.contains("does not let others come"), "{error}");
+}
+
+/// Members have to hear about a new relay before the old one is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn relays_can_be_replaced() {
+    let relay = || Relay::new(&format!("[access]\ntokens = ['{TOKEN}']"));
+    let (old, new) = (relay(), relay());
+    let control = Control::new(ONLY).await;
+    control.add_relay(&old.address(), Some(TOKEN)).await;
+    let [a, mut b, c] = add_three(&control, ONLY).await;
+    assert!(control.remove_relay(&old.address(), false).await.unwrap_err().contains("only relay"));
+    b.stop().await;
+    control.add_relay(&new.address(), Some(TOKEN)).await;
+    for x in [&a, &c] {
+        let end = Instant::now() + PATIENCE;
+        while x.ask(Command::Doctor).await.unwrap().relays.len() < 2 {
+            assert!(Instant::now() < end);
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let error = control.remove_relay(&old.address(), false).await.unwrap_err();
+    assert!(error.contains("added: b."), "{error}");
+    b.start().await;
+    control.sees("b", |n| n.members.iter().all(|m| m.route.is_some())).await;
+    let end = Instant::now() + PATIENCE;
+    while let Err(e) = control.remove_relay(&old.address(), false).await {
+        assert!(Instant::now() < end, "{e}");
+        sleep(Duration::from_millis(100)).await;
+    }
+    for x in [&a, &b, &c] {
+        let end = Instant::now() + PATIENCE;
+        while x.ask(Command::Doctor).await.unwrap().relays.len() > 1 {
+            assert!(Instant::now() < end);
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+    drop(old);
+    transfer(&a, &c, "c").await;
+    transfer(&a, &b, "b").await;
+    // Whoever joins now only knows the new one.
     let d = Computer::new(ONLY).await;
-    d.join(&a.invite().await, "d").await.unwrap();
-    d.sees(&["a.home", "b.home"]).await;
+    d.join(&control.code().await, "d").await.unwrap();
+    d.sees(&["a.home", "b.home", "c.home"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn subnets_need_an_agreement() {
-    let mut a = Computer::new("").await;
-    a.create("home", "a").await;
     // Only this one uses something.
     let (interfaces, _others) = unbounded_channel();
-    let new = (Computer::new(""), Computer::with("", Interfaces::Memory(interfaces)));
-    let (mut b, mut c) = tokio::join!(new.0, new.1);
-    b.join(&a.invite().await, "b").await.unwrap();
-    c.join(&a.invite().await, "c").await.unwrap();
-    let lan = "192.168.77.0/24";
-    for (wrong, why) in [
-        ("192.168.77.5/24", "its network is 192.168.77.0/24"),
-        ("127.0.0.0/8", "not a local network"),
-        ("0.0.0.0/0", "not a local network"),
-        ("nas", "not a local network"),
-    ] {
-        assert!(b.offer(wrong, false).await.unwrap_err().contains(why), "{wrong}");
+    let (mut control, mut a, mut b, mut c) = tokio::join!(
+        Control::new(""),
+        Computer::new(""),
+        Computer::new(""),
+        Computer::with("", Interfaces::Memory(interfaces))
+    );
+    let code = control.code().await;
+    for (computer, name) in [(&a, "a"), (&b, "b"), (&c, "c")] {
+        computer.join(&code, name).await.unwrap();
     }
+    let lan = "192.168.77.0/24";
+    let error = b.offer("192.168.77.5/24", false).await.unwrap_err();
+    assert!(error.contains("its network is 192.168.77.0/24"), "{error}");
     let own = b.network().await.members[0].addresses[0].clone();
     assert!(b.offer(&format!("{own}/32"), false).await.unwrap_err().contains("itself"));
-    // Nobody can agree to something that was not offered, and only one computer can.
-    assert!(a.approve("b", lan, false).await.is_err());
-    b.offer(lan, false).await.unwrap();
-    assert!(b.approve("b", lan, false).await.is_err());
-    a.sees_route("requested", |r| r.len() == 1 && !r[0].is_approved && r[0].member == "b").await;
+    // Nobody can agree to something that was not offered.
+    assert!(control.approve_subnet("b", lan, false).await.is_err());
+    let notes = b.offer(lan, false).await.unwrap().notes;
+    assert!(notes[0].contains(&format!("route approve home b {lan}")), "{notes:?}");
+    control.sees_request("b").await;
     // Others do not even hear of it.
     assert!(c.network().await.routes.is_empty());
     assert!(c.use_subnet(lan, false).await.unwrap_err().contains("nobody offers"));
-    a.approve("b", lan, false).await.unwrap();
+    control.approve_subnet("b", lan, false).await.unwrap();
     c.sees_route("approved", |r| r.len() == 1 && r[0].is_approved && !r[0].is_used).await;
     c.use_subnet(lan, false).await.unwrap();
+    a.sees_route("approved", |r| r.len() == 1).await;
     assert!(a.use_subnet(lan, false).await.unwrap_err().contains("needs a virtual interface"));
 
-    // The one who manages the network does not have to ask. Then there is a choice.
+    // If there is another one, there is a choice.
     a.offer(lan, false).await.unwrap();
+    control.sees_request("a").await;
+    control.approve_subnet("a", lan, false).await.unwrap();
     c.sees_route("offered twice", |r| r.iter().filter(|r| r.is_approved).count() == 2).await;
     assert!(c.use_subnet(lan, false).await.unwrap_err().contains("--through"));
     let used = |r: &[RouteStatus], member: &str| {
@@ -423,21 +513,21 @@ async fn subnets_need_an_agreement() {
     c.sees_route("used", |r| used(r, "b")).await;
 
     // Everybody remembers this.
-    tokio::join!(a.stop(), b.stop(), c.stop());
-    tokio::join!(a.start(), b.start(), c.start());
+    tokio::join!(a.stop(), b.stop(), c.stop(), control.stop());
+    tokio::join!(a.start(), b.start(), c.start(), control.start());
     c.sees(&["a.home", "b.home"]).await;
     c.sees_route("still used", |r| r.len() == 2 && used(r, "b")).await;
     b.sees_route("still offered", |r| r.iter().any(|r| r.is_own && r.is_approved)).await;
 
-    // While the others are away, one of them changes its mind.
-    a.stop().await;
+    // While nobody can hear of it, one of them changes its mind.
+    control.stop().await;
     b.offer(lan, true).await.unwrap();
-    a.start().await;
+    control.start().await;
     c.sees_route("withdrawn", |r| r.iter().any(|r| r.is_used && !r.is_approved)).await;
     c.use_subnet(lan, true).await.unwrap();
     assert!(c.use_subnet(lan, true).await.is_err());
     c.sees_route("one left", |r| r.len() == 1 && r[0].member == "a" && !r[0].is_used).await;
     // It may offer it again, but that needs a new agreement.
     b.offer(lan, false).await.unwrap();
-    a.sees_route("requested again", |r| r.iter().any(|r| !r.is_approved)).await;
+    control.sees_request("b").await;
 }

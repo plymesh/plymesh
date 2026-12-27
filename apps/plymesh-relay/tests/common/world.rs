@@ -11,8 +11,8 @@ use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{Access, Document, FromRelay, Refusal, ToRelay};
 use plymesh_proto::handshake::{Config, Purpose};
 use plymesh_proto::identity::{NodeId, SecretKey};
+use plymesh_proto::issuer::{IssuerKey, RevocationList};
 use plymesh_proto::listener::Limits;
-use plymesh_proto::membership::{NetworkKey, RevocationList};
 use plymesh_proto::peering::Message;
 use plymesh_proto::session::{Event, PathId, Session, destination};
 use plymesh_proto::{Forwarded, MAX_DATAGRAM, MAX_PACKET, RelayAddress, RelayTag, Relayed, Time};
@@ -20,7 +20,7 @@ use plymesh_relay::core::{
     Core, Group, GroupLimits, PeerSettings, Settings, Target, Task, hash_token,
 };
 
-use crate::common::{Client, NOW, TOKEN, certificate, key};
+use crate::common::{Client, NOW, TOKEN, key, permit};
 
 pub const MS: Duration = Duration::from_millis(1);
 pub const SECOND: Duration = Duration::from_secs(1);
@@ -84,13 +84,14 @@ pub fn addr(relay: usize) -> SocketAddr {
     ([10, 1, 0, relay as u8], 443).into()
 }
 
-pub fn settings(networks: &[&NetworkKey]) -> Settings {
+pub fn settings(networks: &[&IssuerKey]) -> Settings {
     Settings {
         public: false,
         nodes: HashMap::new(),
         tokens: HashMap::from([(hash_token(TOKEN), None)]),
         access: UNLIMITED,
-        networks: networks.iter().map(|n| (n.id(), UNLIMITED)).collect(),
+        guests: true,
+        issuers: networks.iter().map(|n| (n.id(), UNLIMITED)).collect(),
         node_rate: 0,
         total_rate: 0,
         sessions: 100,
@@ -101,12 +102,12 @@ pub fn settings(networks: &[&NetworkKey]) -> Settings {
     }
 }
 
-pub fn group(network: &NetworkKey) -> Group {
-    Group::Network(network.id())
+pub fn group(network: &IssuerKey) -> Group {
+    Group::Issuer(network.id())
 }
 
 impl World {
-    pub fn new(count: usize, networks: &[&NetworkKey]) -> Self {
+    pub fn new(count: usize, networks: &[&IssuerKey]) -> Self {
         let now = 1000 * SECOND;
         let mut tags = HashSet::new();
         let mut new_key = || {
@@ -151,7 +152,7 @@ impl World {
 
     /// Two relays that share everything in `groups`. The first one connects, and the other
     /// one does, too, if `both` is set.
-    pub fn pair(networks: &[&NetworkKey], groups: &[Group], both: bool) -> Self {
+    pub fn pair(networks: &[&IssuerKey], groups: &[Group], both: bool) -> Self {
         let mut w = Self::new(2, networks);
         w.join(0, 1, groups, both);
         w.wait(SECOND);
@@ -295,7 +296,7 @@ impl World {
                 let r = &mut self.relays[i];
                 r.plan = r.core.take_plan().or(r.plan.take());
                 for list in r.core.take_revocation_lists() {
-                    r.lists.insert(list.network.to_string(), list.signed);
+                    r.lists.insert(list.issuer.to_string(), list.signed);
                 }
             }
             for i in 0..self.nodes.len() {
@@ -379,16 +380,16 @@ impl World {
         (i, self.node(i).registered(request).unwrap())
     }
 
-    pub fn admit(&mut self, i: usize, network: &NetworkKey) -> Result<RelayAddress, Refusal> {
-        let (now, certificate) = (self.now, certificate(network, self.id(i)));
-        let request = self.node(i).upload(Document::Certificate, &certificate, now);
+    pub fn admit(&mut self, i: usize, network: &IssuerKey) -> Result<RelayAddress, Refusal> {
+        let (now, permit) = (self.now, permit(network, self.id(i)));
+        let request = self.node(i).upload(Document::Permit, &permit, now);
         self.wait(20 * MS);
         let n = self.node(i);
         n.registered(request).ok_or_else(|| n.refused(request).unwrap())
     }
 
     /// A new member of a network, and its address.
-    pub fn member(&mut self, relay: usize, network: &NetworkKey) -> (usize, RelayAddress) {
+    pub fn member(&mut self, relay: usize, network: &IssuerKey) -> (usize, RelayAddress) {
         let i = self.connect_as(key(), relay);
         (i, self.admit(i, network).unwrap())
     }
@@ -438,11 +439,11 @@ impl World {
     }
 }
 
-pub fn network() -> NetworkKey {
-    NetworkKey::generate().unwrap()
+pub fn network() -> IssuerKey {
+    IssuerKey::generate().unwrap()
 }
 
-pub fn list(network: &NetworkKey, sequence: u64, revoked: &[NodeId]) -> Vec<u8> {
+pub fn list(network: &IssuerKey, sequence: u64, revoked: &[NodeId]) -> Vec<u8> {
     let revoked = revoked.iter().map(|n| (*n, 1)).collect();
     network.revoke(&RevocationList::new(sequence, revoked)).unwrap()
 }

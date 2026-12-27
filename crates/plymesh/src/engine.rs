@@ -18,7 +18,7 @@ use plymesh_proto::session::destination;
 use plymesh_proto::simultaneous::{Action, Actions, GRACE, Resolver};
 use plymesh_proto::{Error, Relayed, Time};
 
-use crate::addr::{Access, NodeAddr, Notice, RelayAddr};
+use crate::addr::{Access, NodeAddr, RelayAddr};
 use crate::nics::Nics;
 use crate::policy::{InvalidPolicy, Policy, Relays, Rules};
 use crate::proxy::Proxy;
@@ -73,6 +73,8 @@ pub enum ConnectError {
     NoAddress,
     /// The node can only be reached through relays that do not let this node in.
     RelayRefused(Refusal),
+    /// The node can only be reached through relays, and none of them answers.
+    RelayUnreachable,
     /// This is the node's own address.
     OwnAddress,
     /// The application protocol has more than 255 bytes.
@@ -86,7 +88,8 @@ impl fmt::Display for ConnectError {
         match self {
             Self::TimedOut => f.write_str("the node did not answer"),
             Self::NoAddress => f.write_str("no address is known for this node"),
-            Self::RelayRefused(r) => write!(f, "the relay refused access: {r:?}"),
+            Self::RelayRefused(r) => write!(f, "the relay refused access: {r}"),
+            Self::RelayUnreachable => f.write_str("the relay does not answer"),
             Self::OwnAddress => f.write_str("cannot connect to itself"),
             Self::InvalidProtocol => f.write_str("protocol name is too long"),
             Self::Closed => f.write_str("the endpoint was closed"),
@@ -150,6 +153,8 @@ pub struct Options {
     pub protocols: Vec<Vec<u8>>,
     pub filter: Filter,
     pub relays: Vec<(RelayAddr, Vec<Access>)>,
+    /// Whether nodes without access to them may come.
+    pub guests: bool,
     /// Another way to the relays.
     pub proxy: Option<Proxy>,
     /// Never use or reveal addresses of nodes.
@@ -272,6 +277,8 @@ pub struct Engine {
     listener: Option<Listener>,
     resolvers: Resolvers,
     relays: BTreeMap<u64, Home>,
+    /// Whether nodes without access to these relays may reach this one through them.
+    hosts: bool,
     next_relay: u64,
     rules: Arc<Rules>,
     /// For rules that depend on which node a relay is.
@@ -345,6 +352,7 @@ impl Engine {
             listener,
             resolvers,
             relays: BTreeMap::new(),
+            hosts: options.guests,
             next_relay: 0,
             rules,
             relay_nodes,
@@ -401,6 +409,7 @@ impl Engine {
         let nics = self.nics.clone();
         let mut relay = Relay::new(self.key.clone(), addr.node, access, nics, proxied, now)?;
         relay.scouts = !self.relay_only;
+        relay.set_hosting(own && self.hosts, now);
         let id = self.next_relay;
         self.next_relay += 1;
         self.relay_nodes.add(id, addr.node);
@@ -414,15 +423,16 @@ impl Engine {
 
     /// Relays at which others can reach this node now.
     pub fn online_relays(&self) -> Vec<RelayAddr> {
-        let online = self.relays.values().filter(|h| h.own && h.relay.is_online());
+        let is_usable = |h: &&Home| h.own && h.relay.is_online() && h.relay.refusal().is_none();
+        let online = self.relays.values().filter(is_usable);
         online.map(|h| h.addr.clone()).collect()
     }
 
     /// All relays of this node.
     pub fn relay_states(&self) -> Vec<(RelayAddr, RelayState)> {
         let state = |relay: &Relay| match (relay.is_online(), relay.refusal()) {
-            (true, _) => RelayState::Connected,
             (_, Some(reason)) => RelayState::Refused(reason),
+            (true, _) => RelayState::Connected,
             _ => RelayState::Unreachable,
         };
         let own = self.relays.values().filter(|h| h.own);
@@ -471,8 +481,13 @@ impl Engine {
         let known = known.find(|h| h.addr.node == node && !h.relay.is_closed());
         match known {
             Some(h) if h.addr == addr => {
+                let is_new = !h.own;
                 h.own = true;
                 h.relay.set_access(access, now);
+                h.relay.set_hosting(self.hosts, now);
+                if is_new {
+                    self.seek_at(&node, now);
+                }
             }
             known => {
                 if let Some(h) = known {
@@ -481,9 +496,27 @@ impl Engine {
                 }
                 self.add_relay(addr, access, true, now)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                self.seek_at(&node, now);
             }
         }
         Ok(())
+    }
+
+    /// Connections that were made with relays may use this new one, too. They need it if it takes
+    /// the place of another one.
+    fn seek_at(&mut self, relay: &NodeId, now: Time) {
+        let is_it = |h: &Home| h.own && h.addr.node == *relay && !h.relay.is_closed();
+        let Some(i) = self.relays.iter().find(|(_, h)| is_it(h)).map(|(i, _)| *i) else { return };
+        let mut sought = Vec::new();
+        for e in self.connections.values_mut().filter(|e| !e.relays.is_empty()) {
+            // Some may be gone for a long time.
+            e.relays.retain(|r| *r != i && self.relays.contains_key(r));
+            e.relays.push(i);
+            if e.sought().any(|r| r == i) {
+                sought.push(e.key.0);
+            }
+        }
+        sought.into_iter().for_each(|node| self.find(i, node, now));
     }
 
     /// Returns whether it was there.
@@ -500,15 +533,20 @@ impl Engine {
     }
 
     /// Returns whether the relay is there.
-    pub fn set_notices(&mut self, relay: &NodeId, notices: Vec<Notice>, now: Time) -> bool {
+    pub fn set_revocations(&mut self, relay: &NodeId, lists: Vec<Vec<u8>>, now: Time) -> bool {
         let home = self.own_relay(relay);
-        home.map(|h| h.relay.set_notices(notices, now)).is_some()
+        home.map(|h| h.relay.set_revocations(lists, now)).is_some()
     }
 
-    /// What the relay said about the notices, as soon as that is known.
-    pub fn notices(&mut self, relay: &NodeId) -> Option<Result<(), Refusal>> {
+    pub fn allow_guests(&mut self, on: bool, now: Time) {
+        self.hosts = on;
+        self.relays.values_mut().filter(|h| h.own).for_each(|h| h.relay.set_hosting(on, now));
+    }
+
+    /// Whether the relay lets guests in, as soon as that is known.
+    pub fn guests(&mut self, relay: &NodeId) -> Option<Result<(), Refusal>> {
         match self.own_relay(relay) {
-            Some(home) => home.relay.notices(),
+            Some(home) => home.relay.hosting(),
             None => Some(Err(Refusal::NotRegistered)),
         }
     }
@@ -790,7 +828,7 @@ impl Engine {
                     }
                 }
                 Change::Refused | Change::Missing => self.end_refused(now),
-                Change::Uploaded => {}
+                Change::Hosting => {}
                 Change::Found { node, local, peer } => {
                     let route = Remote::Relayed { relay, local, peer };
                     for (key, p) in &mut self.peers {
@@ -836,7 +874,10 @@ impl Engine {
         self.next_sweep = now + SWEEP_INTERVAL;
         self.drop_unused_links(now);
         let mut sought = HashSet::new();
+        // Where this node may be a guest.
+        let mut visited = HashSet::new();
         for e in self.connections.values() {
+            visited.extend(e.relays.iter().map(|r| (*r, e.key.0)));
             sought.extend(e.sought().map(|r| (r, e.key.0)));
             for i in e.conn.remotes().filter_map(|r| relay_of(&r)).chain(e.sought()) {
                 if let Some(h) = self.relays.get_mut(&i) {
@@ -847,6 +888,7 @@ impl Engine {
         for (key, p) in &self.peers {
             for i in p.dial.iter().flat_map(|d| &d.relays) {
                 sought.insert((*i, key.0));
+                visited.insert((*i, key.0));
                 if let Some(h) = self.relays.get_mut(i) {
                     h.used = true;
                 }
@@ -854,6 +896,7 @@ impl Engine {
         }
         for (i, h) in &mut self.relays {
             h.relay.forget_unless(|node| sought.contains(&(*i, *node)));
+            h.relay.visit_only(|node| visited.contains(&(*i, *node)), now);
         }
         // Some may be needed again.
         for (i, node) in sought {

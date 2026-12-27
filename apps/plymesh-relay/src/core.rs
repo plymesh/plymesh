@@ -24,8 +24,8 @@ use plymesh_proto::control::{
 };
 use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
 use plymesh_proto::identity::{NodeId, SecretKey};
+use plymesh_proto::issuer::{Invalid, IssuerId, Permit, RevocationList, claimed_issuer};
 use plymesh_proto::listener::{Accepted, Limits, Listener, reset};
-use plymesh_proto::membership::{Invalid, Member, NetworkId, RevocationList, claimed_network};
 use plymesh_proto::peering;
 pub use plymesh_proto::peering::Group;
 use plymesh_proto::session::{Event, PathId, Session, destination};
@@ -43,8 +43,8 @@ pub const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 /// strangers cannot keep others out.
 const MAX_UNREGISTERED: usize = 512;
 const MAX_REGISTRATIONS_PER_NODE: usize = 16;
-/// Parts of a certificate or a credential, the only things strangers may upload.
-const MAX_CERTIFICATE_PARTS: u8 = 8;
+/// Parts of a permit or a credential, the only things strangers may upload.
+const MAX_PERMIT_PARTS: u8 = 8;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// At most one address check per session in this time.
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -53,7 +53,7 @@ const MAX_ANSWERS: usize = 8;
 
 mod callback;
 mod controller;
-mod invitations;
+mod guests;
 mod link;
 mod mesh;
 mod peers;
@@ -67,7 +67,8 @@ pub use callback::{
     is_group_name,
 };
 pub use controller::{Controller, ControllerSettings, LinkState, MeshLink, MeshRelay};
-use invitations::Invitations;
+use guests::Hosts;
+pub use guests::MAX_GUESTS;
 use mesh::Mesh;
 pub use mesh::{MeshSettings, Transit};
 use peers::Peer;
@@ -75,7 +76,7 @@ pub use peers::{PeerInfo, PeerSettings, PeerUsage, Target, Task};
 use searches::Searches;
 use ways::{Extra, Way};
 
-/// Seconds since the Unix epoch, for certificates.
+/// Seconds since the Unix epoch, for permits.
 pub type UnixTime = u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +99,10 @@ pub struct Settings {
     pub tokens: HashMap<[u8; 32], Option<u64>>,
     /// Limits for all nodes admitted by the three settings above.
     pub access: GroupLimits,
-    pub networks: HashMap<NetworkId, GroupLimits>,
+    /// Whether these nodes may have guests, see [`ToRelay::Host`].
+    pub guests: bool,
+    /// Whose permits are accepted. The nodes of each are a group.
+    pub issuers: HashMap<IssuerId, GroupLimits>,
     /// If a service decides about nodes that come with a credential.
     pub callback: Option<CallbackSettings>,
     /// Bytes per second that each node may send, or zero for no limit.
@@ -203,8 +207,7 @@ struct GroupState {
     bucket: Bucket,
     usage: Usage,
     members: HashSet<RelayAddress>,
-    invitations: Invitations,
-    /// Newest list seen for this network.
+    /// Newest list from this issuer.
     revoked: Option<RevocationList>,
     /// The same with the signature, for other relays.
     signed: Vec<u8>,
@@ -218,7 +221,6 @@ impl GroupState {
             bucket: Bucket::bytes(limits.rate, now),
             usage: Usage::default(),
             members: HashSet::new(),
-            invitations: Invitations::new(),
             revoked: None,
             signed: Vec::new(),
         }
@@ -230,9 +232,9 @@ enum Proof {
     /// The configuration allows it.
     Settings,
     /// Serial number and expiry.
-    Certificate(u64, UnixTime),
-    /// It can only reach this member, until then.
-    Invited { admin: NodeId, until: UnixTime },
+    Permit(u64, UnixTime),
+    /// It can only reach the node registered there, as long as that one wants it to.
+    Guest { host: RelayAddress },
     /// A service has approved it for the group with this name.
     Approved { group: String, since: UnixTime },
 }
@@ -243,6 +245,8 @@ struct Registration {
     node: NodeId,
     group: Group,
     proof: Proof,
+    /// It may have guests.
+    may_host: bool,
     limit: Limit,
     /// Bytes that were passed on.
     sent: u64,
@@ -292,7 +296,7 @@ struct Client {
 /// Something to make persistent.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NewRevocationList {
-    pub network: NetworkId,
+    pub issuer: IssuerId,
     pub signed: Vec<u8>,
 }
 
@@ -306,6 +310,7 @@ pub struct Core {
     remotes: HashMap<Remote, u64>,
     unregistered: BTreeSet<(Time, u64)>,
     registrations: HashMap<RelayAddress, Registration>,
+    hosts: Hosts,
     /// Addresses of further ways.
     extras: HashMap<RelayAddress, Extra>,
     /// For tokens, see [`ways`].
@@ -339,8 +344,7 @@ impl Core {
         now: Time,
     ) -> Result<Self, Error> {
         let credentials = settings.callback.as_ref().map(|_| feature::CREDENTIALS);
-        let features: Vec<_> =
-            [feature::WAYS, feature::INVITATIONS].into_iter().chain(credentials).collect();
+        let features: Vec<_> = [feature::WAYS].into_iter().chain(credentials).collect();
         let config = Config::new(key.clone(), Purpose::Relay, RELAY_PROTOCOL)?
             .with_params(&feature::encode(&features))?;
         let mut secret = [0; 32];
@@ -358,8 +362,8 @@ impl Core {
             }
             Decision::Accept(Standing::Idle)
         });
-        let networks = settings.networks.iter().map(|(id, l)| (Group::Network(*id), *l));
-        let groups = networks
+        let issuers = settings.issuers.iter().map(|(id, l)| (Group::Issuer(*id), *l));
+        let groups = issuers
             .chain([(Group::Access, settings.access)])
             .map(|(group, limits)| (group, GroupState::new(limits, None, now)));
         let mut core = Self {
@@ -374,6 +378,7 @@ impl Core {
             remotes: HashMap::new(),
             unregistered: BTreeSet::new(),
             registrations: HashMap::new(),
+            hosts: Hosts::default(),
             extras: HashMap::new(),
             secret,
             misdirected: 0,
@@ -395,9 +400,9 @@ impl Core {
 
     /// Restores a revocation list saved earlier.
     pub fn restore(&mut self, signed: &[u8]) -> Result<(), Error> {
-        let network = claimed_network(signed)?;
-        let list = RevocationList::verify(signed, &network)?;
-        if let Some(g) = self.groups.get_mut(&Group::Network(network))
+        let issuer = claimed_issuer(signed)?;
+        let list = RevocationList::verify(signed, &issuer)?;
+        if let Some(g) = self.groups.get_mut(&Group::Issuer(issuer))
             && g.revoked.as_ref().is_none_or(|old| old.sequence < list.sequence)
         {
             (g.revoked, g.signed) = (Some(list), signed.to_vec());
@@ -470,10 +475,12 @@ impl Core {
             self.misdirected += 1;
             return;
         };
+        let Some((payer, is_shared)) = self.payer(&source) else { return };
+        let address = source;
         let Some(source) = self.registrations.get_mut(&source) else { return };
         let Some(group) = self.groups.get_mut(&source.group) else { return };
         let peer = match &end {
-            End::Node(_) => None,
+            End::Node(..) => None,
             End::Peer { target, first, .. } => {
                 let routes = self.peers.get_mut(target).and_then(|p| p.routes.as_mut());
                 if routes.is_some_and(|r| r.on_used(now)) {
@@ -482,7 +489,7 @@ impl Core {
                 self.peers.get_mut(first)
             }
         };
-        let (len, node) = (datagram.len(), Some((&source.node, source.limit.is_shared)));
+        let (len, node) = (datagram.len(), Some((&payer, is_shared)));
         let (outgoing, sent) = peer.map(|p| (&mut p.outgoing, &mut p.usage.sent)).unzip();
         let limits = (&source.group, &mut group.bucket);
         let packet = Packet { node, group: limits, peer: outgoing };
@@ -495,7 +502,10 @@ impl Core {
             sent.add(len);
         }
         match end {
-            End::Node(to) => self.outgoing.push_back((to, datagram.to_vec())),
+            End::Node(target, to) => {
+                self.outgoing.push_back((to, datagram.to_vec()));
+                self.on_used(address, target, now);
+            }
             End::Peer { to, route, .. } => {
                 let f = Forwarded { route, group: source.group.tag(), inner: *r };
                 self.outgoing.extend(f.encode().ok().map(|packet| (to, packet)));
@@ -510,7 +520,7 @@ impl Core {
         let from = self.registrations.get(&source).filter(|s| s.client == *sender)?;
         let relay = r.destination.relay();
         if relay != self.tag {
-            if from.is_invited() {
+            if from.host().is_some() {
                 return None;
             }
             self.peers.get(&relay).filter(|p| p.shares(&from.group))?;
@@ -519,17 +529,19 @@ impl Core {
             return Some((source, End::Peer { target: relay, first, route, to }));
         }
         let (target, to) = self.find(&r.destination)?;
-        let target = self.registrations.get(&target)?;
-        let may_reach =
-            from.group == target.group && from.client != target.client && from.may_reach(target);
-        may_reach.then_some((source, End::Node(to)))
+        let node = self.registrations.get(&target)?;
+        let may_reach = from.group == node.group
+            && from.client != node.client
+            && guests::may_reach((source, from), (target, node));
+        may_reach.then_some((source, End::Node(target, to)))
     }
 
-    /// The address of a node that is connected to this relay, unless it was only invited.
+    /// The address of a node of the group that is connected to this relay. Guests do not belong
+    /// to it.
     fn registered(&self, group: &Group, node: &NodeId) -> Option<RelayAddress> {
         let address = self.key.relay_address(group.scope(), node);
         let found = self.registrations.get(&address);
-        found.filter(|r| r.node == *node && !r.is_invited()).map(|_| address)
+        found.filter(|r| r.node == *node).map(|_| address)
     }
 
     fn on_accepted(&mut self, a: Accepted, now: Time) {
@@ -609,8 +621,8 @@ impl Core {
             ToRelay::Detach { way } => self.detach(id, way),
             ToRelay::Register { request, access } => {
                 if !self.repeat_answer(id, request, now) {
-                    if let Access::Invited(pass) = &access {
-                        let answer = self.on_invited(id, request, pass, now, unix);
+                    if let Access::Guest(host) = &access {
+                        let answer = self.on_guest(id, request, host, now);
                         return self.answer(id, request, answer, now);
                     }
                     let Some(c) = self.clients.get(&id) else { return };
@@ -621,12 +633,13 @@ impl Core {
                             let token = hash_token(t);
                             (s.tokens.contains_key(&token), Some(token))
                         }
-                        Access::Invited(_) => (false, None),
+                        Access::Guest(_) => (false, None),
                     };
                     let answer = match is_known || s.public {
                         true => {
                             let limit = s.limit_of(&c.node, &Group::Access, token.as_ref());
-                            self.register(id, request, (Group::Access, limit), Proof::Settings, now)
+                            let proof = (Proof::Settings, s.guests);
+                            self.register(id, request, (Group::Access, limit), proof, now)
                         }
                         false => refused(request, Refusal::NotAllowed),
                     };
@@ -635,16 +648,14 @@ impl Core {
             }
             ToRelay::Lookup { request, from, node } => {
                 let source = self.registrations.get(&from).filter(|r| r.client == id);
-                // Whoever was invited only finds that member, and only here.
-                let admin = source.and_then(|r| match r.proof {
-                    Proof::Invited { admin, .. } => Some(admin),
-                    _ => None,
-                });
+                // Guests only find their host.
+                let host = source.and_then(Registration::host);
                 let answer = match source.map(|r| r.group) {
-                    Some(group) if admin.is_some() => {
-                        let address = self.registered(&group, &node);
-                        let address = address.filter(|_| admin == Some(node));
-                        Some(FromRelay::Found { request, address })
+                    Some(_) if host.is_some() => {
+                        let is_host = |a: &RelayAddress| {
+                            self.registrations.get(a).is_some_and(|r| r.node == node)
+                        };
+                        Some(FromRelay::Found { request, address: host.filter(is_host) })
                     }
                     Some(group) => match self.registered(&group, &node) {
                         None => self.search(id, request, (group, node), now),
@@ -656,13 +667,24 @@ impl Core {
                     self.send(id, &answer, now);
                 }
             }
+            ToRelay::Host { request, address, on } => {
+                if !self.repeat_answer(id, request, now) {
+                    let answer = self.on_host(id, request, (address, on), now);
+                    self.answer(id, request, answer, now);
+                }
+            }
+            ToRelay::Leave { address } => {
+                if self.registrations.get(&address).is_some_and(|r| r.client == id) {
+                    self.unregister(address, None, now);
+                }
+            }
             ToRelay::Upload { request, document, index, count, data } => {
                 if self.repeat_answer(id, request, now) {
                     return;
                 }
                 let Some(c) = self.clients.get_mut(&id) else { return };
                 if document == Document::RevocationList && c.registered.is_empty()
-                    || document != Document::RevocationList && count > MAX_CERTIFICATE_PARTS
+                    || document != Document::RevocationList && count > MAX_PERMIT_PARTS
                 {
                     let answer = refused(request, Refusal::NotAllowed);
                     return self.answer(id, request, answer, now);
@@ -674,9 +696,8 @@ impl Core {
                 let Ok(Some(signed)) = assembler.add(index, count, data) else { return };
                 c.upload = None;
                 let answer = match document {
-                    Document::Certificate => self.on_certificate(id, request, &signed, now, unix),
+                    Document::Permit => self.on_permit(id, request, &signed, now, unix),
                     Document::RevocationList => self.on_revocation(id, request, signed, now),
-                    Document::Invitation => self.on_invitation(id, request, &signed, unix),
                     Document::Credential => match self.on_credential(id, request, signed, now) {
                         Some(answer) => answer,
                         None => return,
@@ -687,28 +708,28 @@ impl Core {
         }
     }
 
-    fn on_certificate(
+    fn on_permit(
         &mut self,
         id: u64,
         request: u32,
-        certificate: &[u8],
+        signed: &[u8],
         now: Time,
         unix: UnixTime,
     ) -> FromRelay {
-        let network = claimed_network(certificate).ok();
-        let group = network.and_then(|n| self.groups.get(&Group::Network(n)).map(|g| (n, g)));
-        let (Some((network, group)), Some(c)) = (group, self.clients.get(&id)) else {
+        let issuer = claimed_issuer(signed).ok();
+        let group = issuer.and_then(|i| self.groups.get(&Group::Issuer(i)).map(|g| (i, g)));
+        let (Some((issuer, group)), Some(c)) = (group, self.clients.get(&id)) else {
             return refused(request, Refusal::NotAllowed);
         };
-        match Member::verify(certificate, &network, &c.node, group.revoked.as_ref(), unix) {
-            Ok(m) => {
-                let certificate = Proof::Certificate(m.serial, m.expires());
-                let group = Group::Network(network);
+        match Permit::verify(signed, &issuer, &c.node, group.revoked.as_ref(), unix) {
+            Ok(p) => {
+                let proof = (Proof::Permit(p.serial, p.expires()), p.may_host);
+                let group = Group::Issuer(issuer);
                 let limit = self.settings.limit_of(&c.node, &group, None);
-                self.register(id, request, (group, limit), certificate, now)
+                self.register(id, request, (group, limit), proof, now)
             }
             Err(e) => {
-                debug!(node = %c.node, %network, error = %e, "certificate refused");
+                debug!(node = %c.node, %issuer, error = %e, "permit refused");
                 let reason = match e {
                     Error::Certificate(Invalid::Expired | Invalid::NotYetValid) => {
                         Refusal::NotValidNow
@@ -722,44 +743,47 @@ impl Core {
     }
 
     fn on_revocation(&mut self, id: u64, request: u32, signed: Vec<u8>, now: Time) -> FromRelay {
-        // Members may pass lists on; others have no reason to.
-        let member = claimed_network(&signed).ok().filter(|n| self.is_admitted(id, n));
-        let list = member.and_then(|n| Some((n, RevocationList::verify(&signed, &n).ok()?)));
-        let Some((network, list)) = list else {
+        // Nodes of the group may pass lists on; others have no reason to.
+        let issuer = claimed_issuer(&signed).ok().filter(|i| self.is_admitted(id, i));
+        let list = issuer.and_then(|i| Some((i, RevocationList::verify(&signed, &i).ok()?)));
+        let Some((issuer, list)) = list else {
             return refused(request, Refusal::NotAllowed);
         };
-        self.apply_list(network, list, signed, now);
+        self.apply_list(issuer, list, signed, now);
         FromRelay::Accepted { request }
     }
 
-    /// Whether a node has shown a certificate of this network.
-    fn is_admitted(&self, id: u64, network: &NetworkId) -> bool {
-        let group = Group::Network(*network);
+    /// Whether a node has shown a permit from this issuer.
+    fn is_admitted(&self, id: u64, issuer: &IssuerId) -> bool {
         let mut ours = self.clients.get(&id).into_iter().flat_map(|c| &c.registered);
-        ours.any(|a| self.registrations.get(a).is_some_and(|r| r.group == group && !r.is_invited()))
+        ours.any(|a| {
+            self.registrations.get(a).is_some_and(|r| {
+                r.group == Group::Issuer(*issuer) && matches!(r.proof, Proof::Permit(..))
+            })
+        })
     }
 
     /// Removes nodes that are on a list, unless there is a newer one already.
-    fn apply_list(&mut self, network: NetworkId, list: RevocationList, signed: Vec<u8>, now: Time) {
-        let group = Group::Network(network);
+    fn apply_list(&mut self, issuer: IssuerId, list: RevocationList, signed: Vec<u8>, now: Time) {
+        let group = Group::Issuer(issuer);
         let sequence = list.sequence;
         let Some(group_state) = self.groups.get_mut(&group) else { return };
         if group_state.revoked.as_ref().is_some_and(|old| old.sequence >= sequence) {
             return;
         }
-        info!(%network, sequence = list.sequence, nodes = list.revoked.len(), "revocation list");
+        info!(%issuer, sequence = list.sequence, nodes = list.revoked.len(), "revocation list");
         let affected: Vec<_> = group_state
             .members
             .iter()
             .filter(|a| {
-                self.registrations.get(a).is_some_and(|r| {
-                    matches!(r.proof, Proof::Certificate(serial, _) if list.covers(&r.node, serial))
-                })
+                self.registrations.get(a).is_some_and(
+                    |r| matches!(r.proof, Proof::Permit(serial, _) if list.covers(&r.node, serial)),
+                )
             })
             .copied()
             .collect();
         (group_state.revoked, group_state.signed) = (Some(list), signed.clone());
-        self.lists.push(NewRevocationList { network, signed });
+        self.lists.push(NewRevocationList { issuer, signed });
         for address in affected {
             self.unregister(address, Some(Refusal::Revoked), now);
         }
@@ -771,23 +795,30 @@ impl Core {
         id: u64,
         request: u32,
         (group, limit): (Group, Limit),
-        proof: Proof,
+        (proof, may_host): (Proof, bool),
         now: Time,
     ) -> FromRelay {
         let busy = refused(request, Refusal::Busy);
         let Some(c) = self.clients.get(&id) else { return busy };
         let node = c.node;
-        let address = self.key.relay_address(group.scope(), &node);
+        let host = match proof {
+            Proof::Guest { host } => self.registrations.get(&host).map(|h| h.node),
+            _ => None,
+        };
+        let address = match &host {
+            Some(host) => self.key.relay_address(&guests::scope(&group, host), &node),
+            None => self.key.relay_address(group.scope(), &node),
+        };
         let previous = self.registrations.get(&address).map(|r| (r.client, r.node));
         match previous {
             // Two nodes with the same address, which will not happen in practice.
             Some((_, other)) if other != node => return busy,
             Some((client, _)) if client == id => {}
             _ => {
-                let room = self
-                    .groups
-                    .get(&group)
-                    .is_some_and(|g| previous.is_some() || g.members.len() < g.limits.nodes);
+                // Guests have limits of their own.
+                let room = self.groups.get(&group).is_some_and(|g| {
+                    previous.is_some() || host.is_some() || g.members.len() < g.limits.nodes
+                });
                 let registered = self.clients.len() - self.unregistered.len();
                 let known = !c.registered.is_empty() || previous.is_some();
                 if !room
@@ -801,7 +832,10 @@ impl Core {
                     // The node reconnected. Its old session has no further use.
                     self.remove(old, Some(close::REPLACED), now);
                 }
-                info!(%node, %group, "registered");
+                match &host {
+                    Some(host) => info!(%node, %host, "registered as a guest"),
+                    None => info!(%node, %group, "registered"),
+                }
             }
         }
         let Some(c) = self.clients.get_mut(&id) else { return busy };
@@ -811,13 +845,20 @@ impl Core {
         }
         let observed = observed(&c.remote);
         let shown = c.knows_limits.then_some(limit);
-        self.quotas.set(node, group, limit, now);
+        if host.is_none() {
+            self.quotas.set(node, group, limit, now);
+        }
         let sent = self.registrations.get(&address).map_or(0, |r| r.sent);
-        let new = Registration { client: id, node, group, proof, limit, sent };
+        let new = Registration { client: id, node, group, proof, may_host, limit, sent };
         self.registrations.insert(address, new);
+        if !may_host {
+            self.stop_hosting(address, now);
+        }
         let mut revocations = 0;
         if let Some(g) = self.groups.get_mut(&group) {
-            g.members.insert(address);
+            if host.is_none() {
+                g.members.insert(address);
+            }
             revocations = g.revoked.as_ref().map_or(0, |r| r.sequence);
         }
         FromRelay::Registered { request, address, observed, revocations, limit: shown }
@@ -835,6 +876,7 @@ impl Core {
         if let Some(g) = self.groups.get_mut(&r.group) {
             g.members.remove(&address);
         }
+        self.on_unregistered(address, &r, now);
         let Some(c) = self.clients.get_mut(&r.client) else { return };
         c.registered.remove(&address);
         // Repeating an old request must not look like a registration.
@@ -993,7 +1035,7 @@ impl Core {
 
     fn sweep(&mut self, now: Time, unix: UnixTime) {
         let expired = self.registrations.iter().filter(|(_, r)| match r.proof {
-            Proof::Certificate(_, end) | Proof::Invited { until: end, .. } => unix >= end,
+            Proof::Permit(_, end) => unix >= end,
             _ => false,
         });
         for address in expired.map(|(a, _)| *a).collect::<Vec<_>>() {
@@ -1027,7 +1069,8 @@ impl Core {
 
 /// Where a packet goes next.
 enum End {
-    Node(Remote),
+    /// A node of this relay.
+    Node(RelayAddress, Remote),
     /// Another relay.
     Peer {
         target: RelayTag,

@@ -12,7 +12,6 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::identity::NodeId;
-use crate::invite::Pass;
 use crate::session::MAX_PAYLOAD;
 use crate::wire::{Reader, Writer};
 use crate::{Error, MAX_PACKET, RelayAddress};
@@ -55,8 +54,6 @@ pub mod feature {
     pub const WAYS: u8 = 2;
     /// The relay can ask a service about a [`Credential`](super::Document::Credential).
     pub const CREDENTIALS: u8 = 3;
-    /// The relay understands an [`Invitation`](crate::invite::Invitation).
-    pub const INVITATIONS: u8 = 4;
 }
 
 /// Most ways to a relay in addition to the usual one.
@@ -75,10 +72,10 @@ pub mod close {
 /// From a node to its relay. Answers carry the same `request` number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToRelay {
-    /// Asks for permission to use the relay without a network.
+    /// Asks for permission to use the relay without a permit.
     Register { request: u32, access: Access },
     /// Asks where to send packets for another node, on behalf of the sender's own
-    /// address `from`. Only finds nodes of the same network.
+    /// address `from`. Only finds nodes of the same group.
     Lookup { request: u32, from: RelayAddress, node: NodeId },
     /// Part of a document too long for one packet. See [`split`] and [`Assembler`].
     Upload { request: u32, document: Document, index: u8, count: u8, data: Vec<u8> },
@@ -95,21 +92,24 @@ pub enum ToRelay {
     Attach { way: u8, address: RelayAddress, token: u64 },
     /// The node does not use this way any more.
     Detach { way: u8 },
+    /// Whether nodes may register as [`Access::Guest`] of this one in the group of `address`.
+    /// Those that already have can no longer reach it once this is off.
+    Host { request: u32, address: RelayAddress, on: bool },
+    /// The node gives up a registration.
+    Leave { address: RelayAddress },
 }
 
 /// What an upload contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Document {
-    /// The sender's certificate, which registers it in that network.
-    Certificate = 1,
+    /// The sender's [`Permit`](crate::issuer::Permit), which registers it in the group of that
+    /// issuer.
+    Permit = 1,
     RevocationList = 2,
     /// A secret that the service of the operator understands, such as a login token. It asks
     /// for permission like [`ToRelay::Register`]. Only for relays with
     /// [`feature::CREDENTIALS`].
     Credential = 3,
-    /// An [`Invitation`](crate::invite::Invitation), from a member of the network. Only for
-    /// relays with [`feature::INVITATIONS`].
-    Invitation = 4,
 }
 
 /// Why a node believes it may use a relay.
@@ -119,18 +119,18 @@ pub enum Access {
     Listed,
     /// A secret issued by the operator of the relay.
     Token(Vec<u8>),
-    /// Somebody has invited this node to a network. It can only reach that member. Only for
-    /// relays with [`feature::INVITATIONS`].
-    Invited(Pass),
+    /// Only to reach this node, which must have asked for guests with [`ToRelay::Host`]. The
+    /// relay lets the guest reach nobody else.
+    Guest(NodeId),
 }
 
 impl fmt::Debug for Access {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Access::Listed => "Listed",
-            Access::Token(_) => "Token(..)",
-            Access::Invited(_) => "Invited(..)",
-        })
+        match self {
+            Access::Listed => f.write_str("Listed"),
+            Access::Token(_) => f.write_str("Token(..)"),
+            Access::Guest(host) => write!(f, "Guest({host})"),
+        }
     }
 }
 
@@ -139,7 +139,7 @@ impl fmt::Debug for Access {
 pub enum FromRelay {
     /// The node can be reached at `address`. `observed` is where its packets come
     /// from, as seen by the relay. `revocations` is the sequence number of the newest
-    /// revocation list the relay has for this network, or zero. The limit is only for nodes
+    /// revocation list the relay has for this group, or zero. The limit is only for nodes
     /// with [`feature::LIMITS`].
     Registered {
         request: u32,
@@ -157,7 +157,8 @@ pub enum FromRelay {
         request: u32,
         reason: Refusal,
     },
-    /// An uploaded revocation list is in effect, or a newer one already was.
+    /// An uploaded revocation list is in effect, or a newer one already was, or guests are let in
+    /// or kept out as the node wants.
     Accepted {
         request: u32,
     },
@@ -209,12 +210,27 @@ pub enum Refusal {
     Busy,
     /// Not registered, or not any more.
     NotRegistered,
-    /// The certificate has expired or is not valid yet. The clock may be wrong.
+    /// The permit has expired or is not valid yet. The clock may be wrong.
     NotValidNow,
     Revoked,
     /// The credential has expired. The node needs a new one.
     CredentialExpired,
     Other(u8),
+}
+
+/// Continues a sentence about the relay.
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotAllowed => "it does not accept the token or permit",
+            Self::Busy => "it is full",
+            Self::NotRegistered => "the node is not registered there",
+            Self::NotValidNow => "the permit is not valid now, or the time of a computer is wrong",
+            Self::Revoked => "this node has been removed from the network",
+            Self::CredentialExpired => "the credential has expired",
+            Self::Other(n) => return write!(f, "it does not let this node in, for reason {n}"),
+        })
+    }
 }
 
 /// How to reach a [`Candidate`].
@@ -251,6 +267,8 @@ mod to_relay {
     pub const PONG: u8 = 5;
     pub const ATTACH: u8 = 6;
     pub const DETACH: u8 = 7;
+    pub const HOST: u8 = 8;
+    pub const LEAVE: u8 = 9;
 }
 
 mod from_relay {
@@ -293,7 +311,7 @@ impl ToRelay {
                     Access::Listed => w.u8(0).var(&[]),
                     Access::Token(t) if t.len() > MAX_TOKEN => return Err(Error::TooLarge),
                     Access::Token(t) => w.u8(1).var(t),
-                    Access::Invited(pass) => w.u8(2).var(&pass.0),
+                    Access::Guest(host) => w.u8(2).var(host.as_bytes()),
                 }
             }
             ToRelay::Lookup { request, from, node } => {
@@ -310,6 +328,10 @@ impl ToRelay {
                 w.u8(ATTACH).u8(*way).u64(address.0).u64(*token)
             }
             ToRelay::Detach { way } => w.u8(DETACH).u8(*way),
+            ToRelay::Host { request, address, on } => {
+                w.u8(HOST).u32(*request).u64(address.0).u8((*on).into())
+            }
+            ToRelay::Leave { address } => w.u8(LEAVE).u64(address.0),
         }
         .finish())
     }
@@ -324,9 +346,9 @@ impl ToRelay {
                 let access = match (r.u8()?, r.var(MAX_TOKEN)?) {
                     (0, []) => Access::Listed,
                     (1, token) => Access::Token(token.to_vec()),
-                    (2, pass) => {
-                        let pass = pass.try_into().map_err(|_| Error::Decode("bad pass"))?;
-                        Access::Invited(Pass(pass))
+                    (2, host) => {
+                        let host = host.try_into().map_err(|_| Error::Decode("bad host"))?;
+                        Access::Guest(NodeId::from_bytes(host))
                     }
                     _ => return Err(Error::Decode("bad access kind")),
                 };
@@ -342,10 +364,9 @@ impl ToRelay {
                 let (index, count, data) = (r.u8()?, r.u8()?, r.rest());
                 check_part(index, count, data.len(), PART_SIZE)?;
                 let document = match document {
-                    1 => Document::Certificate,
+                    1 => Document::Permit,
                     2 => Document::RevocationList,
                     3 => Document::Credential,
-                    4 => Document::Invitation,
                     _ => return Ok(None),
                 };
                 ToRelay::Upload { request, document, index, count, data: data.to_vec() }
@@ -356,6 +377,12 @@ impl ToRelay {
                 ToRelay::Attach { way: r.u8()?, address: RelayAddress(r.u64()?), token: r.u64()? }
             }
             DETACH => ToRelay::Detach { way: r.u8()? },
+            HOST => ToRelay::Host {
+                request: r.u32()?,
+                address: RelayAddress(r.u64()?),
+                on: read_flag(&mut r)?,
+            },
+            LEAVE => ToRelay::Leave { address: RelayAddress(r.u64()?) },
             _ => return Ok(None),
         };
         r.finish()?;
@@ -653,6 +680,10 @@ mod tests {
             ToRelay::Pong { nonce: 4 },
             ToRelay::Attach { way: 1, address, token: 6 },
             ToRelay::Detach { way: 2 },
+            ToRelay::Register { request: 1, access: Access::Guest(node) },
+            ToRelay::Host { request: 1, address, on: true },
+            ToRelay::Host { request: 1, address, on: false },
+            ToRelay::Leave { address },
         ] {
             check(m.clone(), &m.encode().unwrap(), ToRelay::decode);
         }
@@ -711,15 +742,15 @@ mod tests {
             assert_eq!(done, Some(data));
         }
         let long = vec![0; MAX_PARTS * PART_SIZE + 1];
-        assert_eq!(split(1, Document::Certificate, &long), Err(Error::TooLarge));
-        assert_eq!(split(1, Document::Certificate, &[]), Err(Error::TooLarge));
+        assert_eq!(split(1, Document::Permit, &long), Err(Error::TooLarge));
+        assert_eq!(split(1, Document::Permit, &[]), Err(Error::TooLarge));
     }
 
     #[test]
     fn irregular_parts_are_rejected() {
         let part = |index, count, len| ToRelay::Upload {
             request: 0,
-            document: Document::Certificate,
+            document: Document::Permit,
             index,
             count,
             data: vec![0; len],

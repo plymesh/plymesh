@@ -64,6 +64,20 @@ pub struct Hello {
     pub own: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<String>,
+    /// The same: whoever has the code in the answer may reach them, too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<Offer>,
+    /// The same: a code of another computer, which can then be given instead of a node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// Lets others use a command of the client with a code, as long as it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Offer {
+    /// Only the first computer that uses it.
+    #[serde(default)]
+    pub once: bool,
 }
 
 impl std::fmt::Debug for Hello {
@@ -113,6 +127,11 @@ pub struct Welcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     pub max_datagram: usize,
+    /// For [`Hello::offer`], and what the user should know about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl std::fmt::Debug for Welcome {

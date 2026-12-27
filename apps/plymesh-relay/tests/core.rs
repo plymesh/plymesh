@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{Client, NOW, TOKEN, certificate, key, member};
+use common::{Client, NOW, TOKEN, key, permit, unsigned};
 use plymesh_proto::attempt::Attempt;
 use plymesh_proto::carrier::Remote;
 use plymesh_proto::control::{
@@ -18,13 +18,13 @@ use plymesh_proto::control::{
 };
 use plymesh_proto::handshake::{Config, Decision, Purpose, Standing};
 use plymesh_proto::identity::{NodeId, SecretKey};
-use plymesh_proto::invite::{Invitation, InviteSecret};
+use plymesh_proto::issuer::{CLOCK_SKEW, IssuerKey, RevocationList};
 use plymesh_proto::listener::{Limits, Listener};
-use plymesh_proto::membership::{CLOCK_SKEW, NetworkKey, RevocationList};
 use plymesh_proto::session::Event;
 use plymesh_proto::{MAX_PACKET, RelayAddress, Relayed, Time};
 use plymesh_relay::core::{
-    Core, Group, GroupLimits, IDLE_TIMEOUT, REGISTER_TIMEOUT, Settings, Usage, hash_token,
+    Core, Group, GroupLimits, IDLE_TIMEOUT, MAX_GUESTS, REGISTER_TIMEOUT, Settings, Usage,
+    hash_token,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -36,7 +36,8 @@ fn settings() -> Settings {
         nodes: HashMap::new(),
         tokens: HashMap::from([(hash_token(TOKEN), None)]),
         access: UNLIMITED,
-        networks: HashMap::new(),
+        guests: true,
+        issuers: HashMap::new(),
         node_rate: 0,
         total_rate: 0,
         sessions: 100,
@@ -47,9 +48,9 @@ fn settings() -> Settings {
     }
 }
 
-fn with_networks(networks: &[&NetworkKey]) -> Settings {
-    let networks = networks.iter().map(|n| (n.id(), UNLIMITED)).collect();
-    Settings { networks, ..settings() }
+fn with_networks(networks: &[&IssuerKey]) -> Settings {
+    let issuers = networks.iter().map(|n| (n.id(), UNLIMITED)).collect();
+    Settings { issuers, ..settings() }
 }
 
 fn udp(n: u8) -> Remote {
@@ -146,15 +147,15 @@ impl Net {
         n.registered(request).ok_or_else(|| n.refused(request).expect("no answer"))
     }
 
-    fn join(&mut self, i: usize, certificate: &[u8]) -> Result<RelayAddress, Refusal> {
+    fn join(&mut self, i: usize, permit: &[u8]) -> Result<RelayAddress, Refusal> {
         let now = self.now;
-        let request = self.node(i).upload(Document::Certificate, certificate, now);
+        let request = self.node(i).upload(Document::Permit, permit, now);
         self.result(i, request)
     }
 
-    fn admitted(&mut self, i: usize, network: &NetworkKey) -> RelayAddress {
+    fn admitted(&mut self, i: usize, network: &IssuerKey) -> RelayAddress {
         let node = self.node(i).node();
-        self.join(i, &certificate(network, node)).unwrap()
+        self.join(i, &permit(network, node)).unwrap()
     }
 
     fn revoke(&mut self, i: usize, signed: &[u8]) -> Result<(), Refusal> {
@@ -168,13 +169,34 @@ impl Net {
         }
     }
 
-    fn invite(&mut self, i: usize, signed: &[u8]) -> Result<(), Refusal> {
+    fn host(&mut self, i: usize, at: RelayAddress, on: bool) -> Result<(), Refusal> {
         let now = self.now;
-        let request = self.node(i).upload(Document::Invitation, signed, now);
+        let request = self.node(i).host(at, on, now);
         self.settle();
         match self.node(i).answer(request).expect("no answer") {
             FromRelay::Accepted { .. } => Ok(()),
             FromRelay::Refused { reason, .. } => Err(*reason),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Becomes the guest of another node.
+    fn visit(&mut self, i: usize, host: usize) -> Result<RelayAddress, Refusal> {
+        let host = self.node(host).node();
+        self.register(i, Access::Guest(host))
+    }
+
+    /// Admitted with a permit that allows guests.
+    fn admitted_host(&mut self, i: usize, issuer: &IssuerKey) -> RelayAddress {
+        let mut p = unsigned(self.node(i).node(), 1);
+        p.may_host = true;
+        self.join(i, &issuer.permit(&p).unwrap()).unwrap()
+    }
+
+    fn found(&mut self, from: (usize, RelayAddress), node: usize) -> Option<RelayAddress> {
+        let node = self.node(node).node();
+        match self.lookup(from.0, from.1, node) {
+            FromRelay::Found { address, .. } => address,
             other => panic!("{other:?}"),
         }
     }
@@ -201,11 +223,11 @@ impl Net {
     }
 }
 
-fn network() -> NetworkKey {
-    NetworkKey::generate().unwrap()
+fn network() -> IssuerKey {
+    IssuerKey::generate().unwrap()
 }
 
-fn list(network: &NetworkKey, sequence: u64, revoked: &[(NodeId, u64)]) -> Vec<u8> {
+fn list(network: &IssuerKey, sequence: u64, revoked: &[(NodeId, u64)]) -> Vec<u8> {
     let revoked = BTreeMap::from_iter(revoked.iter().copied());
     network.revoke(&RevocationList::new(sequence, revoked)).unwrap()
 }
@@ -340,7 +362,7 @@ fn a_public_relay_admits_anyone_but_not_to_networks() {
     let a = net.connect(udp(1));
     assert!(net.register(a, Access::Listed).is_ok());
     let node = net.node(a).node();
-    assert_eq!(net.join(a, &certificate(&network(), node)), Err(Refusal::NotAllowed));
+    assert_eq!(net.join(a, &permit(&network(), node)), Err(Refusal::NotAllowed));
 }
 
 /// A node that is asked to connect to one relay by another cannot be made to register
@@ -589,25 +611,25 @@ fn a_node_can_be_in_two_networks_at_once() {
 }
 
 #[test]
-fn bad_certificates_are_refused() {
+fn bad_permits_are_refused() {
     let (red, blue) = (network(), network());
     let mut net = Net::new(with_networks(&[&red]));
     let a = net.connect(udp(1));
     let node = net.node(a).node();
-    let good = certificate(&red, node);
-    let other_node = certificate(&red, key().node_id());
-    let mut forged = certificate(&blue, node);
+    let good = permit(&red, node);
+    let other_node = permit(&red, key().node_id());
+    let mut forged = permit(&blue, node);
     // Claims to be from `red`, with keys and signature of `blue`.
     forged[..34].copy_from_slice(&good[..34]);
     let mut damaged = good.clone();
     *damaged.last_mut().unwrap() ^= 1;
-    for bad in [&other_node, &certificate(&blue, node), &forged, &damaged, &vec![0; 5000]] {
+    for bad in [&other_node, &permit(&blue, node), &forged, &damaged, &vec![0; 5000]] {
         assert_eq!(net.join(a, bad), Err(Refusal::NotAllowed));
     }
-    let signed = |change: fn(&mut plymesh_proto::membership::Member)| {
-        let mut m = member(node, 1);
+    let signed = |change: fn(&mut plymesh_proto::issuer::Permit)| {
+        let mut m = unsigned(node, 1);
         change(&mut m);
-        red.admit(&m).unwrap()
+        red.permit(&m).unwrap()
     };
     let expired = signed(|m| m.not_after = NOW - CLOCK_SKEW);
     assert_eq!(net.join(a, &expired), Err(Refusal::NotValidNow));
@@ -618,22 +640,22 @@ fn bad_certificates_are_refused() {
 }
 
 #[test]
-fn registration_ends_when_the_certificate_expires() {
+fn registration_ends_when_the_permit_expires() {
     let red = network();
     let mut net = Net::new(with_networks(&[&red]));
     let [a, b] = [1, 2].map(|n| net.connect(udp(n)));
-    let mut m = member(net.node(a).node(), 1);
+    let mut m = unsigned(net.node(a).node(), 1);
     m.not_after = NOW + 5 - CLOCK_SKEW;
-    let (at_a, at_b) = (net.join(a, &red.admit(&m).unwrap()).unwrap(), net.admitted(b, &red));
+    let (at_a, at_b) = (net.join(a, &red.permit(&m).unwrap()).unwrap(), net.admitted(b, &red));
     net.wait(4 * SECOND);
     assert!(net.passes((a, at_a), (b, at_b)));
     net.wait(2 * SECOND);
     assert!(!net.passes((a, at_a), (b, at_b)));
     let notice = FromRelay::Removed { address: at_a, reason: Refusal::NotValidNow };
     assert!(net.node(a).messages.contains(&notice));
-    // A new certificate continues in the same session, at the same address.
-    m = member(m.node, 2);
-    assert_eq!(net.join(a, &red.admit(&m).unwrap()), Ok(at_a));
+    // A new permit continues in the same session, at the same address.
+    m = unsigned(m.node, 2);
+    assert_eq!(net.join(a, &red.permit(&m).unwrap()), Ok(at_a));
     assert!(net.passes((a, at_a), (b, at_b)));
 }
 
@@ -642,10 +664,10 @@ fn renewing_before_expiry_keeps_the_registration() {
     let red = network();
     let mut net = Net::new(with_networks(&[&red]));
     let [a, b] = [1, 2].map(|n| net.connect(udp(n)));
-    let mut m = member(net.node(a).node(), 1);
+    let mut m = unsigned(net.node(a).node(), 1);
     m.not_after = NOW + 5 - CLOCK_SKEW;
-    let (at_a, at_b) = (net.join(a, &red.admit(&m).unwrap()).unwrap(), net.admitted(b, &red));
-    assert_eq!(net.join(a, &red.admit(&member(m.node, 2)).unwrap()), Ok(at_a));
+    let (at_a, at_b) = (net.join(a, &red.permit(&m).unwrap()).unwrap(), net.admitted(b, &red));
+    assert_eq!(net.join(a, &red.permit(&unsigned(m.node, 2)).unwrap()), Ok(at_a));
     net.wait(10 * SECOND);
     assert!(net.passes((a, at_a), (b, at_b)));
 }
@@ -663,23 +685,23 @@ fn revocation_takes_effect_at_once() {
     let signed = list(&red, 5, &[(node, 1)]);
     assert_eq!(net.revoke(b, &signed), Ok(()));
     let saved = net.relay.take_revocation_lists();
-    assert_eq!((saved.len(), saved[0].network, &saved[0].signed), (1, red.id(), &signed));
+    assert_eq!((saved.len(), saved[0].issuer, &saved[0].signed), (1, red.id(), &signed));
 
     assert!(!net.passes((a, at_a), (b, at_b)) && !net.passes((b, at_b), (a, at_a)));
     assert!(net.passes((b, at_b), (c, at_c)), "others are not affected");
     assert!(net.passes((a, a_blue), (b, b_blue)), "nor are other networks");
     let notice = FromRelay::Removed { address: at_a, reason: Refusal::Revoked };
     assert_eq!(net.node(a).messages.iter().filter(|m| **m == notice).count(), 1);
-    assert_eq!(net.join(a, &certificate(&red, node)), Err(Refusal::Revoked));
+    assert_eq!(net.join(a, &permit(&red, node)), Err(Refusal::Revoked));
 
     // An older list, or one with the same number, does not bring the node back.
     for sequence in [4, 5] {
         assert_eq!(net.revoke(b, &list(&red, sequence, &[])), Ok(()));
-        assert_eq!(net.join(a, &certificate(&red, node)), Err(Refusal::Revoked));
+        assert_eq!(net.join(a, &permit(&red, node)), Err(Refusal::Revoked));
     }
     assert!(net.relay.take_revocation_lists().is_empty());
-    // A newer certificate does.
-    assert_eq!(net.join(a, &red.admit(&member(node, 2)).unwrap()), Ok(at_a));
+    // A newer permit does.
+    assert_eq!(net.join(a, &red.permit(&unsigned(node, 2)).unwrap()), Ok(at_a));
     assert!(net.passes((a, at_a), (b, at_b)));
 }
 
@@ -690,7 +712,7 @@ fn repeating_the_request_after_a_revocation_does_not_look_successful() {
     let [a, b] = [1, 2].map(|n| net.connect(udp(n)));
     net.admitted(b, &red);
     let node = net.node(a).node();
-    let parts = split(77, Document::Certificate, &certificate(&red, node)).unwrap();
+    let parts = split(77, Document::Permit, &permit(&red, node)).unwrap();
     let send_parts = |net: &mut Net| {
         let now = net.now;
         parts.iter().for_each(|p| net.node(a).send(p, now));
@@ -722,95 +744,157 @@ fn only_members_can_revoke() {
     assert!(net.relay.take_revocation_lists().is_empty());
 }
 
-// Invitations
+// Guests
 
 #[test]
-fn invited_nodes_only_reach_the_member_that_invited_them() {
+fn guests_only_reach_their_host() {
     let red = network();
     let mut net = Net::new(with_networks(&[&red]));
-    let [admin, b, new, other] = [1, 2, 3, 4].map(|n| net.connect(udp(n)));
-    let (at_admin, at_b) = (net.admitted(admin, &red), net.admitted(b, &red));
-    let node = net.node(admin).node();
-    let [pass, second] = [(); 2].map(|()| InviteSecret::generate().unwrap().pass());
-    assert_eq!(net.register(new, Access::Invited(pass)), Err(Refusal::NotAllowed));
-    for p in [&pass, &second] {
-        assert_eq!(
-            net.invite(admin, &red.invite(&Invitation::new(p, node, NOW + 60)).unwrap()),
-            Ok(())
-        );
+    let [host, b, c, d] = [1, 2, 3, 4].map(|n| net.connect(udp(n)));
+    let (at_host, at_b) = (net.admitted_host(host, &red), net.admitted(b, &red));
+    // Not before the host wants it.
+    assert_eq!(net.visit(c, host), Err(Refusal::NotRegistered));
+    assert_eq!(net.host(host, at_host, true), Ok(()));
+    let (at_c, at_d) = (net.visit(c, host).unwrap(), net.visit(d, host).unwrap());
+    for guest in [(c, at_c), (d, at_d)] {
+        assert!(net.passes(guest, (host, at_host)) && net.passes((host, at_host), guest));
+        assert!(!net.passes(guest, (b, at_b)) && !net.passes((b, at_b), guest));
     }
-    let at_new = net.register(new, Access::Invited(pass)).unwrap();
-    let at_other = net.register(other, Access::Invited(second)).unwrap();
-    assert!(net.passes((new, at_new), (admin, at_admin)));
-    assert!(net.passes((admin, at_admin), (new, at_new)));
-    for (a, b) in [((new, at_new), (b, at_b)), ((new, at_new), (other, at_other))] {
-        assert!(!net.passes(a, b) && !net.passes(b, a));
+    assert!(!net.passes((c, at_c), (d, at_d)));
+    // They cannot find out who else is there, and others do not find them.
+    assert_eq!(net.found((c, at_c), host), Some(at_host));
+    for (from, node) in [((c, at_c), b), ((c, at_c), d), ((b, at_b), c), ((host, at_host), c)] {
+        assert_eq!(net.found(from, node), None);
     }
-    // It cannot find out who else is there, and others do not find it.
-    let (id_b, id_new) = (net.node(b).node(), net.node(new).node());
-    for (from, at, who, expected) in [
-        (new, at_new, node, Some(at_admin)),
-        (new, at_new, id_b, None),
-        (b, at_b, id_new, None),
-        (admin, at_admin, id_new, None),
-    ] {
-        let found = net.lookup(from, at, who);
-        assert!(matches!(found, FromRelay::Found { address, .. } if address == expected));
-    }
-    // Nor can it invite others, or revoke.
-    let more = red.invite(&Invitation::new(&second, id_new, NOW + 60)).unwrap();
-    assert_eq!(net.invite(new, &more), Err(Refusal::NotAllowed));
-    assert_eq!(net.revoke(new, &list(&red, 1, &[])), Err(Refusal::NotAllowed));
+    // Nor can they have guests, revoke, or be guests of others.
+    assert_eq!(net.host(c, at_c, true), Err(Refusal::NotAllowed));
+    assert_eq!(net.revoke(c, &list(&red, 1, &[])), Err(Refusal::NotAllowed));
+    assert_eq!(net.visit(c, b), Err(Refusal::NotRegistered));
+    assert_eq!(net.visit(c, d), Err(Refusal::NotRegistered));
+    assert_eq!(net.visit(host, host), Err(Refusal::NotAllowed));
 
-    // With a certificate, it is a member like others, at the same address.
-    assert_eq!(net.admitted(new, &red), at_new);
-    assert!(net.passes((new, at_new), (b, at_b)) && net.passes((b, at_b), (new, at_new)));
-    assert_eq!(net.register(new, Access::Invited(pass)), Err(Refusal::NotAllowed));
-    assert!(net.passes((new, at_new), (b, at_b)));
+    // With a permit, a node is in the group, too. It stays a guest as long as it wants.
+    let member = (c, net.admitted(c, &red));
+    assert_ne!(member.1, at_c);
+    assert!(net.passes(member, (b, at_b)) && net.passes((b, at_b), member));
+    assert!(net.passes((c, at_c), (host, at_host)) && !net.passes((c, at_c), (b, at_b)));
+    let now = net.now;
+    net.node(c).send(&ToRelay::Leave { address: at_c }, now);
+    assert!(!net.passes((c, at_c), (host, at_host)));
+    assert!(net.passes(member, (host, at_host)));
 }
 
 #[test]
-fn invitations_end() {
+fn guests_leave_with_their_host() {
     let red = network();
     let mut net = Net::new(with_networks(&[&red]));
-    let [admin, a, b] = [1, 2, 3].map(|n| net.connect(udp(n)));
-    let at_admin = net.admitted(admin, &red);
-    let node = net.node(admin).node();
-    let pass = InviteSecret::generate().unwrap().pass();
-    let signed = |end| red.invite(&Invitation::new(&pass, node, end)).unwrap();
-    assert_eq!(net.invite(admin, &signed(NOW)), Err(Refusal::NotValidNow));
-    assert_eq!(net.invite(admin, &signed(NOW + 5)), Ok(()));
-    // Repeating it, for example after a new connection, changes nothing.
-    assert_eq!(net.invite(admin, &signed(NOW + 5)), Ok(()));
-    let at_a = net.register(a, Access::Invited(pass)).unwrap();
-    // Only one node at a time.
-    let at_b = net.register(b, Access::Invited(pass)).unwrap();
-    assert!(!net.passes((a, at_a), (admin, at_admin)));
-    assert!(net.passes((b, at_b), (admin, at_admin)));
-    let notice = FromRelay::Removed { address: at_a, reason: Refusal::NotAllowed };
-    assert!(net.node(a).messages.contains(&notice));
-    net.wait(6 * SECOND);
-    assert!(!net.passes((b, at_b), (admin, at_admin)));
-    assert!(net.register(a, Access::Invited(pass)).is_err());
+    let [host, b, guest] = [1, 2, 3].map(|n| net.connect(udp(n)));
+    let (at_host, _) = (net.admitted_host(host, &red), net.admitted(b, &red));
+    let mut removed = 0;
+    for way in 0..4 {
+        assert_eq!(net.host(host, at_host, true), Ok(()));
+        // Repeating it changes nothing.
+        let at_guest = net.visit(guest, host).unwrap();
+        assert_eq!(net.host(host, at_host, true), Ok(()));
+        assert!(net.passes((guest, at_guest), (host, at_host)));
+        let node = net.node(host).node();
+        match way {
+            0 => assert_eq!(net.host(host, at_host, false), Ok(())),
+            // The host may not have guests any more.
+            1 => assert_eq!(net.join(host, &red.permit(&unsigned(node, 2)).unwrap()), Ok(at_host)),
+            2 => {
+                let now = net.now;
+                net.node(host).send(&ToRelay::Leave { address: at_host }, now);
+                net.settle();
+            }
+            _ => assert_eq!(net.revoke(b, &list(&red, 1, &[(node, 2)])), Ok(())),
+        }
+        assert!(!net.passes((guest, at_guest), (host, at_host)));
+        let notice = FromRelay::Removed { address: at_guest, reason: Refusal::NotRegistered };
+        removed += 1;
+        let count = net.node(guest).messages.iter().filter(|m| **m == notice).count();
+        assert_eq!(count, removed, "{way}");
+        assert_eq!(net.visit(guest, host), Err(Refusal::NotRegistered));
+        if way < 3 {
+            assert_eq!(net.admitted_host(host, &red), at_host);
+        }
+    }
+    assert_eq!(net.relay.registrations(), 1);
 }
 
 #[test]
-fn only_members_can_invite() {
-    let (red, blue) = (network(), network());
-    let mut net = Net::new(with_networks(&[&red, &blue]));
-    let [a, b, c, d] = [1, 2, 3, 4].map(|n| net.connect(udp(n)));
-    net.admitted(a, &red);
-    net.admitted(b, &blue);
-    let pass = InviteSecret::generate().unwrap().pass();
-    let invitation = Invitation::new(&pass, net.node(a).node(), NOW + 60);
-    let signed = red.invite(&invitation).unwrap();
-    for i in [b, c] {
-        assert_eq!(net.invite(i, &signed), Err(Refusal::NotAllowed));
+fn renewing_a_permit_keeps_the_guests() {
+    let red = network();
+    let mut net = Net::new(with_networks(&[&red]));
+    let [host, guest] = [1, 2].map(|n| net.connect(udp(n)));
+    let at_host = net.admitted_host(host, &red);
+    net.host(host, at_host, true).unwrap();
+    let at_guest = net.visit(guest, host).unwrap();
+    let mut p = unsigned(net.node(host).node(), 2);
+    p.may_host = true;
+    assert_eq!(net.join(host, &red.permit(&p).unwrap()), Ok(at_host));
+    assert!(net.passes((guest, at_guest), (host, at_host)));
+}
+
+#[test]
+fn not_everyone_may_have_guests() {
+    let red = network();
+    for guests in [true, false] {
+        let mut net = Net::new(Settings { guests, ..with_networks(&[&red]) });
+        let [a, b, c, guest] = [1, 2, 3, 4].map(|n| net.connect(udp(n)));
+        let at_a = net.token(a);
+        let expected = if guests { Ok(()) } else { Err(Refusal::NotAllowed) };
+        assert_eq!(net.host(a, at_a, true), expected);
+        assert_eq!(net.visit(guest, a).is_ok(), guests);
+        // For others, their permit tells.
+        let (at_b, at_c) = (net.admitted(b, &red), net.admitted_host(c, &red));
+        assert_eq!(net.host(b, at_b, true), Err(Refusal::NotAllowed));
+        assert_eq!(net.host(c, at_c, true), Ok(()));
+        assert_eq!(net.host(b, at_c, true), Err(Refusal::NotRegistered), "not its own");
     }
-    let mut forged = blue.invite(&invitation).unwrap();
-    forged[..34].copy_from_slice(&signed[..34]);
-    assert_eq!(net.invite(a, &forged), Err(Refusal::NotAllowed));
-    assert_eq!(net.register(d, Access::Invited(pass)), Err(Refusal::NotAllowed));
+}
+
+/// Strangers can become guests, but do not get in the way of others for long.
+#[test]
+fn guests_are_limited() {
+    let mut net = Net::new(Settings { sessions: 1000, ..settings() });
+    let host = net.connect(udp(200));
+    let at_host = net.token(host);
+    net.host(host, at_host, true).unwrap();
+    let guests: Vec<_> = (0..MAX_GUESTS as u8).map(|n| net.connect(udp(n + 1))).collect();
+    let at: Vec<_> = guests.iter().map(|g| net.visit(*g, host).unwrap()).collect();
+    let late = net.connect(udp(201));
+    assert_eq!(net.visit(late, host), Err(Refusal::Busy));
+    for _ in 0..3 {
+        net.wait(11 * SECOND);
+        // All but the second one are in use.
+        for i in (0..guests.len()).filter(|i| *i != 1) {
+            match i % 2 {
+                0 => assert!(net.passes((guests[i], at[i]), (host, at_host))),
+                _ => assert!(net.passes((host, at_host), (guests[i], at[i]))),
+            }
+        }
+    }
+    let late = net.connect(udp(202));
+    let at_late = net.visit(late, host).unwrap();
+    assert!(net.passes((late, at_late), (host, at_host)));
+    assert!(!net.passes((guests[1], at[1]), (host, at_host)));
+    assert!(net.passes((guests[0], at[0]), (host, at_host)));
+    assert_eq!(net.visit(guests[1], host), Err(Refusal::Busy));
+}
+
+/// Guests use what the host may send, however many there are.
+#[test]
+fn guests_count_for_their_host() {
+    let mut net = Net::new(Settings { node_rate: 1_000_000, ..settings() });
+    let [host, a, b, other] = [1, 2, 3, 4].map(|n| net.connect(udp(n)));
+    let (at_host, at_other) = (net.token(host), net.token(other));
+    net.host(host, at_host, true).unwrap();
+    let (at_a, at_b) = (net.visit(a, host).unwrap(), net.visit(b, host).unwrap());
+    while net.passes((a, at_a), (host, at_host)) {}
+    assert!(!net.passes((b, at_b), (host, at_host)));
+    assert!(!net.passes((host, at_host), (other, at_other)));
+    assert!(net.passes((other, at_other), (host, at_host)));
 }
 
 #[test]
@@ -824,10 +908,10 @@ fn restored_lists_are_in_effect_and_never_go_back() {
     // The configuration may no longer contain a network.
     net.relay.restore(&list(&network(), 1, &[])).unwrap();
     assert!(net.relay.restore(b"damaged").is_err());
-    assert_eq!(net.join(a, &certificate(&red, node)), Err(Refusal::Revoked));
+    assert_eq!(net.join(a, &permit(&red, node)), Err(Refusal::Revoked));
     let now = net.now;
-    let new = red.admit(&member(node, 2)).unwrap();
-    let request = net.node(a).upload(Document::Certificate, &new, now);
+    let new = red.permit(&unsigned(node, 2)).unwrap();
+    let request = net.node(a).upload(Document::Permit, &new, now);
     net.settle();
     let answer = net.node(a).answer(request).unwrap();
     assert!(matches!(answer, FromRelay::Registered { revocations: 5, .. }), "{answer:?}");
@@ -1100,7 +1184,7 @@ fn strangers_may_only_upload_small_documents() {
     let a = net.connect(udp(1));
     let now = net.now;
     for (request, document, size) in
-        [(1, Document::Certificate, 9 * 1152), (2, Document::RevocationList, 2 * 1152)]
+        [(1, Document::Permit, 9 * 1152), (2, Document::RevocationList, 2 * 1152)]
     {
         let parts = split(request, document, &vec![0; size]).unwrap();
         net.node(a).send(&parts[0], now);
@@ -1176,11 +1260,11 @@ fn one_address_cannot_connect_too_often() {
 fn the_number_of_nodes_is_limited() {
     let (red, blue) = (network(), network());
     let mut s = with_networks(&[&red, &blue]);
-    s.networks.insert(red.id(), GroupLimits { nodes: 2, ..UNLIMITED });
+    s.issuers.insert(red.id(), GroupLimits { nodes: 2, ..UNLIMITED });
     s.sessions = 4;
     let mut net = Net::new(s);
     let n: Vec<_> = (1..=6).map(|n| net.connect(udp(n))).collect();
-    let certs: Vec<_> = n.iter().map(|i| certificate(&red, net.nodes[*i].1.node())).collect();
+    let certs: Vec<_> = n.iter().map(|i| permit(&red, net.nodes[*i].1.node())).collect();
     net.join(n[0], &certs[0]).unwrap();
     net.join(n[1], &certs[1]).unwrap();
     assert_eq!(net.join(n[2], &certs[2]), Err(Refusal::Busy));
@@ -1188,7 +1272,7 @@ fn the_number_of_nodes_is_limited() {
     // Another network has its own limit, but the relay has one, too.
     net.admitted(n[2], &blue);
     net.admitted(n[3], &blue);
-    let cert = certificate(&blue, net.node(n[4]).node());
+    let cert = permit(&blue, net.node(n[4]).node());
     assert_eq!(net.join(n[4], &cert), Err(Refusal::Busy));
     net.admitted(n[0], &blue);
     // Whoever leaves makes room.
@@ -1218,7 +1302,7 @@ fn throughput(net: &mut Net, from: (usize, RelayAddress), to: (usize, RelayAddre
 fn a_network_at_its_limit_does_not_affect_others() {
     let (red, blue) = (network(), network());
     let mut s = with_networks(&[&red, &blue]);
-    s.networks.insert(red.id(), GroupLimits { rate: 1_000_000, ..UNLIMITED });
+    s.issuers.insert(red.id(), GroupLimits { rate: 1_000_000, ..UNLIMITED });
     let mut net = Net::new(s);
     let [a, b, c, d] = [1, 2, 3, 4].map(|n| net.connect(udp(n)));
     let (at_a, at_b) = (net.admitted(a, &red), net.admitted(b, &red));
@@ -1237,7 +1321,7 @@ fn usage_is_counted() {
         [[1_000_000, 0, 0], [0, 1_000_000, 0], [0, 0, 1_000_000]].into_iter().enumerate()
     {
         let mut s = with_networks(&[&red]);
-        s.networks.insert(red.id(), GroupLimits { rate: group, ..UNLIMITED });
+        s.issuers.insert(red.id(), GroupLimits { rate: group, ..UNLIMITED });
         let mut net = Net::new(Settings { node_rate: node, total_rate: relay, ..s });
         let [a, b, c] = [1, 2, 3].map(|n| net.connect(udp(n)));
         let (at_a, at_b, at_c) = (net.admitted(a, &red), net.admitted(b, &red), net.token(c));
@@ -1250,7 +1334,7 @@ fn usage_is_counted() {
                 assert_eq!((nodes, usage), (1, Usage::default()));
                 continue;
             }
-            assert_eq!((group, nodes), (Group::Network(red.id()), 2));
+            assert_eq!((group, nodes), (Group::Issuer(red.id()), 2));
             let overhead = Relayed::OVERHEAD as u64;
             assert_eq!(usage.forwarded.bytes, arrived + usage.forwarded.packets * overhead);
             for (i, dropped) in usage.over_limit.iter().enumerate() {
@@ -1304,7 +1388,7 @@ fn limits_apply_alone_and_together() {
     let red = network();
     let (fast, slow_token) = (key(), b"a token for guests");
     let mut s = with_networks(&[&red]);
-    s.networks.insert(red.id(), GroupLimits { node_rate: Some(3 * MB), ..UNLIMITED });
+    s.issuers.insert(red.id(), GroupLimits { node_rate: Some(3 * MB), ..UNLIMITED });
     s.nodes.insert(fast.node_id(), Some(8 * MB));
     s.tokens.insert(hash_token(slow_token), Some(MB));
     s.node_rate = 5 * MB;
@@ -1335,7 +1419,7 @@ fn limits_apply_alone_and_together() {
     };
     run(&s, [5.0, 1.0, 3.0, 8.0, 8.0], 8.0);
     // The group and the relay are slower than some of the nodes.
-    s.networks.insert(red.id(), GroupLimits { rate: 2 * MB, node_rate: Some(3 * MB), ..UNLIMITED });
+    s.issuers.insert(red.id(), GroupLimits { rate: 2 * MB, node_rate: Some(3 * MB), ..UNLIMITED });
     s.access.rate = 6 * MB;
     let (mut net, all) = run(&s, [5.0, 1.0, 2.0, 6.0, 2.0], 8.0);
     net.wait(SECOND);
@@ -1383,7 +1467,7 @@ fn nodes_learn_their_limit() {
     let red = network();
     let mut s = with_networks(&[&red]);
     s.node_rate = 7;
-    s.networks.insert(red.id(), GroupLimits { node_rate: Some(0), ..UNLIMITED });
+    s.issuers.insert(red.id(), GroupLimits { node_rate: Some(0), ..UNLIMITED });
     let mut net = Net::new(s);
     let limit = |net: &mut Net, i: usize| match net.node(i).messages.last() {
         Some(FromRelay::Registered { limit, .. }) => *limit,
@@ -1421,7 +1505,7 @@ fn a_node_cannot_register_in_too_many_networks() {
         net.admitted(a, k);
         net.wait(SECOND);
     }
-    let cert = certificate(&keys[16], net.node(a).node());
+    let cert = permit(&keys[16], net.node(a).node());
     assert_eq!(net.join(a, &cert), Err(Refusal::Busy));
 }
 

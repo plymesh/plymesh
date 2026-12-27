@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use plymesh::proto::membership::{NetworkId, Subnet};
 use plymesh::{NodeId, RecvStream, SendStream};
 use plymesh_netstack::{Datagram, Echo, Packet, Parts, split};
+use plymesh_network::{NetworkId, Subnet};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};

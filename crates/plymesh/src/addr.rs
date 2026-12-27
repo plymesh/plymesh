@@ -7,7 +7,6 @@ use std::str::FromStr;
 
 use plymesh_proto::control::{MAX_CREDENTIAL, MAX_TOKEN};
 use plymesh_proto::identity::NodeId;
-use plymesh_proto::invite::Pass;
 
 /// A relay. The text form is `<node ID>@<host>:<port>`, with further addresses
 /// separated by commas. Between them can be `<name>=<value>`, which is ignored, for ways to
@@ -170,36 +169,13 @@ pub enum Access {
     Listed,
     /// A secret from the operator of the relay.
     Token(String),
-    /// A certificate from the administrator of a network that the relay serves. The
-    /// relay connects this node only with others of that network.
-    Certificate(Vec<u8>),
+    /// A [`Permit`](crate::proto::issuer::Permit) from an issuer that the relay knows. The relay
+    /// connects this node only with others that have one from the same issuer.
+    Permit(Vec<u8>),
     /// Something that a service of the relay's operator understands, for example a token from
     /// a login. There can be one for each relay. It can expire, see
     /// [`credential_expired`](crate::Endpoint::credential_expired).
     Credential(String),
-    /// Somebody has invited this node to a network that the relay serves. It can only reach that
-    /// member until it has a certificate.
-    Invited(Pass),
-}
-
-/// Something about a network that a relay should know, signed by the network key. It is only
-/// accepted from members, so the relay needs an [`Access::Certificate`] of the same network.
-#[derive(Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Notice {
-    /// See [`RevocationList`](crate::proto::membership::RevocationList).
-    RevocationList(Vec<u8>),
-    /// See [`Invitation`](crate::proto::invite::Invitation).
-    Invitation(Vec<u8>),
-}
-
-impl fmt::Debug for Notice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::RevocationList(_) => "RevocationList(..)",
-            Self::Invitation(_) => "Invitation(..)",
-        })
-    }
 }
 
 impl fmt::Debug for Access {
@@ -207,9 +183,8 @@ impl fmt::Debug for Access {
         f.write_str(match self {
             Access::Listed => "Listed",
             Access::Token(_) => "Token(..)",
-            Access::Certificate(_) => "Certificate(..)",
+            Access::Permit(_) => "Permit(..)",
             Access::Credential(_) => "Credential(..)",
-            Access::Invited(_) => "Invited(..)",
         })
     }
 }
@@ -223,9 +198,9 @@ impl Access {
 
     fn is_valid(&self) -> bool {
         match self {
-            Access::Listed | Access::Invited(_) => true,
+            Access::Listed => true,
             Access::Token(t) => t.len() <= MAX_TOKEN,
-            Access::Certificate(c) => !c.is_empty() && c.len() <= 9000,
+            Access::Permit(c) => !c.is_empty() && c.len() <= 9000,
             Access::Credential(c) => !c.is_empty() && c.len() <= MAX_CREDENTIAL,
         }
     }

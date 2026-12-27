@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use plymesh::proto::membership::NetworkId;
 use plymesh::{NodeId, RecvStream, SendStream};
 use plymesh_netstack::{
     Packer, Packet, Progress, Segment, Tcp, Unreachable, limit_segments, refusal, unreachable,
 };
+use plymesh_network::NetworkId;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;

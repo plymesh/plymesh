@@ -65,14 +65,23 @@ fn relay(r: &RelayStatus) -> Finding {
 fn network(n: &NetworkStatus, has_relays: bool) -> Vec<Finding> {
     let name = &n.name;
     if n.is_removed {
-        let help = "join again with a new invitation, or use \"network leave\"";
+        let help = "join again with a new code, or use \"network leave\"";
         return vec![bad(format!("{name}: this computer has been removed"), help)];
     }
     let mut all = Vec::new();
-    if n.days_left < SOON && !n.is_admin {
+    match &n.control_error {
+        None => all.push(good(format!("{name}: in contact with the program that manages it"))),
+        Some(error) => {
+            let text = format!("{name}: cannot reach the program that manages it: {error}");
+            let help = "everything continues without it, but nothing new arrives, and nobody can \
+                        join. Check whether plymesh-control runs there";
+            all.push(bad(text, help));
+        }
+    }
+    if n.days_left < SOON {
         let text = format!("{name}: the certificate of this computer ends in {} days", n.days_left);
-        let help = "make sure that the computer that manages the network runs and can be reached. \
-                    Then it is renewed. If the date of this computer is wrong, correct it";
+        let help = "make sure that the program that manages the network can be reached. Then it is \
+                    renewed. If the date of this computer is wrong, correct it";
         all.push(bad(text, help));
     }
     match (&n.interface, &n.interface_error) {
@@ -103,8 +112,8 @@ fn network(n: &NetworkStatus, has_relays: bool) -> Vec<Finding> {
         let help = match has_relays {
             true => "they may be off. If not, run \"doctor\" there",
             false => {
-                "they may be off, or not in the same local network. Then a relay is necessary, \
-                 which the computer that manages the network needs in its configuration"
+                "they may be off, or not in the same local network. Then the network needs a \
+                 relay, see \"plymesh-control relay add\""
             }
         };
         all.push(bad(format!("{name}: cannot reach {shown}{more}"), help));
@@ -194,7 +203,6 @@ mod tests {
             name: name.into(),
             node: String::new(),
             addresses: vec!["127.0.0.1".into()],
-            is_admin: false,
             is_own: name == "own",
             route: route.map(str::to_owned),
             is_on_demand: false,
@@ -206,10 +214,10 @@ mod tests {
             name: "home".into(),
             id: String::new(),
             range: "127.0.0.0/8".into(),
-            is_admin: false,
+            control: Some("direct".into()),
+            control_error: None,
             is_removed: false,
             days_left: 100,
-            invitations: 0,
             interface: Some("x".into()),
             interface_error: None,
             zone: None,
@@ -265,7 +273,7 @@ mod tests {
         let n = &mut reply.networks[0];
         n.members.push(member("laptop", None));
         n.members.push(MemberStatus { is_on_demand: true, ..member("phone", None) });
-        n.days_left = 3;
+        (n.days_left, n.control_error) = (3, Some("it does not answer".into()));
         // Nobody has an interface for these.
         n.range = "192.0.2.0/24".into();
         n.names_error = Some("no reason".into());
@@ -273,6 +281,7 @@ mod tests {
         let expected = [
             "relay two:443: it is full",
             "hoem",
+            "manages it: it does not answer",
             "ends in 3 days",
             "reach laptop",
             "somewhere else",

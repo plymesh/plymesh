@@ -1,0 +1,31 @@
+# Used by scripts/package.sh, which replaces the variables.
+name: plymesh-control
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+section: net
+priority: optional
+maintainer: Plymesh <plymesh@users.noreply.github.com>
+description: |
+  Manages networks of computers that use plymesh-client
+  Decides who can join, and tells members about each other. Their data does not
+  pass through it, and they stay connected without it.
+homepage: https://github.com/plymesh/plymesh
+license: MIT
+contents:
+  - src: ${FILES}/plymesh-control
+    dst: /usr/bin/plymesh-control
+  - src: ${FILES}/plymesh-control.toml
+    dst: /usr/share/doc/plymesh-control/config.toml
+    file_info: { mode: 0644 }
+  - src: ${FILES}/LICENSE
+    dst: /usr/share/doc/plymesh-control/copyright
+    file_info: { mode: 0644 }
+  - src: ${FILES}/THIRD-PARTY-LICENSES.txt
+    dst: /usr/share/doc/plymesh-control/THIRD-PARTY-LICENSES.txt
+    file_info: { mode: 0644 }
+scripts:
+  postinstall: ${SCRIPTS}/postinstall.sh
+  preremove: ${SCRIPTS}/preremove.sh
+  postremove: ${SCRIPTS}/postremove.sh

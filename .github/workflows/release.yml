@@ -6,7 +6,7 @@ on:
   push:
     tags: ['v*']
   pull_request:
-    paths: ['packaging/**', 'scripts/**', '.github/workflows/release.yml', 'apps/plymesh-client/src/service/**']
+    paths: ['packaging/**', 'scripts/**', '.github/workflows/release.yml', 'crates/plymesh-system/**']
   workflow_dispatch:
 
 permissions:
@@ -26,12 +26,13 @@ jobs:
       - run: >
           docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/${{ matrix.image }}
           sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal &&
-          . "$HOME/.cargo/env" && cargo build --release --locked -p plymesh-client -p plymesh-relay'
+          . "$HOME/.cargo/env" && cargo build --release --locked -p plymesh-client -p plymesh-control -p plymesh-relay'
       - uses: actions/upload-artifact@v7
         with:
           name: programs-${{ matrix.target }}
           path: |
             target/release/plymesh-client
+            target/release/plymesh-control
             target/release/plymesh-relay
 
   windows:
@@ -39,12 +40,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo build --release --locked -p plymesh-client -p plymesh-relay
+      - run: cargo build --release --locked -p plymesh-client -p plymesh-control -p plymesh-relay
       - uses: actions/upload-artifact@v7
         with:
           name: programs-x86_64-pc-windows-msvc
           path: |
             target/release/plymesh-client.exe
+            target/release/plymesh-control.exe
             target/release/plymesh-relay.exe
 
   macos:
@@ -58,9 +60,9 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           ./scripts/package-tools.sh target/tools
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --locked -p plymesh-client -p plymesh-relay --target $target
+            cargo build --release --locked -p plymesh-client -p plymesh-control -p plymesh-relay --target $target
             mkdir -p programs/$target
-            cp target/$target/release/plymesh-{client,relay} programs/$target/
+            cp target/$target/release/plymesh-{client,control,relay} programs/$target/
           done
           PATH=$PWD/target/tools:$PATH ./scripts/package.sh programs out
       - uses: actions/upload-artifact@v7
@@ -98,19 +100,19 @@ jobs:
         with: { pattern: files-*, path: files, merge-multiple: true }
       - run: |
           case "$RUNNER_OS-$RUNNER_ARCH" in
-            Linux-X64) ./scripts/test-package.sh files/*-amd64.deb ;;
-            Linux-ARM64) ./scripts/test-package.sh files/*-arm64.deb ;;
-            macOS-*) ./scripts/test-package.sh files/*.pkg ;;
+            Linux-X64) ./scripts/test-package.sh files/plymesh-{client,control}-*-amd64.deb ;;
+            Linux-ARM64) ./scripts/test-package.sh files/plymesh-{client,control}-*-arm64.deb ;;
+            macOS-*) ./scripts/test-package.sh files/plymesh-{client,control}-*.pkg ;;
           esac
       # These have no systemd, so this is only about the dependencies.
       - name: Old and other distributions
         if: matrix.os == 'ubuntu-latest'
         run: |
           for image in debian:11 ubuntu:20.04; do
-            docker run --rm -v "$PWD/files:/files" $image sh -c 'dpkg -i /files/*-amd64.deb && plymesh-client --version'
+            docker run --rm -v "$PWD/files:/files" $image sh -c 'dpkg -i /files/*-amd64.deb && plymesh-client --version && plymesh-control --version'
           done
           for image in almalinux:8 fedora:latest; do
-            docker run --rm -v "$PWD/files:/files" $image sh -c 'dnf install -y /files/*-amd64.rpm && plymesh-client --version'
+            docker run --rm -v "$PWD/files:/files" $image sh -c 'dnf install -y /files/*-amd64.rpm && plymesh-client --version && plymesh-control --version'
           done
 
   install-windows:
@@ -120,7 +122,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with: { name: files-others, path: files }
-      - run: ./scripts/test-package.ps1 (Get-Item files/*.exe)
+      - run: ./scripts/test-package.ps1 (Get-Item files/plymesh-client-*.exe) (Get-Item files/plymesh-control-*.exe)
 
   draft:
     needs: [install, install-windows]

@@ -57,7 +57,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub mod format;
 
-pub use format::{Action, Answer, Code, Event, Hello, Kind, Peer, Welcome};
+pub use format::{Action, Answer, Code, Event, Hello, Kind, Offer, Peer, Welcome};
 
 /// The file that tells where the client is, in its [`directory`].
 pub const ENTRY_FILE: &str = "local.json";

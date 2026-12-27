@@ -14,7 +14,7 @@ use plymesh_proto::control::Refusal;
 use plymesh_proto::identity::{NodeId, SecretKey};
 use tokio::time::timeout;
 
-use crate::addr::{Access, NodeAddr, Notice, RelayAddr};
+use crate::addr::{Access, NodeAddr, RelayAddr};
 use crate::coding::Code;
 use crate::driver::{Driver, Shared, bind, bind_default, listen};
 use crate::engine::{
@@ -39,6 +39,7 @@ pub struct Builder {
     key: Option<Arc<SecretKey>>,
     protocols: Vec<Vec<u8>>,
     relays: Vec<(RelayAddr, Vec<Access>)>,
+    guests: bool,
     bind: Vec<SocketAddr>,
     tcp_local: Vec<SocketAddr>,
     listen_tcp: Vec<SocketAddr>,
@@ -72,6 +73,17 @@ impl Builder {
             Some((_, all)) => all.push(access),
             None => self.relays.push((relay, vec![access])),
         }
+        self
+    }
+
+    /// Lets nodes connect through the relays that have no access to them themselves. All they
+    /// need is the [address](Endpoint::addr) of this node, so use a [`filter`](Self::filter) or
+    /// let them prove who they are. The relays have to allow this, see
+    /// [`guests_allowed`](Endpoint::guests_allowed).
+    ///
+    /// What guests send and receive counts for this node.
+    pub fn guests(mut self) -> Self {
+        self.guests = true;
         self
     }
 
@@ -187,6 +199,7 @@ impl Builder {
             protocols: self.protocols,
             filter: self.filter,
             relays: self.relays,
+            guests: self.guests,
             proxy: self.proxy,
             relay_only: self.relay_only,
             settings: self.settings,
@@ -232,6 +245,7 @@ impl Endpoint {
             key: None,
             protocols: Vec::new(),
             relays: Vec::new(),
+            guests: false,
             bind: Vec::new(),
             tcp_local: Vec::new(),
             listen_tcp: Vec::new(),
@@ -313,8 +327,8 @@ impl Endpoint {
     }
 
     /// Replaces everything that lets this node use one of its relays, for example to renew a
-    /// certificate or a credential. Connections through the relay continue if it accepts the
-    /// new one for the same network or group.
+    /// permit or a credential. Connections through the relay continue if it accepts the
+    /// new one for the same group.
     ///
     /// Fails if the relay is not one of those that [`Builder::relay`] was called with, or if
     /// `access` is empty, too long or has several credentials.
@@ -341,12 +355,13 @@ impl Endpoint {
         self.0.shared.with(|e, now| e.remove_relay(relay, now))
     }
 
-    /// Replaces what one of this node's relays should know about networks. It is told again
-    /// after every interruption, because relays forget invitations when they restart.
+    /// Replaces the [revocation lists](crate::proto::issuer::RevocationList) that one of this
+    /// node's relays should know. The relay only accepts them from nodes that have an
+    /// [`Access::Permit`] from the same issuer.
     ///
     /// Fails if the node does not have this relay.
-    pub fn set_notices(&self, relay: &NodeId, notices: Vec<Notice>) -> io::Result<()> {
-        match self.0.shared.with(|e, now| e.set_notices(relay, notices, now)) {
+    pub fn set_revocations(&self, relay: &NodeId, lists: Vec<Vec<u8>>) -> io::Result<()> {
+        match self.0.shared.with(|e, now| e.set_revocations(relay, lists, now)) {
             true => Ok(()),
             false => Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -355,15 +370,21 @@ impl Endpoint {
         }
     }
 
-    /// Waits until the relay has answered all [notices](Self::set_notices), and returns the
-    /// first reason why it does not accept one. It is asked again now and then.
-    pub async fn notices_accepted(&self, relay: &NodeId) -> Result<(), Refusal> {
+    /// Changes what [`Builder::guests`] has set. Once this is off, the relays let guests that
+    /// are there no longer reach this node.
+    pub fn allow_guests(&self, on: bool) {
+        self.0.shared.with(|e, now| e.allow_guests(on, now));
+    }
+
+    /// Waits until one of this node's relays has said whether guests can come through it, and
+    /// returns the reason if not. Only useful after they were allowed.
+    pub async fn guests_allowed(&self, relay: &NodeId) -> Result<(), Refusal> {
         poll_fn(|cx| {
             let mut e = self.0.shared.lock();
             if e.is_closed() {
                 return Poll::Ready(Err(Refusal::NotRegistered));
             }
-            if let Some(answer) = e.notices(relay) {
+            if let Some(answer) = e.guests(relay) {
                 return Poll::Ready(answer);
             }
             e.watch_relays(cx.waker());

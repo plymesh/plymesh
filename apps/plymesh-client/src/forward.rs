@@ -5,15 +5,14 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use plymesh_local::{App, Event, Kind, Stream};
+use plymesh_local::{App, Event, Kind, Stream, Welcome};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, split};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, warn};
 
-use crate::admin::Command;
-use crate::own::{Own, stopped};
+use crate::own::{Audience, Own, shown, stopped};
 
 const APP: &str = "plymesh/forward";
 /// For reaching the service.
@@ -50,19 +49,19 @@ impl std::str::FromStr for Service {
     }
 }
 
-/// Lets `nodes` use the services, as long as the client runs. Returns after everything is
-/// ready, and something to wait for the end.
+/// Lets others use the services, as long as the client runs. Returns after everything is ready,
+/// what the client has said, and something to wait for the end.
 pub async fn share(
     own: &Own,
     services: Vec<Service>,
-    nodes: Vec<String>,
-) -> io::Result<impl Future<Output = io::Error> + use<>> {
-    let (app, events) = own.start(APP, nodes).await?;
+    audience: Audience,
+) -> io::Result<(Welcome, impl Future<Output = io::Error> + use<>)> {
+    let (app, events) = own.start(APP, audience).await?;
     for s in &services {
         app.accept(&s.name, Kind::Stream).await?;
     }
     let targets = services.into_iter().map(|s| (s.name, s.target)).collect();
-    Ok(serve(app, events, targets))
+    Ok((app.welcome().clone(), serve(app, events, targets)))
 }
 
 async fn serve(
@@ -94,16 +93,15 @@ async fn serve(
     stopped()
 }
 
-/// Connections to `listener` reach a service that `node` shares. Returns when the client stops.
+/// Connections to `listener` reach a service that `node` shares, which can be a code, too. Returns
+/// when the client stops.
 pub async fn forward(
     own: &Own,
     listener: TcpListener,
     node: String,
     name: String,
 ) -> io::Result<impl Future<Output = io::Error> + use<>> {
-    // Tell the user about mistakes now, and not with the first connection.
-    own.ask(Command::Find { node: node.clone() }).await?;
-    let (app, mut events) = own.start(APP, Vec::new()).await?;
+    let (app, mut events) = own.start_for(APP, &node).await?;
     let app = Arc::new(app);
     let accept = async move {
         loop {
@@ -120,7 +118,7 @@ pub async fn forward(
                 match app.connect(&node, &name, Kind::Stream).await {
                     Ok(stream) => carry(&app, connection, stream).await,
                     Err(error) => {
-                        warn!(%error, node, name, "cannot reach the service");
+                        warn!(%error, node = shown(&node), name, "cannot reach the service");
                         abort(&connection);
                     }
                 }

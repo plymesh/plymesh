@@ -383,6 +383,6 @@ pub fn random_u64() -> Result<u64, Error> {
     Ok(u64::from_be_bytes(b).max(1))
 }
 
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+pub fn sha256(data: &[u8]) -> [u8; 32] {
     digest(&SHA256, data).as_ref().try_into().expect("SHA-256 is 32 bytes")
 }

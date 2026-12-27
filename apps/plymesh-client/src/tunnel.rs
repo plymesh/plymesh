@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
-use plymesh::proto::membership::{NetworkId, Subnet};
 use plymesh::{Endpoint, NodeId};
 use plymesh_local::Code;
 use plymesh_netstack::dns::{self, Name};
 use plymesh_netstack::{
     Filter, Packer, Packet, Segment, Unpacker, Unreachable, limit_segments, refusal, unreachable,
 };
+use plymesh_network::{NetworkId, Subnet};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -548,8 +548,7 @@ impl Tunnel {
         local: &[(IpAddr, u8)],
     ) {
         let is_system = matches!(self.interfaces, Interfaces::System);
-        let is_here =
-            |s: &Subnet| is_system && local.iter().any(|(ip, n)| routes::overlaps(s, *ip, *n));
+        let is_here = |s: &Subnet| is_system && local.iter().any(|(ip, n)| s.overlaps(*ip, *n));
         for plan in wanted {
             let Some(r) = running.get(&plan.id) else { continue };
             let (name, address) = (r.interface.name.clone(), r.about.ipv4.0);

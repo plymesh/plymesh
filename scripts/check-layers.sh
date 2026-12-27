@@ -32,9 +32,39 @@ fi
 
 # Rule 4: applications on the local interface must not pull in the network code.
 tree=$(cargo tree -p plymesh-local -e normal,build --all-features --target all --prefix none)
-if hits=$(grep -E '^plymesh(-proto)? ' <<<"$tree"); then
+if hits=$(grep -E '^plymesh(-proto|-network)? ' <<<"$tree"); then
   echo "error: plymesh-local must not depend on:" >&2
   sort -u <<<"$hits" >&2
+  fail=1
+fi
+
+# Rule 5: relays and the core library must not know about virtual networks.
+for package in plymesh plymesh-relay; do
+  tree=$(cargo tree -p "$package" -e normal,build --all-features --target all --prefix none)
+  if grep -qE '^plymesh-network ' <<<"$tree"; then
+    echo "error: $package must not depend on plymesh-network" >&2
+    fail=1
+  fi
+done
+
+# Rule 6: what programs need from the system has nothing to do with the network.
+tree=$(cargo tree -p plymesh-system -e normal,build --all-features --target all --prefix none)
+if hits=$(grep -E '^plymesh(-[a-z]+)? ' <<<"$tree" | grep -vE '^plymesh-(system|local) '); then
+  echo "error: plymesh-system must not depend on:" >&2
+  sort -u <<<"$hits" >&2
+  fail=1
+fi
+
+# Rule 7: the program that manages networks is not in them, and members do not contain it.
+tree=$(cargo tree -p plymesh-control -e normal,build --all-features --target all --prefix none)
+if hits=$(grep -E "$forbidden" <<<"$tree"); then
+  echo "error: plymesh-control has forbidden dependencies:" >&2
+  sort -u <<<"$hits" >&2
+  fail=1
+fi
+tree=$(cargo tree -p plymesh-client -e normal,build --all-features --target all --prefix none)
+if grep -qE '^plymesh-control ' <<<"$tree"; then
+  echo "error: plymesh-client must not depend on plymesh-control, except in tests" >&2
   fail=1
 fi
 

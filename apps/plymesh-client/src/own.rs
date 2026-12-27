@@ -3,99 +3,87 @@
 use std::io;
 use std::path::Path;
 
-use aws_lc_rs::hmac;
-use plymesh_local::{App, Entry, Event, Hello, Stream, write_line};
-use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
+use plymesh_local::{App, Event, Hello, Offer};
+use plymesh_system::commands::Running;
 use tokio::sync::mpsc;
 
+use crate::PROGRAM;
 use crate::admin::{Command, Reply, Request};
-use crate::client::OWN_FILE;
-use crate::state::{hex, is_same, new_secret};
+use crate::codes::is_code;
 
-/// The backup of a network can be long.
-const MAX_LINE: u64 = 8 << 20;
-
-/// Asks the client to show that it knows the secret. After a crash, any user could wait at the
-/// port that it had, for example for a code or the key of a network.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "do", rename = "prove")]
-pub(crate) struct Challenge {
-    random: String,
+/// Who can reach a command.
+#[derive(Debug, Clone, Default)]
+pub struct Audience {
+    pub nodes: Vec<String>,
+    /// Those with a new code, too.
+    pub offer: Option<Offer>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Proof {
-    proof: String,
-}
-
-impl Challenge {
-    pub(crate) fn answer(&self, secret: &str) -> Proof {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-        let text = format!("plymesh-client {}", self.random);
-        Proof { proof: hex(hmac::sign(&key, text.as_bytes()).as_ref()) }
+impl From<Vec<String>> for Audience {
+    fn from(nodes: Vec<String>) -> Self {
+        Self { nodes, offer: None }
     }
 }
 
-pub struct Own {
-    entry: Entry,
-    secret: String,
-}
+pub struct Own(Running);
 
 impl Own {
     pub fn load(directory: &Path) -> io::Result<Self> {
-        let entry = Entry::load(directory)?;
-        let path = directory.join(OWN_FILE);
-        let secret = std::fs::read_to_string(&path)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-        Ok(Self { entry, secret })
+        Running::load(directory, PROGRAM).map(Self)
     }
 
     pub async fn ask(&self, command: Command) -> io::Result<Reply> {
-        let mut stream = self.connect().await?;
-        write_line(&mut stream, &Request::new(self.secret.clone(), command)).await?;
-        let line = read_long_line(&mut stream).await?.ok_or(io::ErrorKind::ConnectionReset)?;
-        let reply: Reply = serde_json::from_slice(&line)?;
+        self.ask_with(command, |_| {}).await
+    }
+
+    /// The same for a command that may take long. `show` gets what the user has to know or do
+    /// before it is done.
+    pub async fn ask_with(&self, command: Command, show: impl Fn(&str)) -> io::Result<Reply> {
+        let is_last = |r: &Reply| {
+            r.progress.iter().for_each(|text| show(text));
+            r.progress.is_none()
+        };
+        let reply = self.0.ask(&Request::new(self.0.secret.clone(), command), is_last).await?;
         match reply.error {
             Some(e) => Err(io::Error::other(e)),
             None => Ok(reply),
         }
     }
 
-    /// A connection to the client, and not to somebody else.
-    async fn connect(&self) -> io::Result<BufReader<Stream>> {
-        let mut stream = BufReader::new(self.entry.connect().await?);
-        let challenge = Challenge { random: new_secret()? };
-        let line = async {
-            write_line(&mut stream, &challenge).await?;
-            read_long_line(&mut stream).await?.ok_or(io::ErrorKind::ConnectionReset.into())
-        };
-        let line = line.await.map_err(|e: io::Error| match e.kind() {
-            // It hangs up at once.
-            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
-                let text = "the client does not take commands from this user";
-                io::Error::new(io::ErrorKind::PermissionDenied, text)
-            }
-            _ => e,
-        })?;
-        let answer = serde_json::from_slice(&line).ok().map(|p: Proof| p.proof);
-        if !answer.is_some_and(|a| is_same(&a, &challenge.answer(&self.secret).proof)) {
-            let text = "plymesh-client is not running, and another program answers instead of it";
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
-        }
-        Ok(stream)
+    /// Whether the client runs. After a crash, its files are still there.
+    pub async fn is_running(&self) -> io::Result<bool> {
+        self.0.is_there().await
     }
 
-    /// Starts as an application that only `nodes` can reach.
+    /// Starts as an application that only these can reach.
     pub async fn start(
         &self,
         app: &str,
-        nodes: Vec<String>,
+        Audience { nodes, offer }: Audience,
     ) -> io::Result<(App, mpsc::UnboundedReceiver<Event>)> {
-        self.connect().await?;
-        let own = Some(self.secret.clone());
-        let hello = Hello { app: app.into(), own, nodes, ..Hello::default() };
-        App::start(&self.entry, hello, || {}).await
+        self.start_with(Hello { app: app.into(), nodes, offer, ..Hello::default() }).await
+    }
+
+    /// Starts as an application that uses what `node` offers. This can be a code, too.
+    pub async fn start_for(
+        &self,
+        app: &str,
+        node: &str,
+    ) -> io::Result<(App, mpsc::UnboundedReceiver<Event>)> {
+        let mut code = None;
+        if is_code(node) {
+            code = Some(node.to_owned());
+        } else {
+            // Tell the user about mistakes now, and not with the first connection.
+            self.ask(Command::Find { node: node.to_owned() }).await?;
+        }
+        self.start_with(Hello { app: app.into(), code, ..Hello::default() }).await
+    }
+
+    async fn start_with(&self, hello: Hello) -> io::Result<(App, mpsc::UnboundedReceiver<Event>)> {
+        self.0.connect().await?;
+        let own = Some(self.0.secret.clone());
+        App::start(&self.0.entry, Hello { own, ..hello }, || {}).await
     }
 
     /// The names of all nodes, if none are given.
@@ -108,29 +96,11 @@ impl Own {
     }
 }
 
-/// For answers to commands.
-async fn read_long_line(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Option<Vec<u8>>> {
-    read_line_with(reader, async {}).await
-}
-
-/// For somebody who may be anybody: more than a usual line is only read with a `permit`.
-pub(crate) async fn read_line_with<T>(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    permit: impl Future<Output = T>,
-) -> io::Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    let usual = plymesh_local::format::MAX_LINE as u64;
-    if (&mut *reader).take(usual).read_until(b'\n', &mut line).await? == 0 {
-        return Ok(None);
-    }
-    if !line.ends_with(b"\n") && line.len() as u64 == usual {
-        let _permit = permit.await;
-        reader.take(MAX_LINE - usual).read_until(b'\n', &mut line).await?;
-    }
-    let is_complete = line.pop() == Some(b'\n');
-    is_complete.then_some(Some(line)).ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+/// What to call a node in messages. A code must not be there.
+pub(crate) fn shown(node: &str) -> &str {
+    if is_code(node) { "the other computer" } else { node }
 }
 
 pub fn stopped() -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionAborted, "plymesh-client has stopped")
+    io::Error::new(io::ErrorKind::ConnectionAborted, format!("{PROGRAM} has stopped"))
 }

@@ -9,10 +9,9 @@ use std::time::Duration;
 
 use common::{NOW, key};
 use plymesh_proto::carrier::Remote;
-use plymesh_proto::control::{Access, Document, FromRelay, Refusal, ToRelay};
+use plymesh_proto::control::{Access, FromRelay, Refusal, ToRelay};
 use plymesh_proto::identity::NodeId;
-use plymesh_proto::invite::{Invitation, InviteSecret};
-use plymesh_proto::membership::NetworkKey;
+use plymesh_proto::issuer::IssuerKey;
 use plymesh_proto::peering::{self, Message};
 use plymesh_proto::{Forwarded, RelayAddress, RelayTag, Relayed};
 use plymesh_relay::core::{Group, PeerSettings};
@@ -46,7 +45,7 @@ fn only_groups_that_both_share_are_connected() {
     w.relays[0].settings.peers[0].groups.push(Group::Access);
     w.restart(0);
     w.wait(SECOND);
-    let ends = |w: &mut World, n: &NetworkKey| (w.member(0, n), w.member(1, n));
+    let ends = |w: &mut World, n: &IssuerKey| (w.member(0, n), w.member(1, n));
     let ((a, b), (c, d)) = (ends(&mut w, &n), ends(&mut w, &m));
     w.assert_connected(a, b);
     w.assert_connected(c, d);
@@ -63,21 +62,22 @@ fn only_groups_that_both_share_are_connected() {
 }
 
 #[test]
-fn invited_nodes_reach_nobody_at_other_relays() {
-    let n = network();
-    let mut w = World::pair(&[&n], &[group(&n)], true);
-    let (admin, far) = (w.member(0, &n), w.member(1, &n));
-    let pass = InviteSecret::generate().unwrap().pass();
-    let signed = n.invite(&Invitation::new(&pass, w.id(admin.0), NOW + 3600)).unwrap();
-    let now = w.now;
-    w.node(admin.0).upload(Document::Invitation, &signed, now);
+fn guests_reach_nobody_at_other_relays() {
+    let mut w = World::pair(&[], &[Group::Access], true);
+    let (host, far) = (w.with_token(0), w.with_token(1));
+    for (i, at) in [host, far] {
+        let now = w.now;
+        w.node(i).host(at, true, now);
+    }
     w.wait(SECOND);
-    let i = w.connect_as(key(), 0);
-    let now = w.now;
-    let request = w.node(i).register(Access::Invited(pass), now);
+    let (i, now, id) = (w.connect_as(key(), 0), w.now, w.id(host.0));
+    let request = w.node(i).register(Access::Guest(id), now);
+    let id = w.id(far.0);
+    let other = w.node(i).register(Access::Guest(id), now);
     w.wait(SECOND);
     let new = (i, w.node(i).registered(request).expect("not registered"));
-    assert!(w.passes(new, admin) && w.passes(admin, new));
+    assert_eq!(w.node(i).refused(other), Some(Refusal::NotRegistered));
+    assert!(w.passes(new, host) && w.passes(host, new));
     assert!(!w.passes(new, far) && !w.passes(far, new));
     assert_eq!((w.find(new, w.id(far.0)), w.find(far, w.id(new.0))), (None, None));
 }
@@ -400,7 +400,7 @@ fn the_other_limits_count_where_they_are_set() {
     let (a, b) = (w.member(0, &n), w.member(1, &n));
     assert_near(rates(&mut w, &[(a, b)])[0], 1_000_000.0);
     // Each network and relay counts everything that passes through.
-    w.relays[1].settings.networks.get_mut(&n.id()).unwrap().rate = 500_000;
+    w.relays[1].settings.issuers.get_mut(&n.id()).unwrap().rate = 500_000;
     w.restart(1);
     w.wait(6 * SECOND);
     let b = w.member(1, &n);
@@ -410,7 +410,7 @@ fn the_other_limits_count_where_they_are_set() {
 // Hostile relays
 
 /// A relay with a network, and a hostile one that shares it.
-fn with_hostile(n: &NetworkKey, other: &NetworkKey) -> (World, Hostile) {
+fn with_hostile(n: &IssuerKey, other: &IssuerKey) -> (World, Hostile) {
     let mut w = World::new(1, &[n, other]);
     let key = key();
     w.relays[0].settings.peers.push(PeerSettings {

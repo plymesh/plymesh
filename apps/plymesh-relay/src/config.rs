@@ -10,7 +10,7 @@ use std::{fmt, fs, io};
 use aws_lc_rs::hmac;
 use plymesh_proto::control::MAX_TOKEN;
 use plymesh_proto::identity::NodeId;
-use plymesh_proto::membership::NetworkId;
+use plymesh_proto::issuer::IssuerId;
 use plymesh_proto::mesh::{MAX_HOSTS, MAX_RELAYS};
 use serde::Deserialize;
 use toml::Value;
@@ -58,8 +58,8 @@ struct File {
     fronts: Vec<Front>,
     #[serde(default)]
     access: Access,
-    #[serde(default, rename = "network")]
-    networks: Vec<Network>,
+    #[serde(default, rename = "group")]
+    groups: Vec<IssuerGroup>,
     #[serde(default, rename = "peer")]
     peers: Vec<Peer>,
     mesh: Option<Mesh>,
@@ -81,6 +81,8 @@ struct Access {
     tokens: Value,
     max_nodes: usize,
     rate_mbit: u64,
+    /// Whether these nodes may let others in that have no access.
+    guests: bool,
     callback: Option<AccessCallback>,
 }
 
@@ -153,15 +155,17 @@ impl Default for Access {
             tokens: Value::Array(Vec::new()),
             max_nodes: default_max_nodes(),
             rate_mbit: 0,
+            guests: true,
             callback: None,
         }
     }
 }
 
+/// Nodes with permits from the same issuer.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Network {
-    id: String,
+struct IssuerGroup {
+    issuer: String,
     #[serde(default = "default_max_nodes")]
     max_nodes: usize,
     #[serde(default)]
@@ -178,8 +182,9 @@ struct Peer {
     address: Option<String>,
     /// Instead, if the other relay connects.
     id: Option<String>,
+    /// By their issuers.
     #[serde(default)]
-    networks: Vec<String>,
+    groups: Vec<String>,
     #[serde(default)]
     access: bool,
     #[serde(default)]
@@ -311,22 +316,22 @@ impl Controller {
 }
 
 impl Peer {
-    fn read(&self, networks: &HashMap<NetworkId, GroupLimits>) -> Result<PeerSettings, String> {
+    fn read(&self, issuers: &HashMap<IssuerId, GroupLimits>) -> Result<PeerSettings, String> {
         check_name(&self.name)?;
         let (node, hosts) = relay(self.address.as_deref(), self.id.as_deref())?;
         let mut groups = Vec::new();
-        for text in &self.networks {
-            let id = text.parse().map_err(|_| format!("{text:?} is not a network ID"))?;
-            if !networks.contains_key(&id) {
-                return Err(format!("{id} needs a [[network]] of its own, too"));
+        for text in &self.groups {
+            let id = text.parse().map_err(|_| format!("{text:?} is not the ID of an issuer"))?;
+            if !issuers.contains_key(&id) {
+                return Err(format!("{id} needs a [[group]] of its own, too"));
             }
-            if !groups.contains(&Group::Network(id)) {
-                groups.push(Group::Network(id));
+            if !groups.contains(&Group::Issuer(id)) {
+                groups.push(Group::Issuer(id));
             }
         }
         groups.extend(self.access.then_some(Group::Access));
         if groups.is_empty() {
-            return Err("neither networks nor access is set, so nothing would be shared".into());
+            return Err("neither groups nor access is set, so nothing would be shared".into());
         }
         let (name, rate) = (self.name.clone(), rate(self.rate_mbit));
         Ok(PeerSettings { name, node, hosts, groups, rate })
@@ -518,24 +523,24 @@ impl Config {
         })?;
         let fronts = file.fronts.iter().map(|f| f.listen.parse()).collect::<Result<_, _>>();
         let fronts = fronts.map_err(|e| Invalid(format!("front.listen: {e}")))?;
-        let mut networks = HashMap::new();
-        for n in &file.networks {
-            let Ok(id) = n.id.parse::<NetworkId>() else {
-                return invalid(format!("network: {:?} is not a network ID", n.id));
+        let mut issuers = HashMap::new();
+        for g in &file.groups {
+            let Ok(id) = g.issuer.parse::<IssuerId>() else {
+                return invalid(format!("group: {:?} is not the ID of an issuer", g.issuer));
             };
             let limits = GroupLimits {
-                nodes: n.max_nodes,
-                rate: rate(n.rate_mbit),
-                node_rate: n.node_rate_mbit.map(rate),
+                nodes: g.max_nodes,
+                rate: rate(g.rate_mbit),
+                node_rate: g.node_rate_mbit.map(rate),
             };
-            if networks.insert(id, limits).is_some() {
-                return invalid(format!("network: {id} is listed twice"));
+            if issuers.insert(id, limits).is_some() {
+                return invalid(format!("group: {id} is listed twice"));
             }
         }
         let mut peers: Vec<PeerSettings> = Vec::new();
         for (i, p) in file.peers.iter().enumerate() {
             let error = |e| invalid(format!("peer {} ({:?}): {e}", i + 1, p.name));
-            let peer = match p.read(&networks) {
+            let peer = match p.read(&issuers) {
                 Ok(peer) => peer,
                 Err(e) => return error(e),
             };
@@ -551,7 +556,7 @@ impl Config {
                 let controller = m.controller.as_deref().map(|a| relay(Some(a), None)).transpose();
                 let controller =
                     controller.map_err(|e| Invalid(format!("mesh.controller: {e}")))?;
-                let mut groups: Vec<_> = networks.keys().copied().map(Group::Network).collect();
+                let mut groups: Vec<_> = issuers.keys().copied().map(Group::Issuer).collect();
                 groups.sort_by_key(Group::to_string);
                 groups.extend(m.access.then_some(Group::Access));
                 Some(MeshSettings { controller, groups })
@@ -575,7 +580,8 @@ impl Config {
                     rate: rate(file.access.rate_mbit),
                     node_rate: None,
                 },
-                networks,
+                guests: file.access.guests,
+                issuers,
                 callback: callback_settings,
                 node_rate: rate(file.limits.node_rate_mbit),
                 total_rate: rate(file.limits.total_rate_mbit),
@@ -594,7 +600,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use plymesh_proto::identity::SecretKey;
-    use plymesh_proto::membership::NetworkKey;
+    use plymesh_proto::issuer::IssuerKey;
 
     use super::*;
 
@@ -604,7 +610,7 @@ mod tests {
     fn nobody_is_allowed_by_default() {
         let c = Config::parse("state_dir = 'x'").unwrap();
         let s = &c.settings;
-        assert!(!s.public && s.nodes.is_empty() && s.tokens.is_empty() && s.networks.is_empty());
+        assert!(!s.public && s.nodes.is_empty() && s.tokens.is_empty() && s.issuers.is_empty());
         assert_eq!((c.listen, c.tls, c.metrics), (None, None, None));
         assert_eq!((&s.mesh, &s.controller), (&None, &None));
     }
@@ -612,7 +618,7 @@ mod tests {
     #[test]
     fn reads_everything() {
         let [node, fast, free] = [(); 3].map(|()| SecretKey::generate().unwrap().node_id());
-        let [network, other] = [(); 2].map(|()| NetworkKey::generate().unwrap().id());
+        let [group, other] = [(); 2].map(|()| IssuerKey::generate().unwrap().id());
         let c = Config::parse(&format!(
             "state_dir = 'x'
             listen = ['127.0.0.1:1', '[::1]:2']
@@ -628,17 +634,17 @@ mod tests {
             ]
             max_nodes = 3
             rate_mbit = 8
-            [[network]]
-            id = '{network}'
+            [[group]]
+            issuer = '{group}'
             max_nodes = 5
-            [[network]]
-            id = '{other}'
+            [[group]]
+            issuer = '{other}'
             rate_mbit = 16
             node_rate_mbit = 0
             [[peer]]
             name = 'hk'
             address = '{node}@hk.example.com:443,[::1]:9'
-            networks = ['{network}', '{other}', '{network}']
+            groups = ['{group}', '{other}', '{group}']
             rate_mbit = 8
             [[peer]]
             name = 'sg'
@@ -664,14 +670,14 @@ mod tests {
         let tokens = [(b"0123456789abcdef", None), (b"abcdef0123456789", Some(500_000))];
         assert_eq!(s.tokens, HashMap::from(tokens.map(|(t, rate)| (hash_token(t), rate))));
         assert_eq!(s.access, GroupLimits { nodes: 3, rate: 1_000_000, node_rate: None });
-        let networks = [
-            (network, GroupLimits { nodes: 5, rate: 0, node_rate: None }),
+        let groups = [
+            (group, GroupLimits { nodes: 5, rate: 0, node_rate: None }),
             (other, GroupLimits { nodes: 256, rate: 2_000_000, node_rate: Some(0) }),
         ];
-        assert_eq!(s.networks, HashMap::from(networks));
+        assert_eq!(s.issuers, HashMap::from(groups));
         assert_eq!((s.sessions, s.node_rate, s.total_rate), (7, 0, 10_000_000));
         let hosts = vec!["hk.example.com:443".into(), "[::1]:9".into()];
-        let groups = vec![Group::Network(network), Group::Network(other)];
+        let groups = vec![Group::Issuer(group), Group::Issuer(other)];
         let (hk, sg) = ("hk".into(), "sg".into());
         let peers = [
             PeerSettings { name: hk, node, hosts, groups, rate: 1_000_000 },
@@ -696,7 +702,7 @@ mod tests {
         assert_eq!((c.listen.unwrap(), c.tls), (default_listen().to_vec(), None));
 
         // Everything that is commented out shows the default, except for TLS and access.
-        let network = NetworkKey::generate().unwrap().id();
+        let group = IssuerKey::generate().unwrap().id();
         let ids = [(); 6].map(|()| SecretKey::generate().unwrap().node_id());
         let [a, b, c1, c2, c3, c4] = ids;
         let all: String = text
@@ -706,7 +712,7 @@ mod tests {
                     .filter(|l| l.contains(" = ") || l.starts_with('['))
                     .unwrap_or(l)
             })
-            .map(|l| l.replace("pn1…", &network.to_string()))
+            .map(|l| l.replace("pn1…", &group.to_string()))
             .map(|l| l + "\n")
             .collect();
         let all = ids.iter().fold(all, |all, id| all.replacen("pm1…", &id.to_string(), 1));
@@ -724,13 +730,13 @@ mod tests {
             [access.callback]
             url = 'https://auth.example.com/plymesh'
             secret = '{secret}'
-            [[network]]
-            id = '{network}'
+            [[group]]
+            issuer = '{group}'
             node_rate_mbit = 100
             [[peer]]
             name = 'hk'
             address = '{c1}@hk.example.com:443'
-            networks = ['{network}']
+            groups = ['{group}']
             [mesh]
             controller = '{c2}@gz.example.com:443'
             [controller]
@@ -751,7 +757,7 @@ mod tests {
     #[test]
     fn reads_a_mesh() {
         let ids @ [a, b, c] = [(); 3].map(|()| SecretKey::generate().unwrap().node_id());
-        let network = NetworkKey::generate().unwrap().id();
+        let group = IssuerKey::generate().unwrap().id();
         let controller = format!(
             "state_dir = 'x'
             [controller]
@@ -788,22 +794,22 @@ mod tests {
         assert_eq!(c.links, links);
 
         let mesh = |more: &str| {
-            let text = format!("state_dir = 'x'\n[[network]]\nid = '{network}'\n[mesh]\n{more}");
+            let text = format!("state_dir = 'x'\n[[group]]\nissuer = '{group}'\n[mesh]\n{more}");
             Config::parse(&text).unwrap().settings
         };
         let member = mesh(&format!("controller = '{a}@gz:1'\naccess = true"));
         let expected = MeshSettings {
             controller: Some((a, vec!["gz:1".into()])),
-            groups: vec![Group::Network(network), Group::Access],
+            groups: vec![Group::Issuer(group), Group::Access],
         };
         assert_eq!((member.mesh.as_ref(), &member.controller), (Some(&expected), &None));
         let own = mesh("");
-        let expected = MeshSettings { controller: None, groups: vec![Group::Network(network)] };
+        let expected = MeshSettings { controller: None, groups: vec![Group::Issuer(group)] };
         assert_eq!(own.mesh.as_ref(), Some(&expected));
 
         // Who is who only becomes clear with the ID of the relay.
         let both = |mesh: &Settings| Settings { controller: s.controller.clone(), ..mesh.clone() };
-        let stranger = NetworkKey::generate().map(|_| SecretKey::generate().unwrap().node_id());
+        let stranger = IssuerKey::generate().map(|_| SecretKey::generate().unwrap().node_id());
         let stranger = stranger.unwrap();
         // Copied, but only the name was changed.
         let (mut twice, mut similar) = (s.clone(), s.clone());
@@ -919,11 +925,13 @@ mod tests {
 
     #[test]
     fn mistakes_are_reported() {
-        let id = NetworkKey::generate().unwrap().id();
+        let id = IssuerKey::generate().unwrap().id();
         let peer = |name: &str, more: &str| {
             let (id, key) = (id.to_string(), SecretKey::generate().unwrap().node_id());
             let more = more.replace("NETWORK", &id).replace("KEY", &key.to_string());
-            format!("state_dir = 'x'\n[[network]]\nid = '{id}'\n[[peer]]\nname = '{name}'\n{more}")
+            format!(
+                "state_dir = 'x'\n[[group]]\nissuer = '{id}'\n[[peer]]\nname = '{name}'\n{more}"
+            )
         };
         let twice = peer("hk", "id = 'KEY'\naccess = true\n[[peer]]\nname = 'gz'\nid = 'KEY'");
         for (text, expected) in [
@@ -935,16 +943,16 @@ mod tests {
             (peer("hk", "address = 'KEY@a'"), "\"a\" is not a host name with a port"),
             (peer("hk", "address = 'KEY@a:1,:2'"), "\":2\" is not a host name"),
             (peer("hk", "id = 'KEY'"), "nothing would be shared"),
-            (peer("hk", "id = 'KEY'\nnetworks = ['pn1x']"), "\"pn1x\" is not a network ID"),
+            (peer("hk", "id = 'KEY'\ngroups = ['pn1x']"), "\"pn1x\" is not the ID of an issuer"),
             (twice + "\naccess = true", "peer 2 (\"gz\"): there is another one"),
         ] {
             let e = Config::parse(&text).unwrap_err().to_string();
             assert!(e.contains(expected), "{text}: {e}");
         }
-        let other = NetworkKey::generate().unwrap().id();
-        let unknown = peer("hk", &format!("id = 'KEY'\nnetworks = ['{other}']"));
+        let other = IssuerKey::generate().unwrap().id();
+        let unknown = peer("hk", &format!("id = 'KEY'\ngroups = ['{other}']"));
         let e = Config::parse(&unknown).unwrap_err().to_string();
-        assert!(e.contains("needs a [[network]] of its own"), "{e}");
+        assert!(e.contains("needs a [[group]] of its own"), "{e}");
 
         for (text, expected) in [
             ("", "state_dir"),
@@ -970,7 +978,7 @@ mod tests {
                 "access.tokens: entry 2 is there already with another rate",
             ),
             (
-                &format!("state_dir = 'x'\n[[network]]\nid = '{id}'\n[[network]]\nid = '{id}'"),
+                &format!("state_dir = 'x'\n[[group]]\nissuer = '{id}'\n[[group]]\nissuer = '{id}'"),
                 "listed twice",
             ),
         ] {

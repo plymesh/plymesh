@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+plymesh-network = { path = "../../plymesh-network" }
 plymesh-proto = { path = ".." }
 
 # Not part of the main workspace, since it needs a nightly compiler.

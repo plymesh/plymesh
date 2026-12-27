@@ -3,19 +3,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
-use plymesh::proto::membership::NetworkId;
 use plymesh::{Connection, Endpoint, NodeAddr, NodeId, RecvStream, SendStream};
 use plymesh_local::Peer;
 use plymesh_netstack::{Packer, Unpacker, is_packed};
+use plymesh_network::NetworkId;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{debug, info};
 
+use crate::codes::CODES;
 use crate::networks::{MEMBERS, Seen};
 use crate::state::State;
 use crate::tunnel::Switch;
@@ -44,11 +47,13 @@ const ONLY_PACKETS: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub struct Link {
     /// Different for each.
-    number: u64,
+    pub number: u64,
     pub connection: Connection,
     channels: Arc<Channels>,
     /// The user has added the node.
     pub is_manual: bool,
+    /// Codes that the other side has shown and that have not ended.
+    codes: Arc<Mutex<HashSet<u64>>>,
     trusted: Arc<watch::Sender<bool>>,
     /// What the other side has shown for each network.
     pub seen: Arc<Mutex<HashMap<NetworkId, Seen>>>,
@@ -107,6 +112,7 @@ impl Link {
             connection,
             channels: Arc::default(),
             is_manual,
+            codes: Arc::default(),
             trusted: Arc::new(watch::Sender::new(is_manual)),
             seen: Arc::default(),
             news: Arc::new(watch::Sender::new(())),
@@ -165,6 +171,26 @@ impl Link {
     /// From now on, applications can use the connection.
     pub fn trust(&self) {
         self.trusted.send_replace(true);
+    }
+
+    /// The other side has shown a code.
+    pub fn welcome(&self, code: u64) {
+        lock(&self.codes).insert(code);
+        self.trust();
+    }
+
+    /// The code has ended. If there is no other reason for it, the connection ends, too.
+    pub fn dismiss(&self, code: u64) {
+        lock(&self.codes).remove(&code);
+        self.news.send_replace(());
+    }
+
+    pub fn is_guest(&self) -> bool {
+        !lock(&self.codes).is_empty()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        pin!(self.connection.closed()).poll(&mut Context::from_waker(Waker::noop())).is_ready()
     }
 
     async fn trusted(&self) {
@@ -264,11 +290,20 @@ impl Drop for Stranger {
     }
 }
 
+/// Why nodes that are not known may connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Door {
+    /// They may show that they are members of a network.
+    Members,
+    /// They may have a code of a command.
+    Codes,
+}
+
 /// Whose connections are accepted. Others are refused before they learn anything.
 #[derive(Default)]
 pub struct Known {
     nodes: HashSet<NodeId>,
-    /// Others may show that they are members of a network.
+    /// Others can connect, too.
     strangers: bool,
 }
 
@@ -280,6 +315,8 @@ pub fn is_known(known: &RwLock<Known>, node: &NodeId) -> bool {
 pub struct Peers {
     endpoint: Endpoint,
     known: Arc<RwLock<Known>>,
+    /// Those that are open.
+    doors: Mutex<HashSet<Door>>,
     kept: Mutex<HashMap<NodeId, Kept>>,
     /// Only locked alone or after `kept`.
     strangers: Arc<Mutex<HashMap<NodeId, Stranger>>>,
@@ -303,9 +340,18 @@ impl Peers {
         idle: Duration,
     ) -> Self {
         let (changes, _) = broadcast::channel(1024);
-        let (kept, strangers) = (Mutex::default(), Arc::default());
-        let this =
-            Self { endpoint, known, kept, strangers, changes, incoming, connected, switch, idle };
+        let this = Self {
+            endpoint,
+            known,
+            doors: Mutex::default(),
+            kept: Mutex::default(),
+            strangers: Arc::default(),
+            changes,
+            incoming,
+            connected,
+            switch,
+            idle,
+        };
         state.peers().into_iter().for_each(|p| this.add(&p.name, p.address()));
         this
     }
@@ -328,9 +374,11 @@ impl Peers {
             }
             let mut strangers = lock(&self.strangers);
             strangers.retain(|_, s| s.task.as_ref().is_none_or(|t| !t.is_finished()));
-            if strangers.len() >= MAX_STRANGERS {
-                // Whoever has an invitation says so at once. The others must not keep it out.
-                let theirs = strangers.iter().filter(|(_, s)| s.task.is_some());
+            // Those with a code are not strangers any more.
+            if strangers.values().filter(|s| !s.link.is_guest()).count() >= MAX_STRANGERS {
+                // Whoever has a code says so at once. The others must not keep it out.
+                let is_theirs = |s: &Stranger| s.task.is_some() && !s.link.is_guest();
+                let theirs = strangers.iter().filter(|(_, s)| is_theirs(s));
                 let Some(oldest) = theirs.min_by_key(|(_, s)| s.since).map(|(n, _)| *n) else {
                     continue;
                 };
@@ -346,9 +394,18 @@ impl Peers {
         }
     }
 
-    /// Whether nodes that are not known can connect, to show that they are members of a network.
-    pub fn accept_strangers(&self, is_open: bool) {
-        self.known().strangers = is_open;
+    /// Whether nodes that are not known can connect for this reason.
+    pub fn open(&self, door: Door, is_open: bool) {
+        let mut doors = lock(&self.doors);
+        if is_open {
+            doors.insert(door);
+        } else {
+            doors.remove(&door);
+        }
+        // Not longer, because the endpoint asks with a lock of its own.
+        self.known().strangers = !doors.is_empty();
+        // Members have access to the relays themselves.
+        self.endpoint.allow_guests(doors.contains(&Door::Codes));
     }
 
     /// For a connection that this node has started with a node that is not known.
@@ -519,15 +576,16 @@ async fn receive(
     mut recv: RecvStream,
 ) {
     let Ok(Ok(header)) = timeout(PATIENCE, wire::Header::read(&mut recv)).await else { return };
-    // The certificate may still be on its way.
-    if header.app != MEMBERS && timeout(TRUST, link.trusted()).await.is_err() {
+    // The certificate or the code may still be on its way.
+    let is_open = [MEMBERS, CODES].contains(&header.app.as_str());
+    if !is_open && timeout(TRUST, link.trusted()).await.is_err() {
         return;
     }
     let _ = incoming.send(Incoming { header, link, send, recv }).await;
 }
 
-/// A node that is not known can only show that it is a member of a network, or has an invitation.
-/// This ends when it has become known, because then there is somebody else for it.
+/// A node that is not known can only show that it is a member of a network, or has a code. Then it
+/// stays as long as the code is valid. This ends when it has become known, because then there is somebody else for it.
 async fn meet(link: Link, incoming: mpsc::Sender<Incoming>) {
     let listen = async {
         while let Ok((send, recv)) = link.connection.accept_bi().await {
@@ -539,6 +597,9 @@ async fn meet(link: Link, incoming: mpsc::Sender<Incoming>) {
         // Now it only has to complete what it has begun.
         if link.is_held() || link.seen.lock().is_ok_and(|s| !s.is_empty()) {
             sleep(TRUST).await;
+        }
+        if link.is_trusted() {
+            std::future::pending::<()>().await;
         }
     };
     tokio::select! {

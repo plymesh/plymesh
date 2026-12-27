@@ -441,7 +441,7 @@ async fn services_are_reachable_through_a_local_port() {
     let services =
         vec![format!("web={target}").parse().unwrap(), format!("off={closed}").parse().unwrap()];
     let own = b.own();
-    let end = forward::share(&own, services, vec!["a".into()]).await.unwrap();
+    let (_, end) = forward::share(&own, services, vec!["a".into()].into()).await.unwrap();
     tokio::spawn(end);
 
     let open = async |name: &str| {
@@ -512,7 +512,7 @@ async fn both_find_each_other_after_a_restart() {
 async fn receive(c: &Computer, dir: &Path) -> mpsc::UnboundedReceiver<std::io::Result<Received>> {
     let (sender, files) = mpsc::unbounded_channel();
     let show = move |f| drop(sender.send(f));
-    let end = files::receive(&c.own(), vec!["a".into()], dir, show).await.unwrap();
+    let (_, end) = files::receive(&c.own(), vec!["a".into()].into(), dir, show).await.unwrap();
     tokio::spawn(end);
     files
 }

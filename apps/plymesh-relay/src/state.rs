@@ -103,7 +103,7 @@ impl StateDir {
     }
 
     pub fn save(&self, list: &NewRevocationList) -> io::Result<()> {
-        write(&self.0.join(LISTS_DIR).join(list.network.to_string()), &list.signed)
+        write(&self.0.join(LISTS_DIR).join(list.issuer.to_string()), &list.signed)
     }
 
     pub fn save_plan(&self, plan: &[u8]) -> io::Result<()> {

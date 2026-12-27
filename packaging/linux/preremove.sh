@@ -4,6 +4,6 @@ case "$1" in
   remove | 0) ;;
   *) exit 0 ;;
 esac
-if [ -d /run/systemd/system ] && [ -e /etc/systemd/system/plymesh-client.service ]; then
-  /usr/bin/plymesh-client service uninstall || true
+if [ -d /run/systemd/system ] && [ -e /etc/systemd/system/@PROGRAM@.service ]; then
+  /usr/bin/@PROGRAM@ service uninstall || true
 fi

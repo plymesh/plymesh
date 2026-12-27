@@ -11,15 +11,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aws_lc_rs::digest::{Context, SHA256};
-use plymesh_local::{App, Code, Event, Kind, Refused, Stream, read_line, write_line};
+use plymesh_local::{App, Code, Event, Kind, Refused, Stream, Welcome, read_line, write_line};
+use plymesh_system::files::hex;
 use serde::{Deserialize, Serialize};
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::time::{Instant, sleep};
 
+use crate::codes::is_code;
 use crate::lock;
-use crate::own::{Own, stopped};
-use crate::state::hex;
+use crate::own::{Audience, Own, shown, stopped};
 
 const APP: &str = "plymesh/files";
 const NAME: &str = "send";
@@ -104,10 +105,10 @@ enum Failure {
     Final(io::Error),
 }
 
-/// Sends a file. Returns its name there. If the connection is lost in the meantime, this
+/// Sends a file to a node, or to whoever a code is from. Returns its name there. If the connection is lost in the meantime, this
 /// continues once the other node is there again.
 pub async fn send(own: &Own, node: &str, path: &Path) -> io::Result<String> {
-    let (app, _events) = own.start(APP, Vec::new()).await?;
+    let (app, _events) = own.start_for(APP, node).await?;
     let mut delay = RETRY[0];
     let mut has_started = false;
     let mut progress = Progress::new(path);
@@ -145,7 +146,10 @@ async fn attempt(
     let stream =
         app.connect(node, NAME, Kind::Stream).await.map_err(|e| match Refused::code_of(&e) {
             Some(Code::Offline) => Lost(e),
+            // The code has ended, and will not be valid again.
+            Some(Code::Denied) if *has_started && is_code(node) => Final(e),
             Some(Code::Denied | Code::Unavailable) => {
+                let node = shown(node);
                 let e = format!("{node} does not receive files, or not from this computer");
                 // Later, the other client may only be there earlier than who receives files.
                 if *has_started { Lost(failed(e)) } else { Final(failed(e)) }
@@ -156,7 +160,7 @@ async fn attempt(
     write_line(&mut stream, &Offer { name, size }).await.map_err(Lost)?;
     let there: Reply = read_json(&mut stream).await.map_err(Lost)?;
     if let Some(e) = there.error {
-        let e = failed(format!("{node}: {}", printable(&e)));
+        let e = failed(format!("{}: {}", shown(node), printable(&e)));
         // The other side may not have noticed yet that the last attempt has ended.
         return Err(if *has_started { Lost(e) } else { Final(e) });
     }
@@ -194,7 +198,7 @@ async fn attempt(
     let done: Done = read_json(&mut stream).await.map_err(Lost)?;
     progress.end();
     match done.error {
-        Some(e) => Err(Final(failed(format!("{node}: {}", printable(&e))))),
+        Some(e) => Err(Final(failed(format!("{}: {}", shown(node), printable(&e))))),
         None => Ok(printable(&done.name)),
     }
 }
@@ -269,21 +273,22 @@ pub struct Received {
     pub size: u64,
 }
 
-/// Puts files from `nodes` into `directory`, as long as the client runs. Returns after
-/// everything is ready, and something to wait for the end.
+/// Puts files from others into `directory`, as long as the client runs. Returns after everything
+/// is ready, what the client has said, and something to wait for the end.
 pub async fn receive<F: Fn(io::Result<Received>) + Send + Sync + 'static>(
     own: &Own,
-    nodes: Vec<String>,
+    audience: Audience,
     directory: &Path,
     on_file: F,
-) -> io::Result<impl Future<Output = io::Error> + use<F>> {
+) -> io::Result<(Welcome, impl Future<Output = io::Error> + use<F>)> {
     let directory = directory.to_owned();
     fs::create_dir_all(&directory).await.map_err(|e| at(&directory, &e))?;
-    let (app, mut events) = own.start(APP, nodes).await?;
+    let (app, mut events) = own.start(APP, audience).await?;
     app.accept(NAME, Kind::Stream).await?;
     let (app, on_file) = (Arc::new(app), Arc::new(on_file));
     let busy = Arc::new(Mutex::new(HashSet::new()));
-    Ok(async move {
+    let welcome = app.welcome().clone();
+    let work = async move {
         while let Some(event) = events.recv().await {
             let Event::Stream { ticket, node, .. } = event else { continue };
             let (app, on_file) = (app.clone(), on_file.clone());
@@ -300,7 +305,8 @@ pub async fn receive<F: Fn(io::Result<Received>) + Send + Sync + 'static>(
             });
         }
         stopped()
-    })
+    };
+    Ok((welcome, work))
 }
 
 /// The files that are being received.

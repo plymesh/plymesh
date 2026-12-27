@@ -35,7 +35,7 @@ pub fn clean() {
 #[cfg(target_os = "linux")]
 mod system {
     use super::*;
-    use crate::service::call;
+    use plymesh_system::service::call;
 
     pub type Entry = ();
 
@@ -123,8 +123,8 @@ mod system {
     use winreg::transaction::Transaction;
 
     use super::*;
-    use crate::firewall::tool;
-    use crate::service::call;
+    use plymesh_system::firewall::tool;
+    use plymesh_system::service::call;
 
     const TABLE: &str =
         r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";

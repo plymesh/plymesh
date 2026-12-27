@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use common::key;
 use plymesh_proto::identity::{NodeId, SecretKey};
-use plymesh_proto::membership::NetworkKey;
+use plymesh_proto::issuer::IssuerKey;
 use plymesh_proto::mesh::{LinkReport, Plan, Quality, plan_id};
 use plymesh_proto::peering::{self, Message};
 use plymesh_proto::{Forwarded, RelayTag, Relayed, Time};
@@ -30,7 +30,7 @@ struct Mesh {
 
 impl Mesh {
     /// The first `members` of all relays share `networks`.
-    fn new(members: usize, controller: usize, networks: &[&NetworkKey]) -> Self {
+    fn new(members: usize, controller: usize, networks: &[&IssuerKey]) -> Self {
         let w = World::new(members.max(controller + 1), networks);
         let mut m = Self { w, members, controller, sent: 0 };
         let relays = (0..members).map(|i| m.relay(i)).collect();
@@ -137,7 +137,7 @@ impl Mesh {
         gap
     }
 
-    fn members(&mut self, network: &NetworkKey) -> Vec<At> {
+    fn members(&mut self, network: &IssuerKey) -> Vec<At> {
         (0..self.members).map(|i| self.w.member(i, network)).collect()
     }
 
@@ -159,7 +159,7 @@ fn everyone_reaches_everyone() {
         let (n, other) = (network(), network());
         let mut m = Mesh::new(4, controller, &[&n, &other]);
         // One of them does not have the other network.
-        m.w.relays[3].settings.networks.remove(&other.id());
+        m.w.relays[3].settings.issuers.remove(&other.id());
         m.w.relays[3].settings.mesh.as_mut().unwrap().groups.pop();
         let mut m = m.start();
         let nodes = m.members(&n);
@@ -514,7 +514,7 @@ fn passing_on_for_others_is_limited() {
 // Hostile relays
 
 /// Three relays where the last one is replaced by one that does whatever it wants.
-fn with_hostile(n: &NetworkKey) -> (Mesh, Hostile, usize) {
+fn with_hostile(n: &IssuerKey) -> (Mesh, Hostile, usize) {
     let m = Mesh::new(3, 0, &[n]);
     let mut m = m.start();
     m.w.wait(40 * SECOND);

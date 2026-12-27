@@ -4,9 +4,8 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
-use plymesh::proto::membership::Subnet;
-
-use crate::service::call;
+use plymesh_network::Subnet;
+use plymesh_system::service::call;
 
 /// Networks that this computer is connected to, with the addresses that it has there.
 pub fn local() -> Vec<(IpAddr, u8)> {
@@ -16,13 +15,6 @@ pub fn local() -> Vec<(IpAddr, u8)> {
         if_addrs::IfAddr::V6(_) => None,
     });
     ipv4.collect()
-}
-
-/// Whether the subnet has some addresses in common with one that starts like this address.
-pub fn overlaps(subnet: &Subnet, ip: IpAddr, prefix: u8) -> bool {
-    let (IpAddr::V4(a), IpAddr::V4(b)) = (subnet.addr(), ip) else { return false };
-    let shift = 32 - u32::from(subnet.prefix().min(prefix));
-    shift >= 32 || u32::from(a) >> shift == u32::from(b) >> shift
 }
 
 /// Whether an interface for the range would take packets away from a network that this computer
@@ -35,7 +27,7 @@ pub fn takes_from(range: &Subnet, (ip, prefix): (IpAddr, u8)) -> bool {
     // Some networks have millions of addresses and use few of them. Avoiding them all would
     // leave nothing.
     let is_large = prefix < 16;
-    overlaps(range, ip, prefix)
+    range.overlaps(ip, prefix)
         && (!is_large || range.contains(ip) || ends.iter().any(|e| range.contains(*e)))
 }
 
@@ -112,7 +104,7 @@ mod system {
 #[cfg(windows)]
 mod system {
     use super::*;
-    use crate::firewall::tool;
+    use plymesh_system::firewall::tool;
 
     fn netsh(command: &str, subnet: &Subnet, interface: &str) -> io::Result<()> {
         let (prefix, interface) = (format!("prefix={subnet}"), format!("interface={interface}"));
@@ -132,22 +124,6 @@ mod system {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn overlaps_are_found() {
-        let subnet: Subnet = "192.168.1.0/24".parse().unwrap();
-        for (ip, prefix, expected) in [
-            ("192.168.1.77", 24, true),
-            ("192.168.1.77", 32, true),
-            ("192.168.5.1", 16, true),
-            ("0.0.0.0", 0, true),
-            ("192.168.2.1", 24, false),
-            ("192.168.0.1", 24, false),
-            ("::", 0, false),
-        ] {
-            assert_eq!(overlaps(&subnet, ip.parse().unwrap(), prefix), expected, "{ip}/{prefix}");
-        }
-    }
 
     #[test]
     fn ranges_do_not_take_from_real_networks() {

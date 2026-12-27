@@ -1,8 +1,10 @@
-//! Computers with clients that form networks, in one process but with the sockets of the system.
+//! Computers with clients that form networks, and the program that manages these, in one process
+//! but with the sockets of the system.
 
 #![allow(dead_code)]
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -10,8 +12,18 @@ use std::time::{Duration, Instant};
 use plymesh_client::admin::{Command, NetworkStatus, Reply, RouteStatus};
 use plymesh_client::client::{Client, Local};
 use plymesh_client::config::Config;
+use plymesh_client::forward::{self, Service};
 use plymesh_client::interface::Interfaces;
 use plymesh_client::own::Own;
+use plymesh_control::commands as control;
+use plymesh_control::control::{PROGRAM, Running};
+use plymesh_control::network::KeyKind;
+use plymesh_relay::server::Server;
+use plymesh_relay::state::StateDir;
+use plymesh_system::commands::Running as Commands;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::time::sleep;
 
 pub const PATIENCE: Duration = Duration::from_secs(30);
@@ -98,39 +110,18 @@ impl Computer {
         self.own().ask(command).await.map_err(|e| e.to_string())
     }
 
-    /// Returns the ID.
-    pub async fn create(&self, network: &str, computer: &str) -> String {
-        let (name, computer) = (network.to_owned(), Some(computer.to_owned()));
-        let command = Command::CreateNetwork { name, computer, range: None };
-        self.ask(command).await.unwrap().text.unwrap()
-    }
-
-    pub async fn invite(&self) -> String {
-        let reply = self.ask(Command::Invite { network: None, minutes: 5 }).await;
-        reply.unwrap().text.unwrap()
-    }
-
     pub async fn join(&self, code: &str, computer: &str) -> Result<String, String> {
         let command =
             Command::Join { code: code.into(), computer: Some(computer.into()), name: None };
         self.ask(command).await.map(|r| r.text.unwrap())
     }
 
-    pub async fn remove(&self, member: &str) -> Result<Reply, String> {
-        self.ask(Command::RemoveMember { member: member.into(), network: None }).await
-    }
-
-    pub async fn leave(&self, destroy: bool) -> Result<Reply, String> {
-        self.ask(Command::LeaveNetwork { network: None, destroy }).await
+    pub async fn leave(&self) -> Result<Reply, String> {
+        self.ask(Command::LeaveNetwork { network: None }).await
     }
 
     pub async fn offer(&self, subnet: &str, stop: bool) -> Result<Reply, String> {
         self.ask(Command::OfferSubnet { subnet: subnet.into(), network: None, stop }).await
-    }
-
-    pub async fn approve(&self, member: &str, subnet: &str, stop: bool) -> Result<Reply, String> {
-        let (member, subnet) = (member.into(), subnet.into());
-        self.ask(Command::ApproveSubnet { member, subnet, network: None, stop }).await
     }
 
     pub async fn use_subnet(&self, subnet: &str, stop: bool) -> Result<Reply, String> {
@@ -140,13 +131,17 @@ impl Computer {
 
     /// The same as `f` says about the routes.
     pub async fn sees_route(&self, what: &str, f: impl Fn(&[RouteStatus]) -> bool) {
-        let end = Instant::now() + PATIENCE;
+        self.sees_network(what, |n| f(&n.routes)).await;
+    }
+
+    pub async fn sees_network(&self, what: &str, f: impl Fn(&NetworkStatus) -> bool) {
+        let end = Instant::now() + 2 * PATIENCE;
         loop {
-            let routes = self.network().await.routes;
-            if f(&routes) {
+            let network = self.network().await;
+            if f(&network) {
                 return;
             }
-            assert!(Instant::now() < end, "not {what}: {routes:?}");
+            assert!(Instant::now() < end, "not {what}: {network:?}");
             sleep(Duration::from_millis(20)).await;
         }
     }
@@ -178,22 +173,230 @@ impl Computer {
     }
 }
 
-/// A network of `a`, `b` and `c`, which `a` manages.
-pub async fn three(config: &str) -> [Computer; 3] {
-    let a = Computer::new(config).await;
-    a.create("home", "a").await;
-    let [b, c] = add_two(&a, config).await;
-    [a, b, c]
+/// The program that manages the network `home`.
+pub struct Control {
+    pub dir: TempDir,
+    running: Option<Running>,
 }
 
-pub async fn add_two(a: &Computer, config: &str) -> [Computer; 2] {
-    let (b, c) = tokio::join!(Computer::new(config), Computer::new(config));
-    assert_eq!(b.join(&a.invite().await, "b").await.unwrap(), "b.home");
-    assert_eq!(c.join(&a.invite().await, "c").await.unwrap(), "c.home");
+impl Control {
+    pub async fn new(config: &str) -> Self {
+        let mut this = Self { dir: TempDir::new(), running: None };
+        fs::write(this.dir.0.join("config.toml"), config).unwrap();
+        this.start().await;
+        this.create("home").await;
+        this
+    }
+
+    pub async fn start(&mut self) {
+        let config = plymesh_control::config::Config::load(&self.dir.0).unwrap();
+        self.running = Some(Running::start(&self.dir.0, &config, Local::Tcp).await.unwrap());
+    }
+
+    pub async fn stop(&mut self) {
+        self.running.take().unwrap().stop().await;
+    }
+
+    pub async fn ask(&self, command: control::Command) -> Result<control::Reply, String> {
+        let commands = Commands::load(&self.dir.0, PROGRAM).unwrap();
+        let request = control::Request { own: commands.secret.clone(), command };
+        let reply: control::Reply = commands.ask(&request, |_| true).await.unwrap();
+        match reply.error {
+            Some(error) => Err(error),
+            None => Ok(reply),
+        }
+    }
+
+    pub async fn create(&self, name: &str) {
+        let command = control::Command::CreateNetwork { name: name.into(), range: None };
+        self.ask(command).await.unwrap();
+    }
+
+    pub async fn status(&self) -> control::NetworkStatus {
+        self.ask(control::Command::Status).await.unwrap().networks.remove(0)
+    }
+
+    pub async fn sees(&self, what: &str, f: impl Fn(&control::NetworkStatus) -> bool) {
+        let end = Instant::now() + 2 * PATIENCE;
+        loop {
+            let status = self.status().await;
+            if f(&status) {
+                return;
+            }
+            assert!(Instant::now() < end, "not {what}: {status:?}");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub async fn sees_request(&self, member: &str) {
+        let is_it = |r: &control::RouteStatus| r.member == member && !r.is_approved;
+        self.sees("a request", |n| n.routes.iter().any(is_it)).await;
+    }
+
+    pub async fn try_code(&self, kind: KeyKind) -> Result<String, String> {
+        let command = control::Command::CreateKey { network: "home".into(), kind };
+        self.ask(command).await.map(|r| r.text.unwrap())
+    }
+
+    /// A code that all computers can use.
+    pub async fn code(&self) -> String {
+        self.try_code(KeyKind::default()).await.unwrap()
+    }
+
+    pub async fn remove(&self, member: &str) -> Result<control::Reply, String> {
+        let (network, member) = ("home".into(), member.into());
+        self.ask(control::Command::RemoveMember { network, member }).await
+    }
+
+    pub async fn approve_subnet(
+        &self,
+        member: &str,
+        subnet: &str,
+        stop: bool,
+    ) -> Result<control::Reply, String> {
+        let (network, member, subnet) = ("home".into(), member.into(), subnet.into());
+        self.ask(control::Command::ApproveSubnet { network, member, subnet, stop }).await
+    }
+
+    pub async fn approve(&self, computer: &str, is_approved: bool) {
+        let (network, computer) = ("home".into(), computer.into());
+        let command = control::Command::Approve { network, computer, is_approved };
+        self.ask(command).await.unwrap();
+    }
+
+    /// Returns what the user should know.
+    pub async fn add_relay(&self, address: &str, token: Option<&str>) -> Vec<String> {
+        let (address, token) = (address.into(), token.map(Into::into));
+        let command = control::Command::AddRelay { network: "home".into(), address, token };
+        self.ask(command).await.unwrap().notes
+    }
+
+    pub async fn remove_relay(&self, relay: &str, force: bool) -> Result<control::Reply, String> {
+        let (network, relay) = ("home".into(), relay.into());
+        self.ask(control::Command::RemoveRelay { network, relay, force }).await
+    }
+}
+
+/// A network of `a`, `b` and `c`.
+pub async fn three(config: &str) -> ([Computer; 3], Control) {
+    let control = Control::new(config).await;
+    (add_three(&control, config).await, control)
+}
+
+pub async fn add_three(control: &Control, config: &str) -> [Computer; 3] {
+    let new = || Computer::new(config);
+    let ([a, b, c], code) =
+        tokio::join!(async { <[_; 3]>::from(tokio::join!(new(), new(), new())) }, control.code());
+    for (computer, name) in [(&a, "a"), (&b, "b"), (&c, "c")] {
+        assert_eq!(computer.join(&code, name).await.unwrap(), format!("{name}.home"));
+    }
     tokio::join!(
         a.sees(&["b.home", "c.home"]),
         b.sees(&["a.home", "c.home"]),
         c.sees(&["a.home", "b.home"])
     );
-    [b, c]
+    [a, b, c]
 }
+
+/// A service that sends back what it gets, as `echo`.
+pub async fn echo() -> Service {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = format!("echo={}", server.local_addr().unwrap()).parse().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = server.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    service
+}
+
+/// Uses it on `from`.
+pub async fn use_echo(from: &Computer, node: &str) -> std::io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let own = from.own();
+    let forward = forward::forward(&own, listener, node.into(), "echo".into()).await?;
+    let work = async {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.write_all(b"hello").await?;
+        let mut answer = [0; 5];
+        stream.read_exact(&mut answer).await?;
+        assert_eq!(&answer, b"hello");
+        Ok(())
+    };
+    tokio::select! {
+        result = work => result,
+        e = forward => Err(e),
+        () = sleep(PATIENCE) => panic!("nothing arrives"),
+    }
+}
+
+/// Whether a service of `to` can be used on `from`.
+pub async fn transfer(from: &Computer, to: &Computer, name: &str) {
+    let own = to.own();
+    let nodes = own.or_all(Vec::new()).await.unwrap();
+    let (_, share) = forward::share(&own, vec![echo().await], nodes.into()).await.unwrap();
+    tokio::select! {
+        result = use_echo(from, name) => result.unwrap(),
+        e = share => panic!("{e}"),
+    }
+}
+
+/// A relay in a thread of its own.
+pub struct Relay {
+    dir: TempDir,
+    listen: SocketAddr,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Relay {
+    pub fn new(settings: &str) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = listener.local_addr().unwrap();
+        drop(listener);
+        let mut this = Self { dir: TempDir::new(), listen, stop: None, thread: None };
+        this.start(settings);
+        this
+    }
+
+    pub fn start(&mut self, settings: &str) {
+        let path = self.dir.0.join("relay.toml");
+        let text = format!("state_dir = 'state'\nlisten = ['{}']\n{settings}", self.listen);
+        fs::write(&path, text).unwrap();
+        let config = plymesh_relay::config::Config::load(&path).unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (started, is_started) = std::sync::mpsc::channel();
+        self.stop = Some(stop);
+        self.thread = Some(std::thread::spawn(move || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async move {
+                let server = Server::new(&config).unwrap();
+                started.send(()).unwrap();
+                server.run(async { drop(stopped.await) }).await;
+            });
+        }));
+        is_started.recv().unwrap();
+    }
+
+    pub fn stop(&mut self) {
+        drop(self.stop.take());
+        let _ = self.thread.take().map(std::thread::JoinHandle::join);
+    }
+
+    pub fn address(&self) -> String {
+        let key = StateDir::open(&self.dir.0.join("state")).unwrap().key().unwrap();
+        format!("{}@{}", key.node_id(), self.listen)
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Nothing goes directly, so that the relay is all that the computers have.
+pub const ONLY: &str = "relay_only = true\n";

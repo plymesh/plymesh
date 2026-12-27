@@ -11,7 +11,7 @@ use std::fmt;
 
 use crate::control::{MAX_PARTS, check_part, read_flag, read_padding};
 use crate::identity::NodeId;
-use crate::membership::NetworkId;
+use crate::issuer::IssuerId;
 use crate::mesh::{LinkReport, MAX_BETWEEN, MAX_RELAYS, read_tags, write_tags};
 use crate::packet::{GroupTag, RelayTag};
 use crate::session::MAX_PAYLOAD;
@@ -32,7 +32,8 @@ pub const MAX_PASSED: usize = MAX_BETWEEN + 1;
 pub enum Group {
     /// Admitted by token or by being listed.
     Access,
-    Network(NetworkId),
+    /// Admitted with permits from the same issuer.
+    Issuer(IssuerId),
     /// Made up by the service that decides about access to a relay. Not shared with other
     /// relays.
     Named([u8; 32]),
@@ -43,7 +44,7 @@ impl Group {
     pub fn scope(&self) -> &[u8] {
         match self {
             Group::Access => &[],
-            Group::Network(id) => id.as_bytes(),
+            Group::Issuer(id) => id.as_bytes(),
             Group::Named(id) => id,
         }
     }
@@ -52,7 +53,7 @@ impl Group {
         let start = |b: &[u8]| b[..8].try_into().expect("IDs are 32 bytes");
         GroupTag(match self {
             Group::Access => 0,
-            Group::Network(id) => u64::from_be_bytes(start(id.as_bytes())),
+            Group::Issuer(id) => u64::from_be_bytes(start(id.as_bytes())),
             Group::Named(id) => u64::from_be_bytes(start(id)),
         })
     }
@@ -60,7 +61,7 @@ impl Group {
     fn write(&self, w: Writer) -> Writer {
         match self {
             Group::Access => w.u8(0),
-            Group::Network(id) => w.u8(1).fixed(id.as_bytes()),
+            Group::Issuer(id) => w.u8(1).fixed(id.as_bytes()),
             Group::Named(id) => w.u8(2).fixed(id),
         }
     }
@@ -68,7 +69,7 @@ impl Group {
     fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
         match r.u8()? {
             0 => Ok(Group::Access),
-            1 => Ok(Group::Network(NetworkId::from_bytes(r.array()?))),
+            1 => Ok(Group::Issuer(IssuerId::from_bytes(r.array()?))),
             2 => Ok(Group::Named(r.array()?)),
             _ => Err(Error::Decode("bad group")),
         }
@@ -79,7 +80,7 @@ impl fmt::Display for Group {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Group::Access => f.write_str("access"),
-            Group::Network(id) => id.fmt(f),
+            Group::Issuer(id) => id.fmt(f),
             Group::Named(id) => {
                 f.write_str("named-")?;
                 id[..4].iter().try_for_each(|b| write!(f, "{b:02x}"))
@@ -114,7 +115,7 @@ pub enum Message {
     },
     /// Part of a revocation list that is newer. Answered with [`Message::Shares`].
     List {
-        network: NetworkId,
+        issuer: IssuerId,
         sequence: u64,
         index: u8,
         count: u8,
@@ -180,9 +181,9 @@ impl Message {
             Message::Ask { group } => group.write(w.u8(ASK)),
             Message::Shares { group, sequence } => group.write(w.u8(SHARES)).u64(*sequence),
             Message::Refuses { group } => group.write(w.u8(REFUSES)),
-            Message::List { network, sequence, index, count, data } => {
+            Message::List { issuer, sequence, index, count, data } => {
                 check_part(*index, *count, data.len(), PART_SIZE)?;
-                let w = w.u8(LIST).fixed(network.as_bytes()).u64(*sequence);
+                let w = w.u8(LIST).fixed(issuer.as_bytes()).u64(*sequence);
                 w.u8(*index).u8(*count).fixed(data)
             }
             Message::Lookup { request, group, node } => {
@@ -228,10 +229,10 @@ impl Message {
             SHARES => Message::Shares { group: Group::read(&mut r)?, sequence: r.u64()? },
             REFUSES => Message::Refuses { group: Group::read(&mut r)? },
             LIST => {
-                let (network, sequence) = (NetworkId::from_bytes(r.array()?), r.u64()?);
+                let (issuer, sequence) = (IssuerId::from_bytes(r.array()?), r.u64()?);
                 let (index, count, data) = (r.u8()?, r.u8()?, r.rest());
                 check_part(index, count, data.len(), PART_SIZE)?;
-                Message::List { network, sequence, index, count, data: data.to_vec() }
+                Message::List { issuer, sequence, index, count, data: data.to_vec() }
             }
             LOOKUP => Message::Lookup {
                 request: r.u32()?,
@@ -274,8 +275,8 @@ impl Message {
 
     /// Divides a signed revocation list. The sender repeats all parts until the other relay
     /// has it.
-    pub fn list(network: NetworkId, sequence: u64, signed: &[u8]) -> Result<Vec<Self>, Error> {
-        divide(signed, |index, count, data| Message::List { network, sequence, index, count, data })
+    pub fn list(issuer: IssuerId, sequence: u64, signed: &[u8]) -> Result<Vec<Self>, Error> {
+        divide(signed, |index, count, data| Message::List { issuer, sequence, index, count, data })
     }
 
     /// Divides an encoded plan.
@@ -305,8 +306,8 @@ mod tests {
     #[test]
     fn messages_survive_round_trips() {
         let (node, address) = (NodeId::from_bytes([7; 32]), RelayAddress(5));
-        let network = NetworkId::from_bytes([8; 32]);
-        let (access, group) = (Group::Access, Group::Network(network));
+        let issuer = IssuerId::from_bytes([8; 32]);
+        let (access, group) = (Group::Access, Group::Issuer(issuer));
         let (a, b) = (RelayTag([1; 3]), RelayTag([2; 3]));
         let up = LinkReport { relay: a, quality: Some(Quality { micros: 6, loss: 10_000 }) };
         let down = LinkReport { relay: b, quality: None };
@@ -341,9 +342,9 @@ mod tests {
 
     #[test]
     fn everything_fits_on_the_longest_way() {
-        let network = NetworkId::from_bytes([8; 32]);
+        let issuer = IssuerId::from_bytes([8; 32]);
         let all = [
-            Message::list(network, 1, &[1; 3 * PART_SIZE]).unwrap(),
+            Message::list(issuer, 1, &[1; 3 * PART_SIZE]).unwrap(),
             Message::plan(1, &[1; 3 * PART_SIZE]).unwrap(),
             vec![Message::Report {
                 plan: 1,
@@ -376,10 +377,10 @@ mod tests {
 
     #[test]
     fn lists_survive_division() {
-        let network = NetworkId::from_bytes([8; 32]);
+        let issuer = IssuerId::from_bytes([8; 32]);
         for len in [1, PART_SIZE, PART_SIZE + 1, MAX_PARTS * PART_SIZE] {
             let data: Vec<u8> = (0..len).map(|n| (n / 7) as u8).collect();
-            let parts = Message::list(network, 3, &data).unwrap();
+            let parts = Message::list(issuer, 3, &data).unwrap();
             let mut assembler = Assembler::new(parts.len() as u8);
             let mut done = None;
             for m in parts.iter().rev() {
@@ -393,15 +394,10 @@ mod tests {
             }
             assert_eq!(done, Some(data));
         }
-        assert!(Message::list(network, 3, &[]).is_err());
-        assert!(Message::list(network, 3, &vec![0; MAX_PARTS * PART_SIZE + 1]).is_err());
-        let short = Message::List {
-            network,
-            sequence: 1,
-            index: 0,
-            count: 2,
-            data: vec![0; PART_SIZE - 1],
-        };
+        assert!(Message::list(issuer, 3, &[]).is_err());
+        assert!(Message::list(issuer, 3, &vec![0; MAX_PARTS * PART_SIZE + 1]).is_err());
+        let short =
+            Message::List { issuer, sequence: 1, index: 0, count: 2, data: vec![0; PART_SIZE - 1] };
         assert!(short.encode().is_err());
     }
 }

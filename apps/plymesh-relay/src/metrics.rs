@@ -1,6 +1,6 @@
 //! Tells monitoring programs how much the relay is used, in the text format of Prometheus.
 //!
-//! Neither nodes nor their addresses are mentioned, only networks and groups.
+//! Neither nodes nor their addresses are mentioned, only groups.
 
 use std::fmt::{Display, Write};
 use std::sync::Arc;

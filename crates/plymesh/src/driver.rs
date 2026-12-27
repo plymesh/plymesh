@@ -923,6 +923,7 @@ mod tests {
             protocols: Vec::new(),
             filter: Arc::new(|_, _| true),
             relays: Vec::new(),
+            guests: false,
             proxy: None,
             relay_only: false,
             settings: Settings::default(),

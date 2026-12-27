@@ -9,7 +9,7 @@ use plymesh_proto::control::{
 };
 use plymesh_proto::handshake::{Config, Purpose};
 use plymesh_proto::identity::{NodeId, SecretKey};
-use plymesh_proto::membership::{Member, NetworkKey};
+use plymesh_proto::issuer::{IssuerKey, Permit};
 use plymesh_proto::session::{Event, PathId, Session, destination};
 use plymesh_proto::{RelayAddress, Relayed, Time};
 
@@ -21,14 +21,12 @@ pub fn key() -> Arc<SecretKey> {
 }
 
 /// Valid from an hour before to an hour after [`NOW`].
-pub fn member(node: NodeId, serial: u64) -> Member {
-    let mut member = Member::new(node, serial, NOW - 3600, NOW + 3600);
-    member.addresses.push("10.1.0.1".parse().unwrap());
-    member
+pub fn unsigned(node: NodeId, serial: u64) -> Permit {
+    Permit::new(node, serial, NOW - 3600, NOW + 3600)
 }
 
-pub fn certificate(network: &NetworkKey, node: NodeId) -> Vec<u8> {
-    network.admit(&member(node, 1)).unwrap()
+pub fn permit(issuer: &IssuerKey, node: NodeId) -> Vec<u8> {
+    issuer.permit(&unsigned(node, 1)).unwrap()
 }
 
 pub struct Client {
@@ -93,6 +91,13 @@ impl Client {
         for part in split(request, document, data).unwrap() {
             self.send(&part, now);
         }
+        request
+    }
+
+    /// Wants guests, or no more of them.
+    pub fn host(&mut self, address: RelayAddress, on: bool, now: Time) -> u32 {
+        let request = self.request();
+        self.send(&ToRelay::Host { request, address, on }, now);
         request
     }
 

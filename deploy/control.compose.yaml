@@ -1,0 +1,21 @@
+# 在容器中运行组网程序，例如在 NAS 或服务器上。用法见 docs/app/control.md。
+name: plymesh-control
+services:
+  control:
+    # 由 main 分支的最新代码生成。加上 --build 则使用当前目录的代码。
+    image: ghcr.io/plymesh/plymesh-control:main
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: control
+    # 端口映射会妨碍打洞直连，也让它看不到自己在局域网中的地址。
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - state:/var/lib/plymesh-control
+
+volumes:
+  state:

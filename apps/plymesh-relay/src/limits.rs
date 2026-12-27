@@ -45,12 +45,12 @@ pub struct Quotas {
 
 impl Settings {
     /// What a node may send in a group. The most specific limit counts: that of the node,
-    /// then of the token it came with, of the network, and of all nodes.
+    /// then of the token it came with, of the group, and of all nodes.
     pub fn limit_of(&self, node: &NodeId, group: &Group, token: Option<&[u8; 32]>) -> Limit {
         let of_node = self.nodes.get(node).copied().flatten();
         let of_group = match group {
             Group::Access => token.and_then(|t| self.tokens.get(t).copied().flatten()),
-            Group::Network(id) => self.networks.get(id).and_then(|n| n.node_rate),
+            Group::Issuer(id) => self.issuers.get(id).and_then(|n| n.node_rate),
             Group::Named(_) => None,
         };
         match (of_node, of_group) {

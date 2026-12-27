@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::auth::Role;
 use crate::identity::{MLDSA_PK, NodeId, PublicKeys};
-use crate::membership::NetworkId;
+use crate::issuer::IssuerId;
 use crate::packet::{DataHeader, HandshakePacket, Kind, RelayAddress, Relayed, Reset};
 use crate::session::{self, Event, Session, Setup, next_root};
 
@@ -21,9 +21,9 @@ fn node_id() {
 }
 
 #[test]
-fn network_id() {
+fn issuer_id() {
     let keys = PublicKeys { ed25519: [0x11; 32], mldsa: [0x22; MLDSA_PK] };
-    let id = NetworkId::from_bytes(keys.fingerprint(b"plymesh-network-id-v1"));
+    let id = IssuerId::from_bytes(keys.fingerprint(b"plymesh-network-id-v1"));
     assert_eq!(id.to_string(), "pn1kic3caiujusca5nthstpfiuaq4fu3lzp7poakl4wm4gj5gqo457eypy");
 }
 

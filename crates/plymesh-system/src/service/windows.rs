@@ -1,7 +1,7 @@
-//! As LocalSystem, because nobody else can create interfaces.
+//! As LocalSystem if the service needs all privileges, otherwise as LocalService.
 
 use std::ffi::{OsStr, OsString};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::mpsc;
 use windows_service::service::{
@@ -16,9 +16,9 @@ use windows_service::{Error, define_windows_service, service_dispatcher};
 use super::*;
 use crate::firewall::{self, tool};
 
-pub const LOG: &str = "client.log in the directory \"data\" of the service";
-const PROGRAM: &str = "plymesh-client.exe";
-const LIBRARY: &str = "wintun.dll";
+/// The one that this process is.
+static THIS: OnceLock<&'static Service> = OnceLock::new();
+
 /// Who can control the service, for the next version.
 const USERS: &str = "users.txt";
 /// Error codes of Windows.
@@ -26,13 +26,18 @@ const ACCESS_DENIED: i32 = 5;
 const DOES_NOT_EXIST: i32 = 1060;
 
 /// Everything is in there, because only administrators can write there.
-fn home() -> io::Result<PathBuf> {
+fn home(service: &Service) -> io::Result<PathBuf> {
     let programs = std::env::var_os("ProgramFiles").ok_or(io::ErrorKind::NotFound)?;
-    Ok(PathBuf::from(programs).join("Plymesh"))
+    Ok(PathBuf::from(programs).join(service.title))
 }
 
-pub fn directory() -> io::Result<PathBuf> {
-    Ok(home()?.join("data"))
+pub fn directory(service: &Service) -> io::Result<PathBuf> {
+    Ok(home(service)?.join("data"))
+}
+
+pub fn log(service: &Service) -> String {
+    let file = service.log_file().ok().flatten().unwrap_or_default();
+    file.display().to_string()
 }
 
 fn error(e: Error) -> io::Error {
@@ -48,12 +53,14 @@ fn error(e: Error) -> io::Error {
     }
 }
 
-fn open(access: ServiceAccess) -> io::Result<windows_service::service::Service> {
+type Installed = windows_service::service::Service;
+
+fn open(service: &Service, access: ServiceAccess) -> io::Result<Installed> {
     let manager = ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT);
-    manager.and_then(|m| m.open_service(NAME, access)).map_err(error)
+    manager.and_then(|m| m.open_service(service.name, access)).map_err(error)
 }
 
-fn stop(service: &windows_service::service::Service) -> io::Result<()> {
+fn stop(service: &Installed) -> io::Result<()> {
     let is_stopped =
         || service.query_status().is_ok_and(|s| s.current_state == ServiceState::Stopped);
     if is_stopped() {
@@ -67,12 +74,15 @@ fn stop(service: &windows_service::service::Service) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::TimedOut, "the service does not stop"))
 }
 
-/// Only the system, administrators and `readers` have access.
-fn protect(directory: &Path, readers: &[String]) -> io::Result<()> {
+/// Only the system, administrators, the service and `readers` have access.
+fn protect(service: &Service, directory: &Path, readers: &[String]) -> io::Result<()> {
     let path = directory.to_string_lossy();
     // By their numbers, because the names depend on the language.
     let mut args = vec![&*path, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F"];
     args.push("*S-1-5-32-544:(OI)(CI)F");
+    if !service.is_privileged {
+        args.push("*S-1-5-19:(OI)(CI)F");
+    }
     let readers: Vec<_> = readers.iter().map(|u| format!("{u}:(OI)(CI)RX")).collect();
     args.extend(readers.iter().map(String::as_str));
     call(&tool("icacls.exe"), &args).map(|_| ())
@@ -183,13 +193,12 @@ fn tell_about_path() {
     };
 }
 
-pub fn install(users: &[String]) -> io::Result<()> {
+pub fn install(service: &Service, users: &[String]) -> io::Result<()> {
     let access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
     let manager = ServiceManager::local_computer(None::<&OsStr>, access).map_err(error)?;
     let program = std::env::current_exe()?;
-    let library = program.with_file_name(LIBRARY);
-    if !library.exists() {
-        let text = format!("{LIBRARY} has to be in the directory of this program");
+    if let Some(missing) = service.libraries.iter().find(|l| !program.with_file_name(l).exists()) {
+        let text = format!("{missing} has to be in the directory of this program");
         return Err(io::Error::new(io::ErrorKind::NotFound, text));
     }
 
@@ -197,10 +206,10 @@ pub fn install(users: &[String]) -> io::Result<()> {
         | ServiceAccess::START
         | ServiceAccess::STOP
         | ServiceAccess::CHANGE_CONFIG;
-    let old = manager.open_service(NAME, all).ok();
+    let old = manager.open_service(service.name, all).ok();
     old.as_ref().map_or(Ok(()), stop)?;
 
-    let (home, data) = (home()?, directory()?);
+    let (home, data) = (home(service)?, directory(service)?);
     let list = home.join(USERS);
     let users = match (users, &old) {
         ([], Some(_)) => fs::read_to_string(&list).ok(),
@@ -211,40 +220,41 @@ pub fn install(users: &[String]) -> io::Result<()> {
     .unwrap_or_else(|| {
         if users.is_empty() { user().into_iter().collect() } else { users.to_vec() }
     });
-    let entry = service_directory().ok_or(io::ErrorKind::NotFound)?;
+    let entry = (service.entry)().ok_or(io::ErrorKind::NotFound)?;
     if entry.exists() {
         // Other users may have had access.
         fs::remove_dir_all(&entry)?;
     }
     for (directory, readers) in [(&data, &[][..]), (&entry, &users)] {
         fs::create_dir_all(directory)?;
-        protect(directory, readers)?;
+        protect(service, directory, readers)?;
     }
-    let target = home.join(PROGRAM);
+    let target = home.join(service.name).with_extension("exe");
     copy(&program, &target)?;
-    copy(&library, &home.join(LIBRARY))?;
+    for library in service.libraries {
+        copy(&program.with_file_name(library), &home.join(library))?;
+    }
     fs::write(&list, users.join("\n"))?;
     change_path(&home, true);
 
     let info = ServiceInfo {
-        name: NAME.into(),
-        display_name: "Plymesh".into(),
+        name: service.name.into(),
+        display_name: service.title.into(),
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
-        executable_path: target,
+        executable_path: target.clone(),
         launch_arguments: vec!["service".into(), "run".into()],
         dependencies: Vec::new(),
-        account_name: None,
+        account_name: (!service.is_privileged).then(|| r"NT AUTHORITY\LocalService".into()),
         account_password: None,
     };
-    let service = match old {
-        Some(service) => service.change_config(&info).map(|()| service),
+    let installed = match old {
+        Some(installed) => installed.change_config(&info).map(|()| installed),
         None => manager.create_service(&info, all),
     };
-    let service = service.map_err(error)?;
-    let text = "Connects this computer with the others of its networks";
-    service.set_description(text).map_err(error)?;
+    let installed = installed.map_err(error)?;
+    installed.set_description(service.description).map_err(error)?;
     let again = |secs| ServiceAction {
         action_type: ServiceActionType::Restart,
         delay: Duration::from_secs(secs),
@@ -255,31 +265,34 @@ pub fn install(users: &[String]) -> io::Result<()> {
         command: None,
         actions: Some(vec![again(2), again(10), again(60)]),
     };
-    service.update_failure_actions(actions).map_err(error)?;
+    installed.update_failure_actions(actions).map_err(error)?;
     // Also if it ends by itself with an error.
-    service.set_failure_actions_on_non_crash_failures(true).map_err(error)?;
+    installed.set_failure_actions_on_non_crash_failures(true).map_err(error)?;
     // Other nodes may try to connect first.
-    firewall::allow_program(&home.join(PROGRAM));
-    service.start::<&OsStr>(&[]).map_err(error)
+    firewall::allow_program(service.title, &target);
+    installed.start::<&OsStr>(&[]).map_err(error)
 }
 
-pub fn uninstall() -> io::Result<()> {
+pub fn uninstall(service: &Service) -> io::Result<()> {
     let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE;
-    let service = open(access)?;
-    stop(&service)?;
-    firewall::forbid_program();
-    let _ = fs::remove_file(home()?.join(USERS));
-    change_path(&home()?, false);
-    service.delete().map_err(error)
+    let installed = open(service, access)?;
+    stop(&installed)?;
+    firewall::forbid(service.title);
+    let home = home(service)?;
+    let _ = fs::remove_file(home.join(USERS));
+    change_path(&home, false);
+    installed.delete().map_err(error)
 }
 
-pub fn run(_: Vec<u32>) -> io::Result<()> {
-    service_dispatcher::start(NAME, service_main).map_err(error)
+pub fn run(service: &'static Service, _: Vec<u32>) -> io::Result<()> {
+    let this = THIS.get_or_init(|| service);
+    service_dispatcher::start(this.name, service_main).map_err(error)
 }
 
 define_windows_service!(service_main, handle);
 
 fn handle(_: Vec<OsString>) {
+    let Some(service) = THIS.get() else { return };
     let (sender, mut stopped) = mpsc::unbounded_channel();
     let handler = move |event| match event {
         ServiceControl::Stop | ServiceControl::Shutdown => {
@@ -290,9 +303,9 @@ fn handle(_: Vec<OsString>) {
         _ => ServiceControlHandlerResult::NotImplemented,
     };
     // Without it, the system ends this process.
-    let Ok(handle) = service_control_handler::register(NAME, handler) else { return };
-    let handle = Mutex::new(handle);
-    let report = |state, exit_code| {
+    let Ok(handle) = service_control_handler::register(service.name, handler) else { return };
+    let handle = Arc::new(Mutex::new(handle));
+    let report = move |state, exit_code| {
         let status = ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: state,
@@ -311,12 +324,13 @@ fn handle(_: Vec<OsString>) {
     };
     let good = ServiceExitCode::Win32(0);
     report(ServiceState::Running, good);
-    let stopped = async {
+    let r = report.clone();
+    let stopped = async move {
         stopped.recv().await;
-        report(ServiceState::StopPending, good);
+        r(ServiceState::StopPending, good);
     };
     let result = tokio::runtime::Runtime::new()
-        .and_then(|runtime| runtime.block_on(serve(Vec::new(), stopped)));
+        .and_then(|runtime| runtime.block_on((service.serve)(Vec::new(), Box::pin(stopped))));
     let code = if result.is_ok() { good } else { ServiceExitCode::ServiceSpecific(1) };
     report(ServiceState::Stopped, code);
 }

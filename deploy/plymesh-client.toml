@@ -34,13 +34,10 @@ rdp = false
 # name = "home"
 # allow = ["tcp:22", "udp:5000-5010"]
 
-# 可以有几个中继。token、credential、certificate（文件名）取决于中继的接入方式，公开的中继都不需要。
+# 用于 peer add 添加的节点和直连码，可以有几个。组网使用的中继由组网程序决定，不用写在这里。
+# token、credential、permit（文件名）取决于中继的接入方式，公开的中继都不需要。
 # [[relay]]
 # address = "pm1…@relay.example.com:443"
 # name = "home"
 # token = "…"
 
-# 中继的 [[network]] 中有这个组网时，写它在本机的名字，不需要 token。只需要写在管理组网的电脑上。
-# [[relay]]
-# address = "pm1…@relay.example.org:443"
-# network = "home"

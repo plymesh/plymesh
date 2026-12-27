@@ -1,10 +1,13 @@
 //! Canonical encoding: big-endian integers, fixed-size fields written as is, and
-//! variable-size fields with a `u16` length prefix.
+//! variable-size fields with a `u16` length prefix. Only for other crates of this project.
+
+use std::net::IpAddr;
 
 use crate::Error;
+pub use crate::handshake::sha256;
 
 #[derive(Default)]
-pub(crate) struct Writer(Vec<u8>);
+pub struct Writer(Vec<u8>);
 
 impl From<Vec<u8>> for Writer {
     /// Appends to what is there.
@@ -45,12 +48,20 @@ impl Writer {
         self.u16(len).fixed(v)
     }
 
+    /// The number of bytes and the address.
+    pub fn ip(self, ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(ip) => self.u8(4).fixed(&ip.octets()),
+            IpAddr::V6(ip) => self.u8(16).fixed(&ip.octets()),
+        }
+    }
+
     pub fn finish(self) -> Vec<u8> {
         self.0
     }
 }
 
-pub(crate) struct Reader<'a>(&'a [u8]);
+pub struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
@@ -89,6 +100,20 @@ impl<'a> Reader<'a> {
             return Err(Error::Decode("variable field too long"));
         }
         self.fixed(len)
+    }
+
+    pub fn ip(&mut self) -> Result<IpAddr, Error> {
+        match self.u8()? {
+            4 => Ok(self.array::<4>()?.into()),
+            16 => Ok(self.array::<16>()?.into()),
+            _ => Err(Error::Decode("bad address length")),
+        }
+    }
+
+    /// The length of a list.
+    pub fn count(&mut self, max: usize) -> Result<usize, Error> {
+        let n = usize::from(self.u8()?);
+        if n > max { Err(Error::TooLarge) } else { Ok(n) }
     }
 
     pub fn rest(&mut self) -> &'a [u8] {

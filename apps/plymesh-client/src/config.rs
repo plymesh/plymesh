@@ -10,13 +10,12 @@ use std::{fs, io};
 
 use plymesh::{Access, Builder, Endpoint, NodeId, Policy, Proxy, RelayAddr};
 use plymesh_netstack::{Filter, Ports};
+use plymesh_system::files::{read, write};
 use serde::Deserialize;
 use serde::de::Error;
 
-use crate::state::write;
-
 pub const CONFIG_FILE: &str = "config.toml";
-const POLICY_FILE: &str = "policy.toml";
+pub(crate) const POLICY_FILE: &str = "policy.toml";
 /// The same as without a file.
 const EXAMPLE: &str = include_str!("../../../deploy/plymesh-client.toml");
 
@@ -35,8 +34,8 @@ pub struct Config {
     /// For reaching relays. `env` takes it from the environment.
     proxy: Option<String>,
     pub log: String,
-    /// In a network with this many others, there are only connections that are used, and to who
-    /// manages it. Otherwise each computer would have to keep contact with hundreds.
+    /// In a network with this many others, there are only connections that are used.
+    /// Otherwise each computer would have to keep contact with hundreds.
     #[serde(skip)]
     pub many: usize,
     /// Those that are not used end after this time.
@@ -70,10 +69,8 @@ struct Relay {
     name: Option<String>,
     token: Option<String>,
     credential: Option<String>,
-    /// The file with a certificate, relative to the directory.
-    certificate: Option<String>,
-    /// The relay lets the members of this network in.
-    network: Option<String>,
+    /// The file with a permit, relative to the directory.
+    permit: Option<String>,
 }
 
 /// Settings for a network that this computer is in.
@@ -177,24 +174,11 @@ impl Acceleration {
 /// A relay from the configuration.
 pub struct ConfiguredRelay {
     pub addr: RelayAddr,
-    /// Empty if only a network gives access.
     pub access: Vec<Access>,
-    /// Members of a network of this computer can use the relay with it, too.
-    pub token: Option<String>,
-    pub network: Option<String>,
 }
 
 fn invalid(path: &Path, e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()))
-}
-
-/// Nothing if there is no such file.
-fn read(path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
-    }
 }
 
 impl Config {
@@ -217,6 +201,18 @@ impl Config {
         })
     }
 
+    /// For a node with a new key next to that of the configuration, which nobody knows.
+    #[must_use]
+    pub fn for_new_key(mut self) -> Self {
+        for relay in &mut self.relay {
+            relay.permit = None;
+        }
+        self.network.clear();
+        self.listen_tcp.clear();
+        self.port = None;
+        self
+    }
+
     pub fn has_relays(&self) -> bool {
         !self.relay.is_empty()
     }
@@ -228,15 +224,14 @@ impl Config {
             let mut access = Vec::new();
             access.extend(r.token.clone().map(Access::Token));
             access.extend(r.credential.clone().map(Access::Credential));
-            if let Some(file) = &r.certificate {
+            if let Some(file) = &r.permit {
                 let file = directory.join(file);
-                access.push(Access::Certificate(fs::read(&file).map_err(|e| invalid(&file, e))?));
+                access.push(Access::Permit(fs::read(&file).map_err(|e| invalid(&file, e))?));
             }
-            if access.is_empty() && r.network.is_none() {
+            if access.is_empty() {
                 access.push(Access::Listed);
             }
-            let (token, network) = (r.token.clone(), r.network.clone());
-            Ok(ConfiguredRelay { addr, access, token, network })
+            Ok(ConfiguredRelay { addr, access })
         };
         self.relay.iter().map(read).collect()
     }
@@ -260,7 +255,7 @@ impl Config {
         let named = self.relay.iter().zip(&relays);
         let names: Vec<(&str, NodeId)> =
             named.filter_map(|(r, c)| Some((r.name.as_deref()?, c.addr.node))).collect();
-        for ConfiguredRelay { addr, access, .. } in &relays {
+        for ConfiguredRelay { addr, access } in &relays {
             builder = access.iter().fold(builder, |b, a| b.relay(addr.clone(), a.clone()));
         }
         builder = self.listen_tcp.iter().fold(builder, |b, addr| b.listen_tcp(*addr));

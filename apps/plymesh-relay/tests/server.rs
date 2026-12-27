@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use common::{Client, TOKEN, key, member};
+use common::{Client, TOKEN, key};
 use plymesh_proto::RelayAddress;
 use plymesh_proto::carrier::{Decoder, Framing};
 use plymesh_proto::control::{Access, Document, Refusal, ToRelay};
 use plymesh_proto::identity::{NodeId, SecretKey};
-use plymesh_proto::membership::{NetworkKey, RevocationList};
+use plymesh_proto::issuer::{IssuerKey, Permit, RevocationList};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
@@ -110,8 +110,8 @@ impl Node {
         self.result(request).unwrap()
     }
 
-    fn join(&mut self, certificate: &[u8]) -> Result<RelayAddress, Refusal> {
-        let request = self.client.upload(Document::Certificate, certificate, self.now());
+    fn join(&mut self, permit: &[u8]) -> Result<RelayAddress, Refusal> {
+        let request = self.client.upload(Document::Permit, permit, self.now());
         self.result(request)
     }
 
@@ -125,10 +125,9 @@ fn unix_time() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
 
-fn certificate(network: &NetworkKey, node: NodeId, serial: u64) -> Vec<u8> {
-    let mut m = member(node, serial);
-    (m.not_before, m.not_after) = (unix_time() - 10, unix_time() + 1000);
-    network.admit(&m).unwrap()
+fn permit(network: &IssuerKey, node: NodeId, serial: u64) -> Vec<u8> {
+    let permit = Permit::new(node, serial, unix_time() - 10, unix_time() + 1000);
+    network.permit(&permit).unwrap()
 }
 
 /// Sends a request to the address for metrics, and returns the whole answer.
@@ -347,12 +346,12 @@ fn udp_and_tcp_nodes_exchange_packets() {
 
 #[test]
 fn identity_and_revocations_survive_a_restart() {
-    let network = NetworkKey::generate().unwrap();
-    let networks = format!("[[network]]\nid = '{}'", network.id());
+    let network = IssuerKey::generate().unwrap();
+    let networks = format!("[[group]]\nissuer = '{}'", network.id());
     let dir = TempDir::new();
     let mut relay = Relay::start(&dir, &networks);
     let (key_a, key_b) = (key(), key());
-    let cert = |k: &SecretKey| certificate(&network, k.node_id(), 1);
+    let cert = |k: &SecretKey| permit(&network, k.node_id(), 1);
 
     let mut a = Node::udp(key_a.clone(), relay.id, relay.addr);
     let mut b = Node::tcp(key_b.clone(), relay.id, relay.addr);
@@ -584,9 +583,9 @@ impl Drop for Running {
 /// Everything goes through the log at the most detailed level.
 #[test]
 fn the_log_contains_no_secrets() {
-    let network = NetworkKey::generate().unwrap();
+    let network = IssuerKey::generate().unwrap();
     let dir = TempDir::new();
-    let more = format!("[log]\nfilter = 'trace'\n[[network]]\nid = '{}'", network.id());
+    let more = format!("[log]\nfilter = 'trace'\n[[group]]\nissuer = '{}'", network.id());
     let config = config(&dir.0, ANY_PORT, &more);
     let id = program(&["id", &config]).output().unwrap();
     assert!(id.status.success());
@@ -612,7 +611,7 @@ fn the_log_contains_no_secrets() {
     let request = a.client.register(wrong, a.now());
     assert_eq!(a.result(request), Err(Refusal::NotAllowed));
     let node = a.client.node();
-    a.join(&certificate(&network, node, 1)).unwrap();
+    a.join(&permit(&network, node, 1)).unwrap();
     a.relay(at_a, at_b, b"private payload");
     b.run("receiving", |c| !c.relayed.is_empty());
     let now = a.now();

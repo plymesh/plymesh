@@ -5,7 +5,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use plymesh::Endpoint;
-use plymesh_client::admin::Command;
 use plymesh_client::forward;
 use plymesh_client::interface::{Interfaces, MemoryInterface};
 use plymesh_client::state::State;
@@ -111,27 +110,28 @@ fn is_refusal(answer: &[u8], packet: &[u8]) -> bool {
         && packet.starts_with(&content[8..])
 }
 
-/// A network of `a` and `b`, which `a` manages.
-async fn two() -> [(Machine, Port); 2] {
+/// A network of `a` and `b`.
+async fn two() -> ([(Machine, Port); 2], Control) {
     two_with(["", ""]).await
 }
 
 /// With these configurations.
-async fn two_with(config: [&str; 2]) -> [(Machine, Port); 2] {
+async fn two_with(config: [&str; 2]) -> ([(Machine, Port); 2], Control) {
     let [a, b] = config.map(Machine::with);
-    let (mut a, mut b) = tokio::join!(a, b);
-    a.computer.create("home", "a").await;
-    b.computer.join(&a.computer.invite().await, "b").await.unwrap();
+    let (mut a, mut b, control) = tokio::join!(a, b, Control::new(""));
+    let code = control.code().await;
+    a.computer.join(&code, "a").await.unwrap();
+    b.computer.join(&code, "b").await.unwrap();
     let (mut at_a, mut at_b) = tokio::join!(a.interface(), b.interface());
     tokio::join!(a.computer.sees(&["b.home"]), b.computer.sees(&["a.home"]));
     let names = ["b.home.internal", "a.home.internal"];
     tokio::join!(learns(&mut at_a, names[0], true), learns(&mut at_b, names[1], true));
-    [(a, at_a), (b, at_b)]
+    ([(a, at_a), (b, at_b)], control)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn packets_reach_other_members() {
-    let [(a, mut at_a), (b, mut at_b)] = two().await;
+    let ([(a, mut at_a), (b, mut at_b)], control) = two().await;
     let network = a.computer.network().await;
     assert_eq!((network.interface.as_deref(), network.interface_error), (Some("memory"), None));
     assert_eq!(network.members[0].addresses[0], at_a.ipv4().to_string());
@@ -167,14 +167,14 @@ async fn packets_reach_other_members() {
 
     // A new member can be reached at once.
     let mut c = Machine::new().await;
-    c.computer.join(&a.computer.invite().await, "c").await.unwrap();
+    c.computer.join(&control.code().await, "c").await.unwrap();
     let mut at_c = c.interface().await;
     tokio::join!(b.computer.sees(&["a.home", "c.home"]), c.computer.sees(&["a.home", "b.home"]));
     at_c.reaches(&mut at_b, 500).await;
     at_b.reaches(&mut at_c, 500).await;
 
     // Without the network, there is no interface.
-    c.computer.leave(false).await.unwrap();
+    c.computer.leave().await.unwrap();
     assert!(timeout(PATIENCE, at_c.0.recv.recv()).await.unwrap().is_none());
 }
 
@@ -183,7 +183,8 @@ async fn packets_reach_other_members() {
 async fn computers_reach_themselves() {
     // Others being refused does not matter here.
     let mut a = Machine::with("[[network]]\nname = 'home'\nallow = []").await;
-    a.computer.create("home", "a").await;
+    let control = Control::new("").await;
+    a.computer.join(&control.code().await, "a").await.unwrap();
     let mut port = a.interface().await;
     for own in [port.ipv4(), port.ipv6()] {
         let packet = udp(own, own, 100);
@@ -194,7 +195,7 @@ async fn computers_reach_themselves() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn packets_wait_for_a_connection() {
-    let [(_a, mut at_a), (mut b, at_b)] = two().await;
+    let ([(_a, mut at_a), (mut b, at_b)], _control) = two().await;
     b.computer.stop().await;
     let packet = udp(at_a.ipv4(), at_b.ipv4(), 100);
     // The connection may have ended a moment ago, or not yet.
@@ -224,9 +225,9 @@ async fn packets_wait_for_a_connection() {
 #[tokio::test(flavor = "multi_thread")]
 async fn forged_packets_are_dropped() {
     const PROTOCOL: &[u8] = b"plymesh-client/1";
-    let [(a, mut at_a), (mut b, at_b)] = two().await;
+    let ([(a, mut at_a), (mut b, at_b)], control) = two().await;
     let mut c = Machine::new().await;
-    c.computer.join(&a.computer.invite().await, "c").await.unwrap();
+    c.computer.join(&control.code().await, "c").await.unwrap();
     let at_c = c.interface().await;
     b.computer.stop().await;
     a.computer.sees(&["c.home"]).await;
@@ -291,7 +292,7 @@ fn between(from: (IpAddr, u16), to: (IpAddr, u16)) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread")]
 async fn computers_can_refuse_connections() {
     let config = "[[network]]\nname = 'home'\nallow = ['udp:53', 'tcp:22']";
-    let [(a, mut at_a), (b, mut at_b)] = two_with(["", config]).await;
+    let ([(a, mut at_a), (b, mut at_b)], _control) = two_with(["", config]).await;
     let open = b.computer.network().await.open;
     assert_eq!(open.unwrap(), ["udp:53", "tcp:22"]);
     assert_eq!(a.computer.network().await.open, None);
@@ -360,7 +361,7 @@ async fn learns(at: &mut Port, name: &str, is_member: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn members_have_names() {
-    let [(a, mut at_a), (_b, mut at_b)] = two().await;
+    let ([(a, mut at_a), (_b, mut at_b)], control) = two().await;
     let zone = a.computer.network().await.zone;
     assert_eq!(zone.as_deref(), Some("home.internal"));
     let bytes = |ip: IpAddr| match ip {
@@ -380,12 +381,13 @@ async fn members_have_names() {
         assert_eq!(look_up(at, "b.xhome.internal", 1).await, Err(5));
         assert_eq!(look_up(at, "example.com", 1).await, Err(5));
     }
-    // New members have names at once, and lose them when they are removed.
+    // New members have names soon, and lose them when they are removed.
     let mut c = Machine::new().await;
-    c.computer.join(&a.computer.invite().await, "c").await.unwrap();
+    c.computer.join(&control.code().await, "c").await.unwrap();
     let at_c = c.interface().await;
+    learns(&mut at_a, "c.home.internal", true).await;
     assert_eq!(look_up(&mut at_a, "c.home.internal", 1).await, Ok(bytes(at_c.ipv4())));
-    a.computer.remove("c").await.unwrap();
+    control.remove("c").await.unwrap();
     learns(&mut at_a, "c.home.internal", false).await;
     // Nothing else is there.
     let packet = between((at_a.ipv4(), 4000), (at_a.0.about.server.into(), 54));
@@ -395,19 +397,17 @@ async fn members_have_names() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn removed_members_get_nothing() {
-    let [(a, mut at_a), (_b, mut at_b)] = two().await;
+    let ([(a, mut at_a), (_b, mut at_b)], control) = two().await;
     at_b.reaches(&mut at_a, 100).await;
-    a.computer.remove("b").await.unwrap();
+    control.remove("b").await.unwrap();
     let start = Instant::now();
     // Its interface goes away, too.
     assert!(timeout(PATIENCE, at_b.0.recv.recv()).await.unwrap().is_none());
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    a.computer.sees_network("alone", |n| n.members.len() == 1).await;
     let packet = udp(at_a.ipv4(), at_b.ipv4(), 100);
     at_a.send(&packet).await;
     assert!(is_refusal(&at_a.recv().await, &packet));
-    sleep(Duration::from_millis(100)).await;
-    let reply = a.computer.ask(Command::Networks).await.unwrap();
-    assert_eq!(reply.networks[0].members.len(), 1);
 }
 
 /// In a large network, computers only talk to those they need.
@@ -417,38 +417,45 @@ async fn connections_are_made_on_demand() {
         let (sender, interfaces) = mpsc::unbounded_channel();
         Machine { computer: Computer::in_large(Interfaces::Memory(sender)).await, interfaces }
     };
-    let (mut a, mut b, mut c) = tokio::join!(machine(), machine(), machine());
-    a.computer.create("home", "a").await;
-    for (m, name) in [(&b, "b"), (&c, "c")] {
-        m.computer.join(&a.computer.invite().await, name).await.unwrap();
+    let (mut a, mut b, mut c, control) =
+        tokio::join!(machine(), machine(), machine(), Control::new(""));
+    let code = control.code().await;
+    for (m, name) in [(&a, "a"), (&b, "b"), (&c, "c")] {
+        m.computer.join(&code, name).await.unwrap();
     }
     let (_at_a, mut at_b, mut at_c) = tokio::join!(a.interface(), b.interface(), c.interface());
-    a.computer.sees(&["b.home", "c.home"]).await;
     // There may have been a connection before they knew how large the network is.
-    tokio::join!(b.computer.sees(&["a.home"]), c.computer.sees(&["a.home"]));
+    tokio::join!(a.computer.sees(&[]), b.computer.sees(&[]), c.computer.sees(&[]));
     learns(&mut at_b, "c.home.internal", true).await;
     let members = b.computer.network().await.members;
     let on_demand = members.iter().map(|m| m.is_on_demand);
-    assert_eq!(on_demand.collect::<Vec<_>>(), [false, false, true]);
+    assert_eq!(on_demand.collect::<Vec<_>>(), [true, false, true]);
 
     at_b.reaches(&mut at_c, 100).await;
-    b.computer.sees(&["a.home", "c.home"]).await;
+    b.computer.sees(&["c.home"]).await;
     // As long as there is traffic, it stays.
     let end = Instant::now() + IDLE + Duration::from_secs(1);
     while Instant::now() < end {
         at_c.reaches(&mut at_b, 100).await;
         sleep(Duration::from_millis(200)).await;
     }
-    assert_eq!(b.computer.online().await, ["a.home", "c.home"]);
-    tokio::join!(b.computer.sees(&["a.home"]), c.computer.sees(&["a.home"]));
-    // The one who manages the network is never left.
-    a.computer.sees(&["b.home", "c.home"]).await;
+    assert_eq!(b.computer.online().await, ["c.home"]);
+    tokio::join!(b.computer.sees(&[]), c.computer.sees(&[]));
+    // News still arrive, because everybody is in contact with the one who has them.
+    let rename = plymesh_control::commands::Command::RenameMember {
+        network: "home".into(),
+        member: "a".into(),
+        name: "nas".into(),
+    };
+    control.ask(rename).await.unwrap();
+    learns(&mut at_b, "nas.home.internal", true).await;
 
     // A stream needs the connection even if nothing is sent.
     let (at_b, at_c) = (b.computer.own(), c.computer.own());
     let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let service = format!("echo={}", echo.local_addr().unwrap()).parse().unwrap();
-    let shared = forward::share(&at_c, vec![service], vec!["b.home".into()]).await.unwrap();
+    let (_, shared) =
+        forward::share(&at_c, vec![service], vec!["b.home".into()].into()).await.unwrap();
     tokio::spawn(shared);
     let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = local.local_addr().unwrap();
@@ -461,7 +468,7 @@ async fn connections_are_made_on_demand() {
     let mut buf = [0];
     timeout(PATIENCE, far.read_exact(&mut buf)).await.unwrap().unwrap();
     drop((near, far));
-    b.computer.sees(&["a.home"]).await;
+    b.computer.sees(&[]).await;
 }
 
 /// A program that has a connection. It takes the place of the system, too.
@@ -549,7 +556,7 @@ impl Program {
 #[tokio::test(flavor = "multi_thread")]
 async fn tcp_connections_become_streams() {
     for kind in [0, 1] {
-        let [(_a, at_a), (_b, at_b)] = two_with(["", ""]).await;
+        let ([(_a, at_a), (_b, at_b)], _control) = two_with(["", ""]).await;
         let ends = [(at_a.ipv4(), at_b.ipv4()), (at_a.ipv6(), at_b.ipv6())][kind];
         let (mut a, first) = Program::start(at_a, ends.0, ends.1).await;
         let (mut b, arrived) = Program::accept(at_b).await;
@@ -570,7 +577,7 @@ async fn tcp_connections_become_streams() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tcp_connections_can_stay_packets() {
-    let [(_a, at_a), (_b, mut at_b)] = two_with([NOT_ACCELERATED, ""]).await;
+    let ([(_a, at_a), (_b, mut at_b)], _control) = two_with([NOT_ACCELERATED, ""]).await;
     let (from, to) = (at_a.ipv4(), at_b.ipv4());
     let (mut a, first) = Program::start(at_a, from, to).await;
     let packet = at_b.recv().await;
@@ -583,7 +590,7 @@ async fn tcp_connections_can_stay_packets() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refusals_arrive_at_once() {
-    let [(_a, at_a), (_b, mut at_b)] = two_with(["", ""]).await;
+    let ([(_a, at_a), (_b, mut at_b)], _control) = two_with(["", ""]).await;
     let (from, to) = (at_a.ipv4(), at_b.ipv4());
     let (mut a, _) = Program::start(at_a, from, to).await;
     // Nobody has answered yet.
@@ -592,7 +599,7 @@ async fn refusals_arrive_at_once() {
     at_b.send(&answer).await;
     a.until(Progress::Reset).await;
 
-    let [(_a, at_a), (_b, mut at_b)] =
+    let ([(_a, at_a), (_b, mut at_b)], _control) =
         two_with(["", "[[network]]\nname = 'home'\nallow = ['tcp:22']"]).await;
     let (from, to) = (at_a.ipv4(), at_b.ipv4());
     let (mut a, first) = Program::start(at_a, from, to).await;
@@ -604,7 +611,7 @@ async fn refusals_arrive_at_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn broken_connections_break_at_the_other_end() {
     let open = async || {
-        let [(a, at_a), (b, at_b)] = two_with(["", ""]).await;
+        let ([(a, at_a), (b, at_b)], _control) = two_with(["", ""]).await;
         let (from, to) = (at_a.ipv4(), at_b.ipv4());
         let (mut at_a, _) = Program::start(at_a, from, to).await;
         let (mut at_b, _) = Program::accept(at_b).await;
@@ -624,7 +631,7 @@ async fn broken_connections_break_at_the_other_end() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ports_can_be_used_again() {
-    let [(_a, at_a), (_b, at_b)] = two_with(["", ""]).await;
+    let ([(_a, at_a), (_b, at_b)], _control) = two_with(["", ""]).await;
     let (from, to) = (at_a.ipv4(), at_b.ipv4());
     let (mut a, _) = Program::start(at_a, from, to).await;
     let (mut b, _) = Program::accept(at_b).await;
@@ -646,22 +653,23 @@ fn real_address() -> IpAddr {
 }
 
 /// `a` uses a subnet of `b`, which has this configuration.
-async fn with_subnet(config: &str) -> ([(Machine, Port); 2], IpAddr) {
-    let machines = two_with([NOT_ACCELERATED, config]).await;
+async fn with_subnet(config: &str) -> ([(Machine, Port); 2], IpAddr, Control) {
+    let (machines, control) = two_with([NOT_ACCELERATED, config]).await;
     let ip = real_address();
     let subnet = format!("{ip}/32");
     let [(a, _), (b, _)] = &machines;
     let reply = b.computer.offer(&subnet, false).await.unwrap();
     assert_eq!(reply.notes.len(), 1);
-    a.computer.sees_route("requested", |r| r.len() == 1 && !r[0].is_approved).await;
+    control.sees_request("b").await;
     a.computer.use_subnet(&subnet, false).await.unwrap_err();
-    a.computer.approve("b", &subnet, false).await.unwrap();
+    control.approve_subnet("b", &subnet, false).await.unwrap();
+    a.computer.sees_route("offered", |r| r.len() == 1 && r[0].is_approved).await;
     b.computer.sees_route("approved", |r| r.len() == 1 && r[0].is_approved && r[0].is_own).await;
     a.computer.use_subnet(&subnet, false).await.unwrap();
     a.computer.sees_route("used", |r| r[0].is_used && r[0].error.is_none()).await;
     // Until both know where packets go.
     sleep(Duration::from_millis(200)).await;
-    (machines, ip)
+    (machines, ip, control)
 }
 
 /// The next message of UDP, which may arrive in parts.
@@ -680,7 +688,7 @@ async fn next_message(port: &mut Port, parts: &mut Parts) -> (SocketAddr, Socket
 
 #[tokio::test(flavor = "multi_thread")]
 async fn subnets_can_be_reached_over_tcp() {
-    let ([(a, at_a), (b, mut at_b)], ip) = with_subnet("").await;
+    let ([(a, at_a), (b, mut at_b)], ip, control) = with_subnet("").await;
     let service = TcpListener::bind((ip, 0)).await.unwrap();
     let address = service.local_addr().unwrap();
     let from = at_a.ipv4();
@@ -719,7 +727,7 @@ async fn subnets_can_be_reached_over_tcp() {
     // Nobody agrees any more, so what is open ends, too.
     let (mut program, mut stream) = open(program.port).await;
     let subnet = format!("{ip}/32");
-    a.computer.approve("b", &subnet, true).await.unwrap();
+    control.approve_subnet("b", &subnet, true).await.unwrap();
     program.until(Progress::Reset).await;
     let end = timeout(PATIENCE, stream.read(&mut [0])).await.unwrap();
     assert!(end.is_err() || end.unwrap() == 0);
@@ -729,14 +737,14 @@ async fn subnets_can_be_reached_over_tcp() {
     a.computer.sees_route("lost", |r| r.iter().any(|r| r.is_used && !r.is_approved)).await;
     // Nothing of this has reached the interface of the other one.
     assert!(at_b.is_silent().await);
-    a.computer.approve("b", &subnet, false).await.unwrap();
+    control.approve_subnet("b", &subnet, false).await.unwrap();
     b.computer.offer(&subnet, true).await.unwrap();
     a.computer.sees_route("withdrawn", |r| r.iter().all(|r| !r.is_approved)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn subnets_can_be_reached_over_udp() {
-    let ([(_a, mut at_a), (_b, mut at_b)], ip) = with_subnet("").await;
+    let ([(_a, mut at_a), (_b, mut at_b)], ip, _control) = with_subnet("").await;
     let service = UdpSocket::bind((ip, 0)).await.unwrap();
     let address = service.local_addr().unwrap();
     let program = SocketAddr::from((at_a.ipv4(), 6000));
@@ -782,7 +790,7 @@ async fn subnets_can_be_reached_over_udp() {
 #[tokio::test(flavor = "multi_thread")]
 async fn subnets_do_not_open_the_computer_itself() {
     let config = "[[network]]\nname = 'home'\nallow = ['udp:53']";
-    let ([(_a, mut at_a), (_b, mut at_b)], ip) = with_subnet(config).await;
+    let ([(_a, mut at_a), (_b, mut at_b)], ip, _control) = with_subnet(config).await;
     let service = TcpListener::bind((ip, 0)).await.unwrap();
     let address = service.local_addr().unwrap();
     let packet = between((at_a.ipv4(), 4000), (ip, address.port()));
@@ -800,16 +808,18 @@ async fn subnets_do_not_open_the_computer_itself() {
 /// It takes no privileges to let others use a subnet.
 #[tokio::test(flavor = "multi_thread")]
 async fn subnets_need_no_interface_there() {
-    let (mut a, b) = tokio::join!(Machine::with(""), Computer::new(""));
-    a.computer.create("home", "a").await;
-    b.join(&a.computer.invite().await, "b").await.unwrap();
+    let (mut a, b, control) = tokio::join!(Machine::with(""), Computer::new(""), Control::new(""));
+    let code = control.code().await;
+    a.computer.join(&code, "a").await.unwrap();
+    b.join(&code, "b").await.unwrap();
     let mut at_a = a.interface().await;
     let ip = real_address();
     let subnet = format!("{ip}/32");
     b.offer(&subnet, false).await.unwrap();
-    a.computer.sees_route("requested", |r| r.len() == 1).await;
-    a.computer.approve("b", &subnet, false).await.unwrap();
+    control.sees_request("b").await;
+    control.approve_subnet("b", &subnet, false).await.unwrap();
     b.sees_route("approved", |r| r[0].is_approved).await;
+    a.computer.sees_route("offered", |r| r.len() == 1).await;
     a.computer.use_subnet(&subnet, false).await.unwrap();
     a.computer.sees_route("used", |r| r[0].is_used && r[0].error.is_none()).await;
     sleep(Duration::from_millis(200)).await;
