@@ -1,15 +1,15 @@
 # 使用客户端
 
-`plymesh-client` 让几台电脑直接互通，不需要公网 IP。它可以：
+Plymesh 客户端把几台电脑组成网络，让它们直接互通，不需要公网 IP。用[安装包](#安装)安装后，任何程序都可以直接用成员的名字或 IP 地址访问它们。
+
+日常使用打开[窗口](#使用窗口)就够了。命令 `plymesh-client` 能做同样的事，还可以：
 
 - 把一台电脑上的 TCP 服务（网页、SSH、远程桌面等）变成另一台电脑上的本地端口
 - 传文件，中断后从断点继续
-- 用一个码临时连接另一台电脑，不需要互相添加
-- 把几台电脑组成网络，用名字互相访问，见[组网](#组网)
-- 访问成员所在局域网中的其他设备
+- [用一个码](#用码连接)临时连接另一台电脑，不需要互相添加
 - 让其他应用共用这个节点，见[编写使用客户端的应用](local.md)
 
-用[安装包](#安装)安装后，每个网络有一块虚拟网卡：任何程序都可以直接用成员的名字或 IP 地址访问它们。不想安装或没有管理员权限时，也可以[直接运行程序](#不安装)。
+不想安装或没有管理员权限时，也可以[直接运行程序](#不安装)。
 
 > 协议可能不兼容地修改，请让各台电脑使用同一版本。
 
@@ -19,29 +19,37 @@
 
 | 系统 | 文件 | 安装 |
 |---|---|---|
-| Debian 11、Ubuntu 20.04 及更新 | `.deb` | `sudo apt install ./plymesh-client-….deb` |
-| Fedora、RHEL 8 及更新 | `.rpm` | `sudo dnf install ./plymesh-client-….rpm` |
 | Windows 10、11（x64） | `.exe` | 双击运行 |
 | macOS 12 及更新 | `.pkg` | 双击运行 |
+| Debian 11、Ubuntu 20.04 及更新 | `.deb` | `sudo apt install ./plymesh-client-….deb` |
+| Fedora、RHEL 8 及更新 | `.rpm` | `sudo dnf install ./plymesh-client-….rpm` |
 | 其他 | `.tar.gz`、`.zip` | 只有程序和配置，见[不安装](#不安装) |
 | NAS 等，使用 Docker | | 见[在容器中运行](#在容器中运行) |
 
-安装后已经作为[系统服务](#系统服务和虚拟网卡)运行。打开一个新的终端，直接[加入网络](#组网)。
+Linux 上，窗口是单独的包 `plymesh-desktop`，服务器不需要它。请与 `plymesh-client` 一起安装，两者的版本要相同，例如 `sudo apt install ./plymesh-client-….deb ./plymesh-desktop-….deb`。它需要 Debian 12、Ubuntu 22.04、Fedora、openSUSE Tumbleweed 或更新的系统；RHEL 9 和 10 没有它需要的 WebKitGTK，只能使用命令。
+
+安装后，网络已经作为[系统服务](#系统服务和虚拟网卡)运行。从开始菜单、“应用程序”或应用列表打开 Plymesh，[加入网络](#使用窗口)。
 
 - **安装包没有签名，系统会警告。** 请先用同一页面的 `SHA256SUMS` 核对文件，再继续：
   - Windows 显示“Windows 已保护你的电脑”时，点“更多信息”，再点“仍要运行”。
   - macOS 不允许打开时，到“系统设置 → 隐私与安全性”的底部点“仍要打开”。也可以在终端中运行 `sudo installer -pkg plymesh-client-….pkg -target /`。
-- **升级**：安装新的版本，密钥、网络和配置都保留。正在进行的连接会中断几秒。
+- **升级**：安装新的版本，密钥、网络和配置都保留。正在进行的连接会中断几秒。窗口开着也可以升级，之后点其中的“重新启动界面”。
 - **卸载**：
 
   | 系统 | 卸载 | 同时删除密钥和网络 |
   |---|---|---|
+  | Windows | 在“设置 → 应用”中卸载 | 卸载时会询问 |
+  | macOS | 见下 | 再运行 `sudo rm -r "/Library/Application Support/Plymesh"` |
   | Debian、Ubuntu | `sudo apt remove plymesh-client` | `sudo apt purge plymesh-client` |
   | Fedora、RHEL | `sudo dnf remove plymesh-client` | 再运行 `sudo rm -r /var/lib/plymesh` |
-  | Windows | 在“设置 → 应用”中卸载 | 卸载时会询问 |
-  | macOS | `sudo plymesh-client service uninstall` | 再运行 `sudo rm -r "/Library/Application Support/Plymesh"` |
 
-  以后还要用同一个身份时，不要删除密钥。要退出网络，请在卸载之前运行 `network leave`。
+  以后还要用同一个身份时，不要删除密钥。要退出网络，请在卸载之前退出。macOS 上先从菜单栏的图标退出界面，再运行：
+
+  ```sh
+  /Applications/Plymesh.app/Contents/MacOS/plymesh-desktop --remove-autostart   # 每个用过它的用户
+  sudo rm -r /Applications/Plymesh.app
+  sudo plymesh-client service uninstall
+  ```
 
 ### 不安装
 
@@ -55,7 +63,7 @@ plymesh-client run
 
 ### 自行构建
 
-需要 [Rust](https://rustup.rs)：
+这里只有命令行程序，窗口的构建见[仓库首页](../../README.md)。需要 [Rust](https://rustup.rs)：
 
 ```sh
 cargo build --release -p plymesh-client
@@ -76,6 +84,29 @@ docker compose -f client.compose.yaml exec client plymesh-client network join pl
 - 容器没有特权，也没有虚拟网卡。要让其他成员访问这台主机和它所在的局域网，请[提供网段](#访问成员所在的局域网)，只提供主机自己时写它的地址，例如 `192.168.1.10/32`。
 - 密钥和网络保存在卷 `state` 中，`docker compose down -v` 会删除它。
 - 镜像是 `ghcr.io/plymesh/plymesh-client`，标签与[中继的镜像](relay.md#docker)相同。
+
+## 使用窗口
+
+<img src="images/join.png" width="360" alt="加入网络的窗口"> <img src="images/network.png" width="360" alt="显示成员的窗口">
+
+1. 向网络的管理员索取**加入码**，以 `plymesh1` 开头。它像密码一样，不要发给别人。要自己创建网络，见[管理网络](control.md)，那里把它叫做 key。
+2. 粘贴加入码，点“加入”。有的网络要等管理员同意，或在浏览器中登录。等待时可以关闭窗口，有结果时会通知。
+3. 在要访问的成员旁边点“复制”，得到它的地址，例如 `nas.home.internal`，用在任何程序中：浏览器、远程桌面、SSH、文件管理器。
+
+窗口中还可以：
+
+- **暂停**：暂时离开网络，这台电脑的地址会保留。
+- **不让其他成员连接本机**：关闭“允许其他成员连接本机”。本机仍可以访问别人。加入之前也可以关闭。
+- **访问成员所在的局域网**：打开“局域网”中的网段，见[说明](#访问成员所在的局域网)。要提供本机所在的局域网，在“设置”中添加，管理员同意后生效。
+- **检查问题**：连不上时，它说明原因和处理办法。
+
+成员旁边的“直连”表示数据直接到达对方；“中继”表示暂时经过中继转发，中继看不到内容；“需要时连接”的成员在访问时自动连接。
+
+关闭窗口后，托盘（macOS 的菜单栏）中的图标仍在，可以从那里复制地址和暂停。**网络由系统服务运行，退出界面不影响它。** GNOME 需要扩展 [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/) 才显示图标（Ubuntu 自带），没有时关闭窗口就是退出界面。
+
+Windows 和 macOS 上，界面在登录时自动启动，只显示图标；Linux 上默认不启动。都可以在“设置”中更改。
+
+窗口与命令控制的是同一个服务，可以混合使用。其他用户第一次使用时，窗口会请求管理员的密码，把他们加入允许的用户。
 
 ## 用码连接
 
@@ -112,7 +143,7 @@ plymesh-client status                        # 查看是否已连接
 
 ## 组网
 
-网络由[组网程序](control.md) `plymesh-control` 管理，由你自己运行，任何一台经常开着的电脑、NAS 或服务器都可以。它给出加入 key，在每台电脑上使用：
+网络由[组网程序](control.md) `plymesh-control` 管理，由你自己运行，任何一台经常开着的电脑、NAS 或服务器都可以。它给出加入 key，在每台电脑的[窗口](#使用窗口)中粘贴，或使用命令：
 
 ```sh
 plymesh-client network join plymesh1…

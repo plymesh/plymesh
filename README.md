@@ -16,7 +16,7 @@ cargo build                       # 除桌面界面以外的全部
 cargo build -p plymesh-desktop    # 桌面界面
 ```
 
-桌面界面在 Linux 上需要 WebKitGTK 4.1 的开发包，Debian 和 Ubuntu 上是 `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev`。
+桌面界面在 Linux 上需要 WebKitGTK 4.1 的开发包，Debian 和 Ubuntu 上是 `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev`。
 
 试一试（两个终端，在同一台机器或同一局域网内；跨网络时需要中继，用法见示例开头的说明）：
 

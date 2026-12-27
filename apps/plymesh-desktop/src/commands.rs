@@ -75,8 +75,15 @@ pub async fn set_language(app: AppHandle, language: Option<Language>) -> Result<
 }
 
 #[tauri::command]
-pub async fn set_autostart(is_on: bool) -> Result<()> {
-    autostart::set(is_on).map_err(failed)
+pub async fn set_autostart(app: AppHandle, is_on: bool) -> Result<()> {
+    autostart::set(is_on).map_err(failed)?;
+    let state = app.state::<State>();
+    let settings = {
+        let mut settings = lock(&state.settings);
+        settings.has_no_autostart = !is_on;
+        settings.clone()
+    };
+    settings.save(&app).map_err(failed)
 }
 
 #[tauri::command]

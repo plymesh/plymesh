@@ -13,8 +13,8 @@ use crate::texts::Language;
 pub struct Settings {
     /// Otherwise that of the system.
     pub language: Option<Language>,
-    /// It was decided whether this starts with the session, by the user or at the first start.
-    pub has_autostart: bool,
+    /// The user does not want that this starts with the session.
+    pub has_no_autostart: bool,
     /// This was started again from its window.
     pub opens_window: bool,
 }

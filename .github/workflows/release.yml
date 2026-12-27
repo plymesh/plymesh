@@ -6,7 +6,7 @@ on:
   push:
     tags: ['v*']
   pull_request:
-    paths: ['packaging/**', 'scripts/**', '.github/workflows/release.yml', 'crates/plymesh-system/**']
+    paths: ['packaging/**', 'scripts/**', '.github/workflows/release.yml', 'crates/plymesh-system/**', 'apps/plymesh-desktop/**']
   workflow_dispatch:
 
 permissions:
@@ -35,12 +35,33 @@ jobs:
             target/release/plymesh-control
             target/release/plymesh-relay
 
+  # The interface needs newer systems, because of WebKitGTK 4.1. This is the oldest that has it.
+  desktop:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: >
+          docker run --rm -v "$PWD:/src" -w /src ubuntu:22.04
+          sh -c 'apt-get update -q && apt-get install -y -q --no-install-recommends ca-certificates
+          curl build-essential cmake pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev &&
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal &&
+          . "$HOME/.cargo/env" && cargo build --release --locked -p plymesh-desktop'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: programs-desktop-${{ matrix.target }}
+          path: target/release/plymesh-desktop
+
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo build --release --locked -p plymesh-client -p plymesh-control -p plymesh-relay
+      - run: cargo build --release --locked -p plymesh-client -p plymesh-control -p plymesh-relay -p plymesh-desktop
       - uses: actions/upload-artifact@v7
         with:
           name: programs-x86_64-pc-windows-msvc
@@ -48,6 +69,7 @@ jobs:
             target/release/plymesh-client.exe
             target/release/plymesh-control.exe
             target/release/plymesh-relay.exe
+            target/release/plymesh-desktop.exe
 
   macos:
     runs-on: macos-latest
@@ -60,16 +82,16 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           ./scripts/package-tools.sh target/tools
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --locked -p plymesh-client -p plymesh-control -p plymesh-relay --target $target
+            cargo build --release --locked -p plymesh-client -p plymesh-control -p plymesh-relay -p plymesh-desktop --target $target
             mkdir -p programs/$target
-            cp target/$target/release/plymesh-{client,control,relay} programs/$target/
+            cp target/$target/release/plymesh-{client,control,relay,desktop} programs/$target/
           done
           PATH=$PWD/target/tools:$PATH ./scripts/package.sh programs out
       - uses: actions/upload-artifact@v7
         with: { name: files-macos, path: out }
 
   package:
-    needs: [linux, windows]
+    needs: [linux, desktop, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -77,8 +99,12 @@ jobs:
         with: { pattern: programs-*, path: artifacts }
       - run: |
           rustup toolchain install stable --profile minimal && rustup default stable
-          mkdir programs
-          for a in artifacts/programs-*; do mv "$a" "programs/${a#artifacts/programs-}"; done
+          for a in artifacts/programs-*; do
+            target=${a#artifacts/programs-}
+            target=programs/${target#desktop-}
+            mkdir -p "$target" && mv "$a"/* "$target"
+          done
+          chmod +x programs/*/*
           ./scripts/package-tools.sh target/tools
           sudo apt-get update -q && sudo apt-get install -y scons zlib1g-dev
           ./scripts/nsis.sh target/tools
@@ -98,22 +124,30 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with: { pattern: files-*, path: files, merge-multiple: true }
+      - name: Without a screen, the window needs another one
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y xvfb dbus-x11
       - run: |
           case "$RUNNER_OS-$RUNNER_ARCH" in
-            Linux-X64) ./scripts/test-package.sh files/plymesh-{client,control}-*-amd64.deb ;;
-            Linux-ARM64) ./scripts/test-package.sh files/plymesh-{client,control}-*-arm64.deb ;;
+            Linux-X64) ./scripts/test-package.sh files/plymesh-{client,control,desktop}-*-amd64.deb ;;
+            Linux-ARM64) ./scripts/test-package.sh files/plymesh-{client,control,desktop}-*-arm64.deb ;;
             macOS-*) ./scripts/test-package.sh files/plymesh-{client,control}-*.pkg ;;
           esac
-      # These have no systemd, so this is only about the dependencies.
+      # These have no systemd, so this is only about the dependencies. The client alone does not
+      # bring the libraries of a desktop.
       - name: Old and other distributions
         if: matrix.os == 'ubuntu-latest'
         run: |
           for image in debian:11 ubuntu:20.04; do
-            docker run --rm -v "$PWD/files:/files" $image sh -c 'dpkg -i /files/*-amd64.deb && plymesh-client --version && plymesh-control --version'
+            docker run --rm -v "$PWD/files:/files" $image sh -c 'dpkg -i /files/plymesh-c*-amd64.deb && plymesh-client --version && plymesh-control --version'
           done
           for image in almalinux:8 fedora:latest; do
-            docker run --rm -v "$PWD/files:/files" $image sh -c 'dnf install -y /files/*-amd64.rpm && plymesh-client --version && plymesh-control --version'
+            docker run --rm -v "$PWD/files:/files" $image sh -c 'dnf install -y /files/plymesh-c*-amd64.rpm && plymesh-client --version && plymesh-control --version && ! rpm -q gtk3'
           done
+          for image in debian:12 ubuntu:22.04; do
+            docker run --rm -v "$PWD/files:/files" $image sh -c 'apt-get update -q && apt-get install -y -q --no-install-recommends /files/plymesh-client-*-amd64.deb /files/plymesh-desktop-*-amd64.deb && plymesh-desktop --version'
+          done
+          docker run --rm -v "$PWD/files:/files" fedora:latest sh -c 'dnf install -y /files/plymesh-client-*-amd64.rpm /files/plymesh-desktop-*-amd64.rpm && plymesh-desktop --version'
 
   install-windows:
     needs: package

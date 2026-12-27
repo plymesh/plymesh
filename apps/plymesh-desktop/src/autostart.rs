@@ -78,22 +78,31 @@ mod imp {
         }
         format!(
             "[Desktop Entry]\nType=Application\nName=Plymesh\nIcon=plymesh-desktop\n\
-             Exec=\"{quoted}\" {HIDDEN}\nTerminal=false\n"
+             TryExec={}\nExec=\"{quoted}\" {HIDDEN}\nTerminal=false\n",
+            program.replace('\\', r"\\")
         )
     }
 
-    pub fn is_on() -> bool {
+    pub fn is_there() -> bool {
         file().is_ok_and(|f| f.exists())
     }
 
+    pub fn is_on() -> bool {
+        is_there()
+    }
+
     pub fn set(is_on: bool) -> io::Result<()> {
-        let path = file()?;
-        if !is_on {
-            return match fs::remove_file(path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            };
+        if is_on {
+            return add();
         }
+        match fs::remove_file(file()?) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn add() -> io::Result<()> {
+        let path = file()?;
         let program = std::env::current_exe()?;
         let program = program.to_str().ok_or(io::ErrorKind::InvalidFilename)?;
         fs::create_dir_all(path.parent().unwrap_or(&path))?;
@@ -114,12 +123,16 @@ mod imp {
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     const NAME: &str = "Plymesh";
 
+    pub fn is_there() -> bool {
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        user.open_subkey(RUN).and_then(|k| k.get_value::<String, _>(NAME)).is_ok()
+    }
+
     pub fn is_on() -> bool {
         let user = RegKey::predef(HKEY_CURRENT_USER);
-        let is_there = user.open_subkey(RUN).and_then(|k| k.get_value::<String, _>(NAME)).is_ok();
         let approved = user.open_subkey(APPROVED).and_then(|k| k.get_raw_value(NAME));
         let is_off = approved.is_ok_and(|v| v.bytes.first().is_some_and(|b| b % 2 == 1));
-        is_there && !is_off
+        is_there() && !is_off
     }
 
     fn remove(key: &str) -> io::Result<()> {
@@ -133,16 +146,18 @@ mod imp {
 
     pub fn set(is_on: bool) -> io::Result<()> {
         remove(APPROVED)?;
-        if !is_on {
-            return remove(RUN);
-        }
+        if is_on { add() } else { remove(RUN) }
+    }
+
+    /// If the user has turned it off elsewhere, it stays off.
+    pub fn add() -> io::Result<()> {
         let program: PathBuf = std::env::current_exe()?;
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN)?;
         key.set_value(NAME, &format!("\"{}\" {HIDDEN}", program.display()))
     }
 }
 
-pub use imp::{is_on, set};
+pub use imp::{add, is_on, is_there, set};
 
 #[cfg(all(test, unix))]
 mod tests {

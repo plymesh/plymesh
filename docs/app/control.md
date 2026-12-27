@@ -57,7 +57,7 @@ plymesh-control relay add home pm1…@relay.example.com:443 --token …   # 只�
 plymesh-control key create home                                  # 显示 plymesh1…
 ```
 
-在每台电脑上，用显示的加入 key：
+在每台电脑上，用显示的加入 key（客户端的窗口中叫“加入码”，粘贴即可）：
 
 ```sh
 plymesh-client network join plymesh1…

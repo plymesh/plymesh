@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Plymesh
+Comment=Reach your other computers from everywhere
+Comment[zh_CN]=从任何地方访问你的其他电脑
+Exec=/usr/bin/plymesh-desktop
+Icon=plymesh-desktop
+Terminal=false
+Categories=Network;
+StartupWMClass=plymesh-desktop

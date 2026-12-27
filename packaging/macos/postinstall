@@ -8,7 +8,15 @@ fi
 for user in "$(stat -f %Su /dev/console)" "${SUDO_USER:-}"; do
   case "$user" in
     '' | root | loginwindow | _mbsetupuser) ;;
-    *) exec "$program" service install --user "$user" ;;
+    *)
+      "$program" service install --user "$user" || exit
+      # Whoever has used the installer in a window wants to go on there.
+      app="/Applications/@TITLE@.app"
+      if [ -z "${COMMAND_LINE_INSTALL:-}" ] && [ -d "$app" ]; then
+        launchctl asuser "$(id -u "$user")" sudo -u "$user" open "$app" || true
+      fi
+      exit 0
+      ;;
   esac
 done
 exec "$program" service install

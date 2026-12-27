@@ -27,8 +27,9 @@ fn ask_desktop<T: gtk::glib::variant::FromVariant>(
         None::<&gio::Cancellable>,
     );
     let mut value = answer.ok()?.child_value(0);
-    while let Some(inner) = value.as_variant() {
-        value = inner;
+    // Without looking at the type first, GLib complains.
+    while value.is::<gtk::glib::Variant>() {
+        value = value.as_variant()?;
     }
     value.get()
 }

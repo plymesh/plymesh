@@ -113,15 +113,13 @@ fn act(app: &AppHandle, action: Action) {
 fn start(app: &AppHandle) {
     let mut settings = Settings::load(app);
     let is_hidden = std::env::args().any(|a| a == autostart::HIDDEN) && !settings.opens_window;
-    let is_first = !settings.has_autostart && autostart::is_installed();
-    if is_first {
-        // On Linux, a desktop without a tray would show nothing.
-        if !cfg!(target_os = "linux") {
-            let _ = autostart::set(true);
-        }
-        settings.has_autostart = true;
+    // On Linux, a desktop without a tray would show nothing. Removing this program removes the
+    // entry, but not the settings, so they cannot tell whether it is there.
+    let wants_autostart = !cfg!(target_os = "linux") && !settings.has_no_autostart;
+    if wants_autostart && autostart::is_installed() && !autostart::is_there() {
+        let _ = autostart::add();
     }
-    if is_first || settings.opens_window {
+    if settings.opens_window {
         settings.opens_window = false;
         let _ = settings.save(app);
     }
@@ -153,6 +151,10 @@ fn start(app: &AppHandle) {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--version") {
+        println!("plymesh-desktop {}", plymesh_client_commands::VERSION);
+        return;
+    }
     // For removing this program.
     if std::env::args().any(|a| a == "--remove-autostart") {
         if let Err(e) = autostart::set(false) {

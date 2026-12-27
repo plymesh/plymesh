@@ -34,9 +34,25 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
   mkdir "$files"
   install -m 755 "$programs/$target"/plymesh-{client,control,relay} "$files"
   cp "$work"/{LICENSE,THIRD-PARTY-LICENSES.txt,*.toml,plymesh-relay.service} "$files"
+  # Separate, because it needs libraries that servers do not have, and newer systems.
+  desktop=$work/desktop-$arch
+  mkdir "$desktop"
+  install -m 755 "$programs/$target/plymesh-desktop" "$desktop"
+  cp "$work"/{LICENSE,THIRD-PARTY-LICENSES.txt} packaging/linux/plymesh-desktop.desktop "$desktop"
+  cp apps/plymesh-desktop/icons/icon.png "$desktop/plymesh-desktop.png"
+  for format in deb rpm; do
+    # As nfpm writes the version of plymesh-client.
+    exact=${version/-/\~}
+    if [ $format = rpm ]; then exact=$exact-1; fi
+    sed -e "s|\${ARCH}|$arch|" -e "s|\${VERSION}|$version|" -e "s|\${EXACT}|$exact|" \
+      -e "s|\${FILES}|$desktop|" packaging/linux/desktop.yaml >"$work/desktop-$arch.yaml"
+    nfpm package -f "$work/desktop-$arch.yaml" -p $format \
+      -t "$out/plymesh-desktop-$version-linux-$arch.$format"
+  done
   for name in client control; do
     scripts=$work/scripts-$name-$arch
-    fill $name packaging/linux "$scripts"
+    mkdir "$scripts-in" && cp packaging/linux/*.sh "$scripts-in"
+    fill $name "$scripts-in" "$scripts"
     variables=(-e "s|\${ARCH}|$arch|" -e "s|\${VERSION}|$version|" -e "s|\${FILES}|$files|" -e "s|\${SCRIPTS}|$scripts|")
     sed "${variables[@]}" packaging/linux/$name.yaml >"$work/$name-$arch.yaml"
     for format in deb rpm; do
@@ -58,12 +74,14 @@ if [ -d "$programs/$target" ]; then
   # Everything of others in one file.
   { cat "$work/THIRD-PARTY-LICENSES.txt"; printf '\n%80s\nwintun.dll (https://www.wintun.net)\n\n' '' | tr ' ' =; cat "$files/WINTUN-LICENSE.txt"; } >"$files/THIRD-PARTY-LICENSES.txt"
   rm "$files/WINTUN-LICENSE.txt"
+  cp "$programs/$target/plymesh-desktop.exe" apps/plymesh-desktop/icons/icon.png "$files"
   for name in client control; do
     makensis -V2 -DVERSION="$version" -DNUMBERS="${version%%-*}" -DFILES="$files" \
       -DNAME=$name -DTITLE="$(title $name)" \
       -DOUT="$out/plymesh-$name-$version-windows-x64.exe" packaging/windows/installer.nsi
   done
   cp "${configs[@]}" "$files"
+  rm "$files"/{plymesh-desktop.exe,icon.png}
   mv "$files" "$work/plymesh-$version"
   (cd "$work" && zip -qr "$out/plymesh-$version-windows-x64.zip" "plymesh-$version")
   rm -r "$work/plymesh-$version"
@@ -77,6 +95,13 @@ if [ -d "$programs/aarch64-apple-darwin" ]; then
     # "-" means that nobody vouches for it, but the system wants to have a signature.
     codesign --force --sign "${MACOS_IDENTITY:--}" "$work/plymesh-$program"
   done
+  app=$work/root-client/Applications/Plymesh.app
+  mkdir -p "$app/Contents"/{MacOS,Resources}
+  lipo -create "$programs"/{aarch64,x86_64}-apple-darwin/plymesh-desktop \
+    -output "$app/Contents/MacOS/plymesh-desktop"
+  sed "s/@VERSION@/${version%%-*}/" packaging/macos-app/Info.plist >"$app/Contents/Info.plist"
+  cp apps/plymesh-desktop/icons/icon.icns "$app/Contents/Resources"
+  codesign --force --sign "${MACOS_IDENTITY:--}" "$app"
   for name in client control; do
     root="$work/root-$name/Library/Application Support/$(title $name)"
     mkdir -p "$root" "$work/scripts-$name"
@@ -84,7 +109,10 @@ if [ -d "$programs/aarch64-apple-darwin" ]; then
     cp "$work"/{LICENSE,THIRD-PARTY-LICENSES.txt} "$root"
     fill $name packaging/macos "$work/macos-$name"
     install -m 755 "$work/macos-$name/postinstall" "$work/scripts-$name"
-    pkgbuild --quiet --root "$work/root-$name" --scripts "$work/scripts-$name" \
+    # Otherwise the system replaces a copy of the application that is somewhere else.
+    pkgbuild --quiet --analyze --root "$work/root-$name" "$work/$name.plist"
+    if [ $name = client ]; then plutil -replace 0.BundleIsRelocatable -bool NO "$work/$name.plist"; fi
+    pkgbuild --quiet --root "$work/root-$name" --component-plist "$work/$name.plist" --scripts "$work/scripts-$name" \
       --ownership recommended --identifier com.github.plymesh.$name --version "$version" \
       "$work/$name.pkg"
     productbuild --quiet --distribution "$work/macos-$name/distribution.xml" \
