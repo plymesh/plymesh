@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 if-addrs.workspace = true
 plymesh.workspace = true
+plymesh-callback.workspace = true
 plymesh-local.workspace = true
 plymesh-network.workspace = true
 plymesh-system.workspace = true

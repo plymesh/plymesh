@@ -17,3 +17,11 @@
 
 # 日志级别：error、warn、info、debug。
 # log = "info"
+
+# 由自己的服务决定谁可以加入，例如公司的账号系统，见 docs/app/control.md。
+# 用 plymesh-control key create <网络> --auth login 创建的 key 会询问它。
+# [[auth]]
+# name = "login"
+# url = "https://auth.example.com/plymesh"     # 只有本机的服务可以用 http
+# secret = "请替换为至少 32 个字符的随机内容，与服务相同"
+# timeout_ms = 3000                            # 最多 5000

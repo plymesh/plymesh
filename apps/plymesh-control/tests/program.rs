@@ -79,7 +79,7 @@ impl Program {
 async fn ask(connection: &Connection, code: &str, computer: &str) -> (SendStream, RecvStream) {
     let proof = Code::decode(code).unwrap().secret.proof();
     let (mut send, recv) = connection.open_bi().await.unwrap();
-    let join = Join { proof, computer: computer.into() }.encode();
+    let join = Join { proof, computer: computer.into(), credential: None }.encode();
     msg::write(&mut send, msg::JOIN, &join).await.unwrap();
     (send, recv)
 }
@@ -110,6 +110,7 @@ fn networks_can_be_managed() {
         &["member", "approve", "home"],
         &["route", "approve", "home", "nas"],
         &["status", "--force"],
+        &["member", "list", "--auth", "login"],
         &["service", "fly"],
     ] {
         assert!(program.run(bad).unwrap_err().starts_with("Usage"), "{bad:?}");
@@ -121,6 +122,8 @@ fn networks_can_be_managed() {
     assert!(program.run(&["network", "create", "home"]).is_err());
     assert!(program.run(&["key", "create", "work"]).unwrap_err().contains("no network"));
     assert!(program.run(&["key", "create", "home", "--hours", "0"]).is_err());
+    let unknown = program.run(&["key", "create", "home", "--auth", "login"]).unwrap_err();
+    assert!(unknown.contains("no service \"login\""), "{unknown}");
 
     let code = program.does(&["key", "create", "home", "--hours", "5", "--approve"]);
     assert!(code.starts_with("plymesh1") && code.lines().count() == 1, "{code}");

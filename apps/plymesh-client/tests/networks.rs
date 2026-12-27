@@ -21,8 +21,10 @@ mod common;
 use common::*;
 
 const TOKEN: &str = "secret-of-the-relay-0123456789abcdef";
-const ONCE: KeyKind = KeyKind { lifetime: None, is_once: true, needs_approval: false };
-const APPROVAL: KeyKind = KeyKind { lifetime: None, is_once: false, needs_approval: true };
+const ONCE: KeyKind =
+    KeyKind { lifetime: None, is_once: true, needs_approval: false, service: None };
+const APPROVAL: KeyKind =
+    KeyKind { lifetime: None, is_once: false, needs_approval: true, service: None };
 
 #[tokio::test(flavor = "multi_thread")]
 async fn computers_find_each_other_without_a_relay() {
@@ -95,7 +97,7 @@ async fn computers_wait_for_an_approval() {
         let (told, mut notes) = unbounded_channel();
         let task = tokio::spawn(async move {
             let show = |text: &str| drop(told.send(text.to_owned()));
-            own.ask_with(Command::Join { code, computer, name: None }, show).await
+            own.ask_with(Command::Join { code, computer, name: None, credential: None }, show).await
         });
         async move {
             let note = timeout(PATIENCE, notes.recv()).await.unwrap().unwrap();
@@ -337,7 +339,7 @@ async fn networks_can_have_another_name_here() {
     a.join(&code, "a").await.unwrap();
     let join = |name: &str| {
         let (code, computer) = (code.clone(), Some("b".into()));
-        b.ask(Command::Join { code, computer, name: Some(name.into()) })
+        b.ask(Command::Join { code, computer, name: Some(name.into()), credential: None })
     };
     assert!(join("not a name").await.unwrap_err().contains("not a name"));
     assert_eq!(join("office").await.unwrap().text.unwrap(), "b.office");

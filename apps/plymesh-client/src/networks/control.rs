@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use plymesh::proto::control::MAX_CREDENTIAL;
 use plymesh::proto::issuer::claimed_issuer;
 use plymesh::{Connection, NodeAddr, Route};
 use plymesh_network::messages::{self as msg, Join, Rejection, Wait};
@@ -226,6 +227,7 @@ impl Networks {
         code: &str,
         computer: Option<String>,
         name: Option<String>,
+        credential: Option<String>,
         show: &mpsc::UnboundedSender<String>,
     ) -> io::Result<(String, String)> {
         self.check_name(name.as_deref())?;
@@ -234,7 +236,11 @@ impl Networks {
             return Err(wrong("this code is from this computer, use it on another one"));
         }
         let addr = codes::address(&code)?;
-        let join = Join { proof: code.secret.proof(), computer: computer.unwrap_or_else(hostname) };
+        if credential.as_ref().is_some_and(|c| c.is_empty() || c.len() > MAX_CREDENTIAL) {
+            return Err(wrong(format!("a credential has 1 to {MAX_CREDENTIAL} bytes")));
+        }
+        let computer = computer.unwrap_or_else(hostname);
+        let join = Join { proof: code.secret.proof(), computer, credential };
         let mut waits = None;
         let (_connection, admitted) = loop {
             let ask = async {

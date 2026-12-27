@@ -5,6 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 
 use plymesh_proto::code::Proof;
+use plymesh_proto::control::MAX_CREDENTIAL;
 use plymesh_proto::identity::NodeId;
 use plymesh_proto::wire::{Reader, Writer};
 use plymesh_proto::{Error, params};
@@ -22,6 +23,8 @@ pub const MAX_ADDRESSES: usize = 8;
 /// Longest name of a computer that wants to join. It becomes a shorter one.
 const MAX_COMPUTER: usize = 255;
 const MAX_TEXT: usize = 1000;
+/// The key of a value that can follow in [`Join`].
+const CREDENTIAL: u16 = 1;
 
 pub const CERTIFICATE: u8 = 1;
 /// The numbers of the newest roster and revocation list.
@@ -94,18 +97,30 @@ pub struct Join {
     pub proof: Proof,
     /// What the computer is called.
     pub computer: String,
+    /// For a service that decides who can join. Only it knows what this means.
+    pub credential: Option<String>,
 }
 
 impl Join {
     pub fn encode(&self) -> Vec<u8> {
-        Writer::new().fixed(&self.proof.0).var(cut(&self.computer, MAX_COMPUTER)).finish()
+        let computer = cut(&self.computer, MAX_COMPUTER);
+        let mut out = Writer::new().fixed(&self.proof.0).var(computer).finish();
+        if let Some(credential) = &self.credential {
+            params::put(&mut out, CREDENTIAL, credential.as_bytes());
+        }
+        out
     }
 
     pub fn decode(body: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(body);
         let (proof, computer) = (Proof(r.array()?), text(r.var(MAX_COMPUTER)?));
-        params::check(r.rest())?;
-        Ok(Self { proof, computer })
+        let params = r.rest();
+        params::check(params)?;
+        let credential = params::get(params, CREDENTIAL).map(|c| match str::from_utf8(c) {
+            Ok(c) if c.len() <= MAX_CREDENTIAL => Ok(c.to_owned()),
+            _ => Err(Error::Decode("not a credential")),
+        });
+        Ok(Self { proof, computer, credential: credential.transpose()? })
     }
 }
 
@@ -341,9 +356,21 @@ mod tests {
         let hello = put_hello(&network, b"certificate");
         assert_eq!(get_hello(&hello).unwrap(), (network, &b"certificate"[..]));
         // Two bytes for each letter.
-        let join = Join { proof: Proof([5; 32]), computer: "ä".repeat(200) };
-        let join = check(&join.encode(), Join::decode);
+        let join = Join { proof: Proof([5; 32]), computer: "ä".repeat(200), credential: None };
+        let mut encoded = join.encode();
+        let join = check(&encoded, Join::decode);
         assert!(join.proof.0 == [5; 32] && join.computer == "ä".repeat(127));
+        assert!(join.credential.is_none());
+        params::put(&mut encoded, CREDENTIAL, "ö\n".as_bytes());
+        assert_eq!(Join::decode(&encoded).unwrap().credential.as_deref(), Some("ö\n"));
+        for (bytes, is_good) in [(vec![b'x'; MAX_CREDENTIAL], true), (vec![b'x'; 9000], false)] {
+            let mut encoded = join.encode();
+            params::put(&mut encoded, CREDENTIAL, &bytes);
+            assert_eq!(Join::decode(&encoded).is_ok(), is_good);
+        }
+        let mut encoded = join.encode();
+        params::put(&mut encoded, CREDENTIAL, &[0xff]);
+        assert!(Join::decode(&encoded).is_err());
         for url in [None, Some("https://example.com/".to_owned())] {
             let wait = Wait { text: "please wait".into(), url };
             assert_eq!(check(&wait.encode(), Wait::decode), wait);

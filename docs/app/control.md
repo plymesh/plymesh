@@ -93,6 +93,71 @@ plymesh-control key remove home <key 的编号>      # 不能再用它加入，�
 
   名字是对方自己写的，不能证明它是谁。有疑问时，请核对显示的 ID 与那台电脑上 `plymesh-client address` 开头的内容。
 
+### 由自己的服务决定
+
+已有账号系统时，让组网程序询问你的 HTTP 服务，由它决定每台电脑能否加入。服务用任何语言编写，不会得到网络的密钥。
+
+在组网程序的 [`config.toml`](#配置) 中写上它，重新启动，然后创建使用它的 key：
+
+```toml
+[[auth]]
+name = "login"
+url = "https://auth.example.com/plymesh"      # 只有本机的服务可以用 http
+secret = "…"                                  # 用于签名，至少 32 字节，例如 openssl rand -hex 32
+```
+
+```sh
+plymesh-control key create home --auth login
+```
+
+这样的 key 只用来找到网络，单独拿到它不能加入，因此可以发给所有同事。它可以与 `--hours`、`--once` 一起使用。同一个网络也可以有其他 key，其中任何一个都能加入。
+
+组网程序用 `POST` 发送 JSON：
+
+```json
+{
+  "version": 1,
+  "event": "join",
+  "network": "home",
+  "node": "pm1…",
+  "computer": "laptop",
+  "credential": "…"
+}
+```
+
+| 事件 | 何时 | 内容 |
+|---|---|---|
+| `join` | 电脑要加入 | `computer` 是对方自己写的名字。`credential` 是用户用 `--credential` 提供的内容，没有时省略 |
+| `renew` | 有效期过去三分之二，不论它是否在线 | `node`，以及你之前回答的 `user` |
+| `check` | 创建 key 时 | 只检查服务能否使用，不看回答 |
+
+服务用状态 200 回答下面三种之一：
+
+```json
+{ "allow": true, "user": "tao", "name": "tao-laptop", "valid_seconds": 86400 }
+{ "allow": false, "reason": "账号已停用" }
+{ "wait": true, "url": "https://auth.example.com/login/…", "text": "请登录" }
+```
+
+| 字段 | 含义 |
+|---|---|
+| `user` | 可选。是谁，显示在 `member list` 中 |
+| `name` | 可选。电脑在网络中的名字，代替它自己写的。重名时加上编号 |
+| `valid_seconds` | 多久之内不再询问，60 秒到 180 天，默认一天。离职等情况最多延迟这么久 |
+| `reason` | 显示给要加入的用户 |
+| `url`、`text` | 用户要做什么，由客户端显示。之后每 3 秒用同样的内容再问一次，直到得到另外两种回答，最多一小时 |
+
+- **检查签名**：请求头 `Plymesh-Signature` 是 `HMAC-SHA256(secret, 时间戳 || 内容)` 的十六进制，时间戳在 `Plymesh-Timestamp` 中，单位为秒。请拒绝签名错误或时间相差超过一分钟的请求，否则任何人都能冒充组网程序。
+- `node` 已经过验证，不能伪造。请让一次性的凭证只对第一个使用它的 `node` 有效，并允许它重复询问，因为回答可能没有送到。
+- **登录页面要显示电脑的名字和 `node` 的开头**，并提醒用户只在自己发起时才继续。否则有人可以把自己的登录网址发给同事，用同事的账号加入。
+- **拒绝只能用 `"allow": false`**。对 `renew` 这样回答，成员立即被移除，以后要重新加入，得到新的地址；原因在它再次加入时才显示。对 `renew` 不需要回答等待，这样的回答只会让组网程序一分钟后再问。
+- **服务中断时**（没有回应、证书错误、状态不是 200 或回答有误），已加入的电脑不受影响，要加入的电脑继续等待。中断很久时，成员用到证明失效为止，即 60 到 180 天。从配置中删除 `[[auth]]` 也算中断；不再需要服务时，请让成员用另一个 key 再加入一次，名字和地址不变。
+- 请忽略不认识的字段，对不认识的 `event` 回答 200 和 `{}`，以后的版本可能增加。
+- `timeout_ms` 默认 3000，最多 5000。服务的证书必须由系统信任的机构签发；使用自己的机构时，把它加入系统的证书，或用环境变量 `SSL_CERT_FILE` 指定。
+- `plymesh-control status` 显示服务有什么问题，被拒绝的电脑和原因在日志中。
+
+[`examples/access-login`](../../examples/access-login/service.py) 是一个完整的服务，用 Python 编写，在网页上用用户名和密码登录。
+
 ## 管理成员
 
 ```sh
@@ -101,7 +166,7 @@ plymesh-control member remove home laptop
 ```
 
 - 被移除的电脑立即与在线的成员断开。不在线的成员在下次连上组网程序或任何一个成员时得知，在此之前仍可能接受它。
-- 它用过的 key 还有效时，它可以再次加入。移除时会提示是哪个 key。
+- 它用过的 key 还有效时，它可以再次加入。移除时会提示是哪个 key。由自己的服务决定的 key，还要服务同意。
 - 成员证明的有效期是 180 天，自动续期。组网程序连续关闭不超过 60 天，就没有影响。
 
 ### 成员所在的局域网
@@ -138,13 +203,13 @@ plymesh-control relay remove home relay.example.com:443
 
 停止程序后复制它的整个目录，就是备份。放到另一台电脑的同一位置再启动，即可接着管理。只能有一处在运行。
 
-恢复旧的备份时，备份之后加入的成员不会丢失：组网程序从在线的成员得知变化。恢复后请检查 `key list`，备份之后移除的 key 会重新有效。
+恢复旧的备份时，备份之后加入的成员不会丢失：组网程序从在线的成员得知变化。恢复后请检查 `key list`，备份之后移除的 key 会重新有效。备份之后经[自己的服务](#由自己的服务决定)加入的成员，不会再询问服务，请让它们重新加入。
 
 **目录中有网络的密钥，拿到它的人可以随意加入网络**，请妥善保管。
 
 ## 配置
 
-目录中的 `config.toml` 只有端口、代理、日志等，第一次运行时自动写入，[内容](../../deploy/plymesh-control.toml)包括说明。修改后再运行一次 `service install`，或重新启动 `run`。
+目录中的 `config.toml` 只有端口、代理、日志和自己的服务，第一次运行时自动写入，[内容](../../deploy/plymesh-control.toml)包括说明。修改后再运行一次 `service install`，或重新启动 `run`。
 
 自己运行 `plymesh-control run` 时，目录是：
 
@@ -168,4 +233,5 @@ plymesh-control relay remove home relay.example.com:443
 | `status` 中的中继显示 `does not accept the token` 等 | 令牌错误，或中继的 `[[group]]` 中没有这个网络的 ID |
 | 加入时 `cannot reach the other computer` | 组网程序没有运行，或者不在同一局域网又没有中继 |
 | 加入时 `no relay can be used` | 那台电脑连不上中继，通常是网络或防火墙拦截了中继的端口 |
+| 加入时一直显示 `the service that decides who can join does not answer` | [自己的服务](#由自己的服务决定)不能使用，原因见 `plymesh-control status`。`status 403` 通常是两边的 `secret` 不同 |
 | 加入时 key 已结束或已经用过 | 用 `key list` 查看，再创建一个 |

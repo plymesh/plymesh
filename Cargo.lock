@@ -831,6 +831,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "plymesh-callback"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "plymesh-proto",
+ "rustls",
+ "rustls-native-certs",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "plymesh-client"
 version = "0.0.0"
 dependencies = [
@@ -860,6 +873,7 @@ version = "0.0.0"
 dependencies = [
  "if-addrs",
  "plymesh",
+ "plymesh-callback",
  "plymesh-local",
  "plymesh-network",
  "plymesh-system",
@@ -926,11 +940,11 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "plymesh",
+ "plymesh-callback",
  "plymesh-proto",
  "plymesh-udp",
  "rcgen",
  "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "socket2",

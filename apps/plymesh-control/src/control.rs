@@ -8,24 +8,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use plymesh::proto::code::{Proof, Secret};
+use plymesh::proto::code::Secret;
 use plymesh::{
     Access, Connection, Endpoint, NodeId, RecvStream, Refusal, RelayAddr, RelayState, SecretKey,
     SendStream, Unusable,
 };
-use plymesh_network::messages::{self as msg, Join, Rejection};
+use plymesh_network::messages::{self as msg, Join, Rejection, Wait};
 use plymesh_network::{Member, NetworkId, NetworkRelay, Subnet, range};
 use plymesh_system::commands::{Listener, Local, Published};
 use plymesh_system::files::{Lock, create_private, error, random, read, write, wrong};
 use plymesh_system::lock;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{debug, info, warn};
 
+use crate::auth::{Answer, Event, Grant, Services};
 use crate::commands;
 use crate::config::Config;
-use crate::network::{Admitted, Decision, KeyKind, NETWORK_FILE, Network, Standing};
+use crate::network::{Admitted, Approval, Decision, KeyKind, NETWORK_FILE, Network, Standing};
 
 pub const PROGRAM: &str = "plymesh-control";
 const KEY_FILE: &str = "key";
@@ -47,6 +48,14 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const FAREWELL: Duration = Duration::from_secs(30);
 /// For the answers of relays.
 const ANSWER: Duration = Duration::from_secs(10);
+/// Between questions to a service about somebody who has to do something first.
+const ASK_AGAIN: Duration = Duration::from_secs(3);
+/// For doing it.
+const MAX_WAIT: Duration = Duration::from_secs(3600);
+/// Computers that services were asked about, and that wait for the answer.
+const MAX_ASKING: usize = 256;
+/// Questions about members at the same time.
+const RENEW_AT_ONCE: usize = 16;
 /// For telling members that this program stops.
 const GOODBYE: Duration = Duration::from_secs(3);
 
@@ -114,6 +123,8 @@ pub struct Control {
     next: AtomicU64,
     /// Whenever somebody may have to hear about something.
     changed: watch::Sender<()>,
+    services: Services,
+    asking: Semaphore,
 }
 
 /// The program as long as it runs. Dropping it is like a crash.
@@ -192,6 +203,7 @@ impl Running {
     pub async fn start(directory: &Path, config: &Config, local: Local) -> io::Result<Self> {
         create_private(directory)?;
         let lock = Lock::new(directory, PROGRAM)?;
+        let services = Services::new(config.services(directory)?)?;
         let endpoint = start_endpoint(directory, config)?;
         let own = endpoint.node_id();
         info!(node = %own, "started");
@@ -206,13 +218,22 @@ impl Running {
             strangers: Mutex::default(),
             next: AtomicU64::new(0),
             changed: watch::Sender::new(()),
+            services,
+            asking: Semaphore::new(MAX_ASKING),
         });
+        for (service, problem) in control.services() {
+            if let Some(problem) = problem {
+                // Its members stay for a while, see [`Network::renew`].
+                warn!(service, problem, "cannot ask a service about members");
+            }
+        }
         control.refresh();
         let listener = Listener::new(directory, &local).await?;
         let published = listener.publish()?;
         let mut tasks = JoinSet::new();
         tasks.spawn(control.clone().accept());
         tasks.spawn(control.clone().keep_current());
+        tasks.spawn(control.clone().keep_asking());
         tasks.spawn(commands::serve(control.clone(), listener));
         Ok(Self { control, lock, published, tasks })
     }
@@ -317,6 +338,78 @@ impl Control {
         }
     }
 
+    /// Asks services about their members from time to time.
+    async fn keep_asking(self: Arc<Self>) {
+        loop {
+            for service in self.services.names() {
+                self.ask_about_members(service).await;
+            }
+            sleep(CHECK).await;
+        }
+    }
+
+    async fn ask_about_members(self: &Arc<Self>, service: &str) {
+        let due = |n: &Network| {
+            let all = n.due(service, now()).into_iter();
+            all.map(|(node, approval)| (n.id, n.name().to_owned(), node, approval)).collect()
+        };
+        let mut due = self.look(due).into_iter().flat_map(|all: Vec<_>| all);
+        let mut running = JoinSet::new();
+        let mut is_available = true;
+        loop {
+            // If it does not answer about one, there is no use in trying the others now.
+            while is_available
+                && running.len() < RENEW_AT_ONCE
+                && let Some((id, network, node, approval)) = due.next()
+            {
+                running.spawn(self.clone().ask_about(id, network, node, approval));
+            }
+            let Some(done) = running.join_next().await else { break };
+            is_available &= done.unwrap_or(false);
+        }
+    }
+
+    /// Returns whether the service has answered.
+    async fn ask_about(
+        self: Arc<Self>,
+        id: NetworkId,
+        network: String,
+        node: NodeId,
+        approval: Approval,
+    ) -> bool {
+        let Approval { service, user, .. } = &approval;
+        let event = Event::Renew { node: &node, user: user.as_deref() };
+        let reason = match self.services.ask(service, &network, event).await {
+            Err(_) => return false,
+            // It will be asked again soon. Until then, nothing changes.
+            Ok(Answer::Wait(_)) => return true,
+            Ok(Answer::Allow(grant)) => {
+                if let Some(n) = lock(&self.all).iter_mut().find(|n| n.id == id) {
+                    n.extend(&node, &approval, &grant, now());
+                }
+                // It may get a new certificate now.
+                self.changed.send_replace(());
+                return true;
+            }
+            Ok(Answer::Deny(reason)) => reason,
+        };
+        let removed = {
+            let mut all = lock(&self.all);
+            let network = all.iter_mut().find(|n| n.id == id);
+            let network = network.filter(|n| n.is_current(&node, &approval));
+            network.map(|n| n.remove(&node, now()))
+        };
+        match removed {
+            None => {}
+            Some(Err(error)) => warn!(%node, network, %error, "cannot remove a member"),
+            Some(Ok(_)) => {
+                info!(%node, network, service, user, reason, "a member was removed by a service");
+                self.dismiss(id, node).await;
+            }
+        }
+        true
+    }
+
     /// Where members can reach this program without a relay.
     fn addresses(&self) -> Vec<SocketAddr> {
         self.endpoint.addr().direct.into_iter().take(msg::MAX_ADDRESSES).collect()
@@ -393,32 +486,70 @@ impl Control {
         send: &mut SendStream,
     ) -> io::Result<()> {
         let node = visitor.connection.peer();
-        let Join { proof, computer } = Join::decode(body).map_err(io::Error::other)?;
-        let id = lock(&self.all).iter().find(|n| n.has_key(&proof)).map(|n| n.id);
+        let join = Join::decode(body).map_err(io::Error::other)?;
+        let id = lock(&self.all).iter().find(|n| n.has_key(&join.proof)).map(|n| n.id);
         let mut changes = self.changed.subscribe();
-        let mut is_first = true;
+        // What the other side was told to wait for, and what a service has said.
+        let (mut told, mut grant) = (None, None);
+        let (mut place, end) = (None, Instant::now() + MAX_WAIT);
         loop {
             changes.borrow_and_update();
-            match self.decide(id, node, &proof, &computer, is_first) {
+            let decision = self.decide(id, node, &join, grant.take(), told.is_none());
+            let is_asking = matches!(decision, Decision::Ask(_));
+            let wait = match decision {
                 Decision::Allow(admitted) => {
                     self.welcome(visitor);
                     self.refresh();
                     return self.admit(admitted, send).await;
                 }
-                Decision::Wait(wait) => {
-                    if is_first {
-                        self.welcome(visitor);
-                        msg::write(send, msg::WAIT, &wait.encode()).await?;
+                Decision::Wait(wait) => wait,
+                Decision::Ask(service) => {
+                    if place.is_none() {
+                        place = self.asking.try_acquire().ok();
                     }
-                    is_first = false;
+                    if place.is_none() || Instant::now() > end {
+                        let text =
+                            if place.is_none() { "too many wait" } else { "it took too long" };
+                        let reason = Rejection::Denied(format!("{text}, try again"));
+                        return msg::write(send, msg::REJECTED, &reason.encode()).await;
+                    }
+                    let answer = tokio::select! {
+                        answer = self.ask_to_admit(&service, id, node, &join) => answer,
+                        _ = visitor.connection.closed() => return Ok(()),
+                    };
+                    match answer {
+                        Ok(Answer::Allow(new)) => {
+                            grant = Some(new);
+                            continue;
+                        }
+                        Ok(Answer::Wait(wait)) => wait,
+                        Ok(Answer::Deny(reason)) => {
+                            info!(%node, service, reason, "a service has refused a computer");
+                            let reason = Rejection::Denied(reason);
+                            return msg::write(send, msg::REJECTED, &reason.encode()).await;
+                        }
+                        // The user may be busy with what the service has said before.
+                        Err(_) => told.clone().unwrap_or_else(|| Wait {
+                            text: "the service that decides who can join does not answer, trying \
+                                   again"
+                                .into(),
+                            url: None,
+                        }),
+                    }
                 }
                 Decision::Deny(reason) => {
                     debug!(%node, ?reason, "somebody cannot join");
                     return msg::write(send, msg::REJECTED, &reason.encode()).await;
                 }
+            };
+            if told.as_ref() != Some(&wait) {
+                self.welcome(visitor);
+                msg::write(send, msg::WAIT, &wait.encode()).await?;
+                told = Some(wait);
             }
             tokio::select! {
-                _ = changes.changed() => {}
+                _ = changes.changed(), if !is_asking => {}
+                () = sleep(ASK_AGAIN), if is_asking => {}
                 // It may ask again later.
                 _ = visitor.connection.closed() => return Ok(()),
             }
@@ -429,22 +560,39 @@ impl Control {
         &self,
         id: Option<NetworkId>,
         node: NodeId,
-        proof: &Proof,
-        computer: &str,
+        join: &Join,
+        grant: Option<Grant>,
         is_first: bool,
     ) -> Decision {
         let mut all = lock(&self.all);
         let Some(network) = all.iter_mut().find(|n| Some(n.id) == id) else {
             return Decision::Deny(Rejection::Key);
         };
-        let decision = network.ask(node, proof, computer, is_first, now());
+        let decision = network.ask(node, &join.proof, &join.computer, grant, is_first, now());
         let name = network.name();
         match &decision {
-            Decision::Allow(_) => info!(%node, network = name, "a computer has joined"),
+            Decision::Allow(_) => {
+                let user = network.approval(&node).and_then(|a| a.user.as_deref());
+                info!(%node, network = name, user, "a computer has joined");
+            }
             Decision::Wait(_) if is_first => info!(%node, network = name, "a computer waits"),
             _ => {}
         }
         decision
+    }
+
+    async fn ask_to_admit(
+        &self,
+        service: &str,
+        id: Option<NetworkId>,
+        node: NodeId,
+        join: &Join,
+    ) -> Result<Answer, String> {
+        let network = self.look(|n| (Some(n.id) == id).then(|| n.name().to_owned()));
+        let network = network.into_iter().flatten().next().unwrap_or_default();
+        let (computer, credential) = (&join.computer[..], join.credential.as_deref());
+        let event = Event::Join { node: &node, computer, credential };
+        self.services.ask(service, &network, event).await
     }
 
     async fn admit(&self, admitted: Admitted, send: &mut SendStream) -> io::Result<()> {
@@ -689,6 +837,13 @@ impl Control {
         self.endpoint.relays().into_iter().map(|(addr, state)| (addr.node, state)).collect()
     }
 
+    /// All services in the configuration or in use, and why they cannot be used, if that is known.
+    pub fn services(&self) -> BTreeMap<String, Option<String>> {
+        let used = self.look(|n| n.services().cloned().collect::<Vec<_>>());
+        let all = self.services.names().cloned().chain(used.into_iter().flatten());
+        all.map(|name| (name.clone(), self.services.problem(&name))).collect()
+    }
+
     pub fn create(&self, name: &str, range: Option<&str>) -> io::Result<NetworkId> {
         let mut all = lock(&self.all);
         if all.iter().any(|n| n.name() == name) {
@@ -787,16 +942,36 @@ impl Control {
         name: &str,
         kind: KeyKind,
     ) -> io::Result<(String, String, Vec<String>)> {
+        let service = kind.service.clone();
+        if let Some(service) = &service
+            && !self.services.names().any(|n| n == service)
+        {
+            return Err(wrong(format!(
+                "there is no service {service:?}. Add it to config.toml as [[auth]], and start \
+                 this program again"
+            )));
+        }
         let (id, relays, network) = self.with(name, |n| {
             let (id, secret) = n.create_key(kind, now())?;
             Ok(((id, secret), n.roster.relays.clone(), n.id))
         })?;
         let (id, secret) = id;
-        let result = self.make_code(secret, &relays, &network).await;
-        if result.is_err() {
-            self.with(name, |n| n.remove_key(&id))?;
+        let (code, mut notes) = match self.make_code(secret, &relays, &network).await {
+            Ok(made) => made,
+            Err(e) => {
+                self.with(name, |n| n.remove_key(&id))?;
+                return Err(e);
+            }
+        };
+        if let Some(service) = &service
+            && let Err(e) = self.services.check(service, name).await
+        {
+            notes.push(format!(
+                "the service {service:?} does not work: {e}. Until it does, nobody can join with \
+                 this key"
+            ));
         }
-        result.map(|(code, notes)| (code, id, notes))
+        Ok((code, id, notes))
     }
 
     async fn make_code(
@@ -846,6 +1021,12 @@ impl Control {
             let node = n.find(member)?;
             Ok((n.id, node, n.remove(&node, now())?))
         })?;
+        self.dismiss(id, node).await;
+        Ok(keys)
+    }
+
+    /// Lets everybody know that somebody was removed.
+    async fn dismiss(&self, id: NetworkId, node: NodeId) {
         // It should hear about it before relays cut it off, too.
         self.changed.send_replace(());
         let end = Instant::now() + Duration::from_secs(1);
@@ -853,7 +1034,6 @@ impl Control {
             sleep(Duration::from_millis(10)).await;
         }
         self.refresh();
-        Ok(keys)
     }
 
     pub fn agree(&self, name: &str, member: &str, subnet: &str, is_agreed: bool) -> io::Result<()> {

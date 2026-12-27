@@ -53,6 +53,9 @@ pub enum Command {
         computer: Option<String>,
         #[serde(default)]
         name: Option<String>,
+        /// For a service that decides who can join.
+        #[serde(default)]
+        credential: Option<String>,
     },
     LeaveNetwork {
         network: Option<String>,
@@ -230,8 +233,8 @@ pub async fn run(
             sessions.peers.online().await;
             execute(sessions, command)
         }
-        Command::Join { code, computer, name } => {
-            let joined = sessions.networks.join(&code, computer, name, show).await;
+        Command::Join { code, computer, name, credential } => {
+            let joined = sessions.networks.join(&code, computer, name, credential, show).await;
             joined.map(|(network, own)| Reply::text(format!("{own}.{network}")))
         }
         Command::LeaveNetwork { network } => {

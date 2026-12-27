@@ -38,9 +38,10 @@ Usage: plymesh-client [--dir <directory>] <command>
   peer add <name> <address>          Add a node. Both sides have to add each other
   peer remove <name>
 
-  network join <code> [--computer <name>] [--name <network>]
+  network join <code> [--computer <name>] [--name <network>] [--credential <text>]
                                      Join a network with a code from `plymesh-control key create`.
-                                     It can have another name on this computer
+                                     It can have another name on this computer. Some networks ask
+                                     for a credential. If it is `-`, it is read from the input
   network list                       Show the networks and their members
   network route list                 Show the local networks behind members
   network route advertise <ip>/<bits> [<network>] [--stop]
@@ -229,6 +230,15 @@ async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
     let mut args = args.to_vec();
     let computer = take_option("--computer", &mut args)?;
     let name = take_option("--name", &mut args)?;
+    let credential = match take_option("--credential", &mut args)? {
+        // Other users of this computer can see the arguments of programs.
+        Some(text) if text == "-" => {
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            Some(line.trim_end_matches(['\r', '\n']).to_owned())
+        }
+        other => other,
+    };
     let through = take_option("--through", &mut args)?;
     let stop = take_flag("--stop", &mut args);
     if args.iter().any(|a| a.starts_with("--")) {
@@ -237,7 +247,9 @@ async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
     let text = |s: &&str| (*s).to_owned();
     let command = match (args.first(), &args[1.min(args.len())..]) {
         // A long code may have been copied with line breaks.
-        (Some(&"join"), code @ [_, ..]) => Command::Join { code: code.concat(), computer, name },
+        (Some(&"join"), code @ [_, ..]) => {
+            Command::Join { code: code.concat(), computer, name, credential }
+        }
         (Some(&"list"), []) => Command::Networks,
         (Some(&"route"), ["list"]) => Command::Networks,
         (Some(&"route"), ["advertise", subnet, rest @ ..]) if rest.len() < 2 => {

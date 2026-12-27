@@ -4,10 +4,9 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use std::{fmt, fs, io};
 
-use aws_lc_rs::hmac;
+use plymesh_callback::{DEFAULT_TIMEOUT_MS, Settings as Callback};
 use plymesh_proto::control::MAX_TOKEN;
 use plymesh_proto::identity::NodeId;
 use plymesh_proto::issuer::IssuerId;
@@ -15,7 +14,6 @@ use plymesh_proto::mesh::{MAX_HOSTS, MAX_RELAYS};
 use serde::Deserialize;
 use toml::Value;
 
-use crate::callback::Url;
 use crate::core::{
     CallbackSettings, ControllerSettings, Group, GroupLimits, MeshLink, MeshRelay, MeshSettings,
     PeerSettings, Settings, hash_token,
@@ -93,8 +91,7 @@ struct AccessCallback {
     url: String,
     /// Text, but the error for something else would contain the value.
     secret: Value,
-    #[serde(default = "default_timeout")]
-    timeout_ms: u64,
+    timeout_ms: Option<u64>,
     #[serde(default = "default_grace")]
     grace_hours: u64,
     #[serde(default = "default_max_groups")]
@@ -106,10 +103,6 @@ struct AccessCallback {
     rate_mbit: u64,
 }
 
-fn default_timeout() -> u64 {
-    3000
-}
-
 fn default_grace() -> u64 {
     24
 }
@@ -118,32 +111,20 @@ fn default_max_groups() -> usize {
     100
 }
 
-/// In milliseconds. Nodes that are not registered are disconnected after 10 seconds.
-const TIMEOUTS: std::ops::RangeInclusive<u64> = 100..=5000;
 const MAX_GRACE_HOURS: u64 = 30 * 24;
-const MIN_SECRET: usize = 32;
 
 impl AccessCallback {
     fn read(self) -> Result<(Callback, CallbackSettings), String> {
-        let url = Url::parse(&self.url).map_err(|e| format!("url: {e}"))?;
-        let secret = self.secret.as_str().filter(|s| s.len() >= MIN_SECRET);
-        let Some(secret) = secret else {
-            return Err(format!("secret must be text with at least {MIN_SECRET} bytes"));
-        };
-        let secret = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-        if !TIMEOUTS.contains(&self.timeout_ms) {
-            let (min, max) = (TIMEOUTS.start(), TIMEOUTS.end());
-            return Err(format!("timeout_ms can be {min} to {max}"));
-        }
+        let timeout = self.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        let callback = Callback::new(&self.url, self.secret.as_str(), timeout)?;
         if self.grace_hours > MAX_GRACE_HOURS {
             return Err(format!("grace_hours can be at most {MAX_GRACE_HOURS}"));
         }
-        let timeout = Duration::from_millis(self.timeout_ms);
         let limits =
             GroupLimits { nodes: self.max_nodes, rate: rate(self.rate_mbit), node_rate: None };
         let grace = self.grace_hours * 3600;
         let settings = CallbackSettings { grace, max_groups: self.max_groups, limits };
-        Ok((Callback { url, secret, timeout }, settings))
+        Ok((callback, settings))
     }
 }
 
@@ -382,15 +363,6 @@ impl Default for Log {
     }
 }
 
-/// How to reach the service that decides about nodes.
-#[derive(Debug, Clone)]
-pub struct Callback {
-    pub url: Url,
-    /// What signs the requests.
-    pub secret: hmac::Key,
-    pub timeout: Duration,
-}
-
 #[derive(Debug)]
 pub struct Config {
     /// `None` listens on the default port, with IPv6 only if the system has it.
@@ -401,7 +373,7 @@ pub struct Config {
     /// Where other programs on this computer pass on connections.
     pub fronts: Vec<front::Address>,
     pub settings: Settings,
-    /// Together with the one in `settings`.
+    /// The service that decides about nodes. Together with the one in `settings`.
     pub callback: Option<Callback>,
     /// Where to serve metrics, if at all.
     pub metrics: Option<SocketAddr>,
@@ -599,6 +571,9 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use plymesh_callback::Url;
     use plymesh_proto::identity::SecretKey;
     use plymesh_proto::issuer::IssuerKey;
 

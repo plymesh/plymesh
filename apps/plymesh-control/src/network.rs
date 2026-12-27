@@ -22,6 +22,8 @@ use plymesh_network::{
 use plymesh_system::files::{create_private, error, hash, write, wrong};
 use serde::{Deserialize, Serialize};
 
+use crate::auth::Grant;
+
 const DAY: u64 = 24 * 3600;
 /// How long certificates are valid.
 pub const VALIDITY: u64 = 180 * DAY;
@@ -50,6 +52,9 @@ struct Saved {
     keys: Vec<JoinKey>,
     #[serde(default)]
     waiting: Vec<Waiting>,
+    /// Members that a service has let in, by their ID.
+    #[serde(default)]
+    approvals: BTreeMap<String, Approval>,
     /// The number of the first roster that has a relay, by its ID.
     #[serde(default)]
     since: BTreeMap<String, u64>,
@@ -64,6 +69,26 @@ struct Issued {
     not_after: u64,
 }
 
+/// A service has let a member in, and is asked again from time to time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    pub service: String,
+    /// Who it is there.
+    pub user: Option<String>,
+    /// When to ask again.
+    ask_at: u64,
+    /// Without an answer until then, the member stays, but gets no new certificate.
+    valid_until: u64,
+}
+
+impl Approval {
+    fn new(service: &str, grant: &Grant, now: u64) -> Self {
+        let (service, user) = (service.to_owned(), grant.user.clone());
+        let ask_at = now.saturating_add(grant.valid / 3 * 2);
+        Self { service, user, ask_at, valid_until: now.saturating_add(grant.valid) }
+    }
+}
+
 /// What somebody can join with.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct JoinKey {
@@ -76,6 +101,8 @@ pub struct JoinKey {
     pub is_once: bool,
     /// Each computer has to be approved, too.
     pub needs_approval: bool,
+    /// This one has to agree, too.
+    pub service: Option<String>,
     /// How many computers have joined with it.
     #[serde(default)]
     pub uses: u32,
@@ -85,12 +112,14 @@ pub struct JoinKey {
 }
 
 /// What kind of key the user wants.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KeyKind {
     /// In seconds.
     pub lifetime: Option<u64>,
     pub is_once: bool,
     pub needs_approval: bool,
+    /// The name of the service to ask about each computer.
+    pub service: Option<String>,
 }
 
 /// A computer that somebody has to approve.
@@ -118,6 +147,8 @@ pub enum Decision {
     Allow(Admitted),
     /// Something has to happen first.
     Wait(Wait),
+    /// This service has to be asked, and then the same again with its answer.
+    Ask(String),
     Deny(Rejection),
 }
 
@@ -256,6 +287,7 @@ impl Network {
             issued: BTreeMap::new(),
             keys: Vec::new(),
             waiting: Vec::new(),
+            approvals: BTreeMap::new(),
             since: BTreeMap::new(),
             known: BTreeMap::new(),
         };
@@ -563,6 +595,10 @@ impl Network {
     /// New papers for a member, if it is time for that.
     pub fn renew(&mut self, member: &Member, now: u64) -> io::Result<Option<(Papers, Member)>> {
         let Some(entry) = self.roster.get(&member.node) else { return Ok(None) };
+        if self.approval(&member.node).is_some_and(|a| a.valid_until <= now) {
+            // The service has not answered for a while. This lasts as long as the certificate.
+            return Ok(None);
+        }
         let is_old = now >= member.not_before.saturating_add(RENEW_AFTER);
         // Or they say something else than the roster.
         let is_due = is_old || member.subnets != entry.subnets;
@@ -600,6 +636,7 @@ impl Network {
         // It must not come back with the same one.
         self.saved.keys.retain(|k| k.used_by.as_ref() != Some(&id));
         self.saved.known.remove(&id);
+        self.saved.approvals.remove(&id);
         self.requests.remove(node);
         self.save()?;
         self.save_file(REVOCATIONS_FILE, &signed)?;
@@ -622,6 +659,41 @@ impl Network {
         found.ok_or_else(|| wrong(format!("{} has no member {text:?}", self.name())))
     }
 
+    // Services
+
+    /// The service that has let a member in.
+    pub fn approval(&self, node: &NodeId) -> Option<&Approval> {
+        self.saved.approvals.get(&node.to_string())
+    }
+
+    /// All services that matter for the network.
+    pub fn services(&self) -> impl Iterator<Item = &String> {
+        let keys = self.saved.keys.iter().filter_map(|k| k.service.as_ref());
+        keys.chain(self.saved.approvals.values().map(|a| &a.service))
+    }
+
+    /// Members about whom to ask this service again.
+    pub fn due(&self, service: &str, now: u64) -> Vec<(NodeId, Approval)> {
+        let all = self.roster.members.iter();
+        let all = all.filter_map(|e| Some((e.node, self.approval(&e.node)?)));
+        let is_due = |(_, a): &(NodeId, &Approval)| a.service == service && a.ask_at <= now;
+        all.filter(is_due).map(|(node, a)| (node, a.clone())).collect()
+    }
+
+    /// Whether nothing has happened to a member since the service was asked.
+    pub fn is_current(&self, node: &NodeId, approval: &Approval) -> bool {
+        self.approval(node) == Some(approval)
+    }
+
+    /// The member can stay. This is not written at once, because asking twice does no harm.
+    pub fn extend(&mut self, node: &NodeId, old: &Approval, grant: &Grant, now: u64) {
+        if self.is_current(node, old) {
+            let new = Approval::new(&old.service, grant, now);
+            self.saved.approvals.insert(node.to_string(), new);
+            self.is_dirty = true;
+        }
+    }
+
     // Joining
 
     pub fn keys(&self, now: u64) -> impl Iterator<Item = &JoinKey> {
@@ -631,6 +703,12 @@ impl Network {
     /// Returns its secret, too, which is not kept.
     pub fn create_key(&mut self, kind: KeyKind, now: u64) -> io::Result<(String, Secret)> {
         self.saved.keys.retain(|k| k.is_valid(now));
+        if kind.needs_approval && kind.service.is_some() {
+            return Err(wrong(
+                "a service decides on its own. It can tell a computer to wait until somebody has \
+                 approved it there",
+            ));
+        }
         if self.saved.keys.len() >= MAX_KEYS {
             return Err(wrong("there are too many keys, remove some with \"key remove\""));
         }
@@ -643,6 +721,7 @@ impl Network {
             not_after: kind.lifetime.map(|l| now.saturating_add(l)),
             is_once: kind.is_once,
             needs_approval: kind.needs_approval,
+            service: kind.service,
             uses: 0,
             used_by: None,
         });
@@ -665,13 +744,15 @@ impl Network {
         self.saved.keys.iter().any(|k| k.hash == hash)
     }
 
-    /// Somebody wants to join with a key. What only the first question may do is not repeated if
+    /// Somebody wants to join with a key. `grant` is what the service has said that the key asks
+    /// for, see [`Decision::Ask`]. What only the first question may do is not repeated if
     /// `is_first` is not set.
     pub fn ask(
         &mut self,
         node: NodeId,
         proof: &Proof,
         name: &str,
+        grant: Option<Grant>,
         is_first: bool,
         now: u64,
     ) -> Decision {
@@ -681,10 +762,7 @@ impl Network {
             && self.saved.waiting[i].is_approved
         {
             let name = self.saved.waiting.remove(i).name;
-            return self.admit_now(node, &name, proof, now);
-        }
-        if position.is_none() && !is_first {
-            return Decision::Deny(Rejection::Denied("somebody has refused this".into()));
+            return self.admit_now(node, &name, proof, None, now);
         }
         // Hashes, so that comparing them tells nothing.
         let hash = hash(&proof.0);
@@ -694,12 +772,22 @@ impl Network {
         let Some(key) = self.saved.keys.iter_mut().find(fits) else {
             return Decision::Deny(Rejection::Key);
         };
+        let grant = match (&key.service, grant) {
+            (Some(service), None) => return Decision::Ask(service.clone()),
+            (Some(service), Some(grant)) => Some((service.clone(), grant)),
+            (None, _) => None,
+        };
+        if grant.is_none() && position.is_none() && !is_first {
+            return Decision::Deny(Rejection::Denied("somebody has refused this".into()));
+        }
         if key.is_once {
             key.used_by = Some(id.clone());
         }
+        let name = grant.as_ref().and_then(|(_, g)| g.name.as_deref()).unwrap_or(name);
         let name = if is_name(name) { name.to_owned() } else { to_name(name) };
         if !key.needs_approval || self.roster.get(&node).is_some() {
-            return self.admit_now(node, &name, proof, now);
+            let approval = grant.map(|(service, g)| Approval::new(&service, &g, now));
+            return self.admit_now(node, &name, proof, approval, now);
         }
         if position.is_none() {
             if self.saved.waiting.len() >= MAX_WAITING {
@@ -714,7 +802,15 @@ impl Network {
         Decision::Wait(Wait { text, url: None })
     }
 
-    fn admit_now(&mut self, node: NodeId, name: &str, proof: &Proof, now: u64) -> Decision {
+    /// The approval is that of a service, if one was asked.
+    fn admit_now(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        proof: &Proof,
+        approval: Option<Approval>,
+        now: u64,
+    ) -> Decision {
         // Nobody else can use a key that is only for one, whatever happens next.
         if self.save().is_err() {
             return Decision::Deny(Rejection::Failed);
@@ -732,6 +828,11 @@ impl Network {
                 let key = self.saved.keys.iter_mut().find(|k| k.hash == hash);
                 key.into_iter().for_each(|k| k.uses += 1);
             }
+            // The newest key counts. Without a service, nobody is asked about the member any more.
+            match approval {
+                Some(approval) => self.saved.approvals.insert(node.to_string(), approval),
+                None => self.saved.approvals.remove(&node.to_string()),
+            };
             let (papers, _) = self.issue(&node, now)?;
             let (roster, revocations) = (&self.signed_roster, &self.signed_revocations);
             let (roster, revocations) = (roster.clone(), revocations.clone());
@@ -794,7 +895,8 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_800_000_000;
-    const FIXED: KeyKind = KeyKind { lifetime: None, is_once: false, needs_approval: false };
+    const FIXED: KeyKind =
+        KeyKind { lifetime: None, is_once: false, needs_approval: false, service: None };
 
     struct TempDir(PathBuf);
 
@@ -830,16 +932,17 @@ mod tests {
 
     /// Returns the papers, or why there are none.
     fn ask(n: &mut Network, node: NodeId, proof: &Proof, now: u64) -> Result<Admitted, String> {
-        match n.ask(node, proof, "laptop", true, now) {
+        match n.ask(node, proof, "laptop", None, true, now) {
             Decision::Allow(admitted) => Ok(admitted),
             Decision::Wait(_) => Err("wait".into()),
+            Decision::Ask(service) => Err(format!("ask {service}")),
             Decision::Deny(reason) => Err(format!("{reason:?}")),
         }
     }
 
     fn admit(network: &mut Network, name: &str) -> Member {
         let (node, proof) = (node(), key(network, FIXED).1);
-        let Decision::Allow(admitted) = network.ask(node, &proof, name, true, NOW) else {
+        let Decision::Allow(admitted) = network.ask(node, &proof, name, None, true, NOW) else {
             panic!("not let in")
         };
         Member::open(&admitted.papers.certificate, &network.id, &node).unwrap()
@@ -978,7 +1081,7 @@ mod tests {
         assert_eq!(network.waiting().count(), 0);
         // The one that was refused hears about it, but may ask again.
         let mut network = load(&network);
-        let answer = network.ask(b, &proof, "laptop", false, NOW);
+        let answer = network.ask(b, &proof, "laptop", None, false, NOW);
         assert!(matches!(answer, Decision::Deny(Rejection::Denied(_))), "{answer:?}");
         assert_eq!(ask(&mut network, b, &proof, NOW).unwrap_err(), "wait");
         // It was approved, so it does not matter that the key has gone since then.
@@ -993,6 +1096,70 @@ mod tests {
         assert_eq!(network.waiting().count(), MAX_WAITING);
         // Members need no approval again.
         assert!(ask(&mut network, a, &proof, NOW).is_ok());
+    }
+
+    #[test]
+    fn services_decide_about_members() {
+        let dir = TempDir::new();
+        let mut network = create(&dir, "10.1.2.0/24");
+        let with = |is_once| KeyKind { is_once, service: Some("login".into()), ..FIXED };
+        assert!(network.create_key(KeyKind { needs_approval: true, ..with(false) }, NOW).is_err());
+        let (id, proof) = key(&mut network, with(false));
+        let grant = |name: Option<&str>, valid| {
+            Some(Grant { user: Some("ann".into()), name: name.map(Into::into), valid })
+        };
+        let join = |n: &mut Network, node, proof: &Proof, grant, is_first| {
+            n.ask(node, proof, "laptop", grant, is_first, NOW)
+        };
+        let a = node();
+        for is_first in [true, false, false] {
+            let answer = join(&mut network, a, &proof, None, is_first);
+            assert!(matches!(answer, Decision::Ask(s) if s == "login"));
+        }
+        assert!(network.roster.members.is_empty() && network.waiting().count() == 0);
+        let answer = join(&mut network, a, &proof, grant(Some("Ann's box"), 900), false);
+        let Decision::Allow(admitted) = answer else { panic!("{answer:?}") };
+        let member = Member::open(&admitted.papers.certificate, &network.id, &a).unwrap();
+        assert_eq!(network.find("ann-s-box").unwrap(), a);
+        assert_eq!(network.approval(&a).unwrap().user.as_deref(), Some("ann"));
+
+        // The service is asked again in time.
+        let mut network = load(&network);
+        assert!(network.due("login", NOW + 599).is_empty());
+        assert!(network.due("other", NOW + 600).is_empty());
+        let due = network.due("login", NOW + 600);
+        let [(node, old)] = &due[..] else { panic!("{due:?}") };
+        assert_eq!(*node, a);
+        // Without an answer, the member stays for as long as its certificate.
+        let late = NOW + RENEW_AFTER;
+        assert!(network.renew(&member, late).unwrap().is_none() && network.accepts(&member));
+        network.extend(&a, old, &grant(Some("other"), 900).unwrap(), late);
+        assert!(network.due("login", late).is_empty() && network.is_dirty);
+        assert_eq!(network.find("ann-s-box").unwrap(), a);
+        assert!(network.renew(&member, late).unwrap().is_some());
+        // A late answer to an old question counts for nothing.
+        assert!(!network.is_current(&a, old));
+        network.extend(&a, old, &grant(None, 5).unwrap(), late);
+        assert!(network.due("login", late + 5).is_empty());
+
+        // Somebody who logs in does not take a key away from others before that.
+        let (_, once) = key(&mut network, with(true));
+        let (b, c) = (super::tests::node(), super::tests::node());
+        assert!(matches!(join(&mut network, b, &once, None, true), Decision::Ask(_)));
+        assert!(matches!(join(&mut network, c, &once, None, true), Decision::Ask(_)));
+        assert!(matches!(join(&mut network, c, &once, grant(None, 60), false), Decision::Allow(_)));
+        let answer = join(&mut network, b, &once, grant(None, 60), false);
+        assert!(matches!(answer, Decision::Deny(Rejection::Key)));
+
+        // With another key, no service is asked about the member any more.
+        let (_, fixed) = key(&mut network, FIXED);
+        assert!(ask(&mut network, a, &fixed, NOW).is_ok() && network.approval(&a).is_none());
+        network.remove(&c, NOW).unwrap();
+        assert!(network.approval(&c).is_none());
+        // The key was removed while somebody waits.
+        network.remove_key(&id).unwrap();
+        let answer = join(&mut network, b, &proof, grant(None, 60), false);
+        assert!(matches!(answer, Decision::Deny(Rejection::Key)));
     }
 
     #[test]

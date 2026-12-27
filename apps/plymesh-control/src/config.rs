@@ -1,19 +1,23 @@
 //! The configuration, which the user writes. Networks, keys and relays are not there, but in the
 //! files of the program, which commands change.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::{fs, io};
 
 use plymesh::{Builder, Endpoint, Proxy};
+use plymesh_callback::{DEFAULT_TIMEOUT_MS, Settings};
+use plymesh_network::is_name;
 use plymesh_system::files::{read, write};
 use serde::Deserialize;
+use toml::Value;
 
 pub const CONFIG_FILE: &str = "config.toml";
 /// The same as without a file.
 const EXAMPLE: &str = include_str!("../../../deploy/plymesh-control.toml");
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     /// For UDP. Otherwise, it is the one of the last time, as long as nobody else has it.
@@ -25,12 +29,25 @@ pub struct Config {
     /// For reaching relays. `env` takes it from the environment.
     proxy: Option<String>,
     pub log: String,
+    auth: Vec<Auth>,
+}
+
+/// A service that decides who can join.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Auth {
+    name: String,
+    url: String,
+    /// Text, but the error for something else would contain the value.
+    secret: Value,
+    timeout_ms: Option<u64>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         let (port, listen_tcp, proxy) = (None, Vec::new(), None);
-        Self { port, listen_tcp, relay_only: false, proxy, log: "info".into() }
+        let (log, auth) = ("info".into(), Vec::new());
+        Self { port, listen_tcp, relay_only: false, proxy, log, auth }
     }
 }
 
@@ -58,6 +75,27 @@ impl Config {
         })
     }
 
+    /// The services that decide who can join, by name.
+    pub fn services(&self, directory: &Path) -> io::Result<BTreeMap<String, Settings>> {
+        let mut all = BTreeMap::new();
+        for a in &self.auth {
+            let settings = match is_name(&a.name) {
+                false => Err("a name has up to 63 lowercase letters, digits and \"-\"".into()),
+                true => {
+                    let timeout = a.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+                    Settings::new(&a.url, a.secret.as_str(), timeout)
+                }
+            };
+            let settings = settings.and_then(|new| match all.insert(a.name.clone(), new) {
+                None => Ok(()),
+                Some(_) => Err("there is another one".into()),
+            });
+            let path = directory.join(CONFIG_FILE);
+            settings.map_err(|e| invalid(&path, format!("[[auth]] {:?}: {e}", a.name)))?;
+        }
+        Ok(all)
+    }
+
     pub fn builder(&self, directory: &Path) -> io::Result<Builder> {
         let path = directory.join(CONFIG_FILE);
         let mut builder = Endpoint::builder();
@@ -83,11 +121,36 @@ mod tests {
         let config: Config = toml::from_str(EXAMPLE).unwrap();
         assert!(config.port.is_none() && !config.relay_only && config.log == "info");
         // With everything that is only a comment.
-        let is_setting = |l: &&str| l.strip_prefix("# ").is_some_and(|l| l.contains(" = "));
+        let is_setting = |l: &&str| {
+            l.strip_prefix("# ").is_some_and(|l| l.contains(" = ") || l.starts_with("[["))
+        };
         let all: Vec<_> =
             EXAMPLE.lines().filter(is_setting).map(|l| l.trim_start_matches("# ")).collect();
         let config: Config = toml::from_str(&all.join("\n")).unwrap();
         assert!(config.port.is_some() && !config.listen_tcp.is_empty() && config.proxy.is_some());
+        assert!(config.services(Path::new("x")).unwrap().contains_key("login"));
         assert!(toml::from_str::<Config>("prot = 5").is_err());
+    }
+
+    #[test]
+    fn mistakes_in_services_are_reported() {
+        const SECRET: &str = "0123456789abcdef0123456789abcdef";
+        let service = |name: &str, url: &str, secret: &str| {
+            format!("[[auth]]\nname = '{name}'\nurl = '{url}'\nsecret = {secret}\n")
+        };
+        let (good, secret) = ("https://a.example", format!("'{SECRET}'"));
+        let one = service("a", good, &secret);
+        for (text, expected) in [
+            (one.repeat(2), "there is another one"),
+            (service("A b", good, &secret), "a name has"),
+            (service("a", "http://a.example", &secret), "url: only a service on the same"),
+            (service("a", good, "'0123456789'"), "secret must be text"),
+            (service("a", good, "1234567890"), "secret must be text"),
+            (one + "timeout_ms = 1", "timeout_ms can be"),
+        ] {
+            let config: Config = toml::from_str(&text).unwrap();
+            let error = config.services(Path::new("x")).unwrap_err().to_string();
+            assert!(error.contains(expected) && !error.contains("123456"), "{error}");
+        }
     }
 }

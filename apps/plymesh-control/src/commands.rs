@@ -96,6 +96,15 @@ pub struct Reply {
     /// For [`Command::Status`].
     pub node: String,
     pub networks: Vec<NetworkStatus>,
+    pub services: Vec<ServiceStatus>,
+}
+
+/// Something that decides who can join.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub name: String,
+    /// Why it cannot be used, if that is known.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -116,6 +125,8 @@ pub struct MemberStatus {
     pub name: String,
     pub node: String,
     pub addresses: Vec<String>,
+    /// Who it is, as a service has said.
+    pub user: Option<String>,
     /// How this program reaches it, or nothing if it is not connected.
     pub route: Option<String>,
 }
@@ -136,6 +147,8 @@ pub struct KeyStatus {
     pub time_left: Option<u64>,
     pub is_once: bool,
     pub needs_approval: bool,
+    /// What decides about each computer.
+    pub service: Option<String>,
     pub uses: u32,
     /// Nobody else can use it.
     pub is_used_up: bool,
@@ -213,7 +226,10 @@ async fn execute(control: &Control, command: Command) -> io::Result<Reply> {
     match command {
         Command::Status => {
             let networks = control.look(|n| show(control, n));
-            return Ok(Reply { networks, node: control.node().to_string(), ..Reply::default() });
+            let services = control.services().into_iter();
+            let services = services.map(|(name, error)| ServiceStatus { name, error }).collect();
+            let node = control.node().to_string();
+            return Ok(Reply { networks, node, services, ..Reply::default() });
         }
         Command::CreateNetwork { name, range } => {
             return Ok(Reply::text(control.create(&name, range.as_deref())?.to_string()));
@@ -289,6 +305,7 @@ fn show(control: &Control, n: &Network) -> NetworkStatus {
             name: m.name.clone(),
             node: m.node.to_string(),
             addresses: m.addresses.iter().map(ToString::to_string).collect(),
+            user: n.approval(&m.node).and_then(|a| a.user.clone()),
             route: route(control, n, m.node),
         })
         .collect();
@@ -303,6 +320,7 @@ fn show(control: &Control, n: &Network) -> NetworkStatus {
         time_left: k.not_after.map(|end| end.saturating_sub(now)),
         is_once: k.is_once,
         needs_approval: k.needs_approval,
+        service: k.service.clone(),
         uses: k.uses,
         is_used_up: k.is_used_up(),
     });

@@ -29,10 +29,11 @@ Usage: plymesh-control [--dir <directory>] <command>
                                      configuration has to name the network
   relay remove <network> <host> [--force]
 
-  key create <network> [--once] [--hours <n>] [--approve]
+  key create <network> [--once] [--hours <n>] [--approve | --auth <service>]
                                      Print a code that computers can join with. It works until it
                                      is removed, only for the first computer, or for some hours.
-                                     With --approve, each computer waits until it is approved
+                                     With --approve, each computer waits until it is approved.
+                                     With --auth, a service in config.toml decides about each
   key list [<network>]
   key remove <network> <key>
 
@@ -143,14 +144,14 @@ async fn execute(directory: Option<PathBuf>, args: &[&str]) -> io::Result<bool> 
     }
     let mut args = args.to_vec();
     let (range, token) = (take_option("--range", &mut args)?, take_option("--token", &mut args)?);
-    let hours = take_option("--hours", &mut args)?;
+    let (hours, auth) = (take_option("--hours", &mut args)?, take_option("--auth", &mut args)?);
     let [force, once, approve, stop] =
         ["--force", "--once", "--approve", "--stop"].map(|name| take_flag(name, &mut args));
     let allowed: &[&str] = match args[..] {
         ["network", "create", ..] => &["--range"],
         ["network" | "relay", "remove", ..] => &["--force"],
         ["relay", "add", ..] => &["--token"],
-        ["key", "create", ..] => &["--hours", "--once", "--approve"],
+        ["key", "create", ..] => &["--hours", "--once", "--approve", "--auth"],
         ["route", "approve", ..] => &["--stop"],
         _ => &[],
     };
@@ -158,6 +159,7 @@ async fn execute(directory: Option<PathBuf>, args: &[&str]) -> io::Result<bool> 
         ("--range", range.is_some()),
         ("--token", token.is_some()),
         ("--hours", hours.is_some()),
+        ("--auth", auth.is_some()),
         ("--force", force),
         ("--once", once),
         ("--approve", approve),
@@ -193,7 +195,7 @@ async fn execute(directory: Option<PathBuf>, args: &[&str]) -> io::Result<bool> 
                 _ => Err(wrong("--hours needs a number that is at least 1")),
             });
             let lifetime = lifetime.transpose()?;
-            let kind = KeyKind { lifetime, is_once: once, needs_approval: approve };
+            let kind = KeyKind { lifetime, is_once: once, needs_approval: approve, service: auth };
             (Command::CreateKey { network: text(network), kind }, Show::Text(""))
         }
         ["key", "list", ref rest @ ..] if rest.len() < 2 => {
@@ -285,6 +287,13 @@ fn print_status(reply: &Reply) {
             println!("  no relay, see \"relay add\"");
         }
     }
+    if !reply.services.is_empty() {
+        println!();
+    }
+    for s in &reply.services {
+        let state = s.error.as_ref().map(|e| format!("  does not work: {e}"));
+        println!("service {}{}", s.name, state.unwrap_or_default());
+    }
     if reply.networks.is_empty() {
         println!("no networks, see \"network create\"");
     }
@@ -294,8 +303,9 @@ fn print_status(reply: &Reply) {
 fn span(seconds: u64) -> String {
     let (n, unit) = match seconds {
         0..3600 => (seconds.div_ceil(60), "minute"),
-        3600..172_800 => (seconds / 3600, "hour"),
-        _ => (seconds / 86_400, "day"),
+        // A key for five hours should not end in four hours a second later.
+        3600..172_800 => ((seconds + 1800) / 3600, "hour"),
+        _ => ((seconds + 43_200) / 86_400, "day"),
     };
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
@@ -309,6 +319,7 @@ fn describe(k: &KeyStatus) -> String {
     }];
     words.extend(k.time_left.map(|t| format!("ends in {}", span(t))));
     words.extend(k.needs_approval.then(|| "with an approval".to_owned()));
+    words.extend(k.service.as_ref().map(|s| format!("if the service {s} agrees")));
     words.join(", ")
 }
 
@@ -330,7 +341,8 @@ fn print_members(networks: &[&NetworkStatus]) {
         for m in &n.members {
             let address = m.addresses.first().map_or("", String::as_str);
             let route = m.route.as_deref().unwrap_or("offline");
-            println!("  {:<20} {address:<15} {route}", m.name);
+            let user = m.user.as_ref().map(|u| format!(", user {u}")).unwrap_or_default();
+            println!("  {:<20} {address:<15} {route}{user}", m.name);
         }
         for w in &n.waiting {
             println!("  {:<20} waits for {}, {}", w.name, span(w.age), w.node);

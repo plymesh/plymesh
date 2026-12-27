@@ -21,6 +21,7 @@
 | `crates/plymesh-proto` | 协议格式、握手和会话加密 | 开发中 |
 | `crates/plymesh-network` | 虚拟网络的成员证明、名册，以及组网程序与成员之间的消息，中继不需要 | 开发中 |
 | `crates/plymesh-system` | 系统服务、本机命令、私有文件和日志，供 `plymesh-client` 和 `plymesh-control` 使用，不面向开发者 | 开发中 |
+| `crates/plymesh-callback` | 用签名的 HTTP 请求询问使用者自己的服务，供 `plymesh-relay` 和 `plymesh-control` 使用，不面向开发者 | 开发中 |
 | `crates/plymesh-udp` | 一次发送多个 UDP 包（Linux、Windows），供核心库和中继使用，不面向开发者 | 开发中 |
 | `crates/plymesh` | 核心 P2P 库，对外入口 | 开发中 |
 | `crates/plymesh-local` | 应用使用本机 `plymesh-client` 的接口，不依赖 `plymesh` | 开发中 |

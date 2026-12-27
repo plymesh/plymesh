@@ -1,0 +1,19 @@
+[package]
+name = "plymesh-callback"
+description = "Lets Plymesh programs ask a service of the operator who is allowed in"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+plymesh-proto.workspace = true
+rustls = { workspace = true, features = ["tls12"] }
+rustls-native-certs.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true

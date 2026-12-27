@@ -11,11 +11,11 @@ workspace = true
 
 [dependencies]
 aws-lc-rs.workspace = true
+plymesh-callback.workspace = true
 plymesh-proto.workspace = true
 plymesh-udp.workspace = true
 rcgen.workspace = true
 rustls = { workspace = true, features = ["tls12"] }
-rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
