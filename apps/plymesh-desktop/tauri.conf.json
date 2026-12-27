@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Plymesh",
   "identifier": "com.github.plymesh.desktop",
-  "build": { "frontendDist": "ui" },
+  "build": { "frontendDist": "ui", "windows": { "staticVCRuntime": false } },
   "app": {
     "withGlobalTauri": true,
     "windows": [
@@ -13,6 +13,7 @@
         "height": 680,
         "minWidth": 360,
         "minHeight": 420,
+        "center": true,
         "incognito": true,
         "create": false
       }

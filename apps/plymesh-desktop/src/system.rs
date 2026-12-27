@@ -3,29 +3,56 @@
 use std::io;
 use std::path::PathBuf;
 
+/// Asks a part of the desktop for a value.
+#[cfg(target_os = "linux")]
+fn ask_desktop<T: gtk::glib::variant::FromVariant>(
+    name: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+    args: (&str, &str),
+) -> Option<T> {
+    use gtk::gio::{self, prelude::*};
+
+    let bus = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).ok()?;
+    let answer = bus.call_sync(
+        Some(name),
+        path,
+        interface,
+        method,
+        Some(&args.to_variant()),
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        1000,
+        None::<&gio::Cancellable>,
+    );
+    let mut value = answer.ok()?.child_value(0);
+    while let Some(inner) = value.as_variant() {
+        value = inner;
+    }
+    value.get()
+}
+
 /// Whether this desktop shows icons of programs. If not, the user could not open the window again.
 #[cfg(target_os = "linux")]
 pub fn has_tray() -> bool {
-    use gtk::gio::{self, prelude::*};
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    let what = (WATCHER, "IsStatusNotifierHostRegistered");
+    let properties = "org.freedesktop.DBus.Properties";
+    ask_desktop(WATCHER, "/StatusNotifierWatcher", properties, "Get", what).unwrap_or(false)
+}
 
-    let ask = || -> Option<bool> {
-        let bus = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).ok()?;
-        const WATCHER: &str = "org.kde.StatusNotifierWatcher";
-        let what = (WATCHER, "IsStatusNotifierHostRegistered").to_variant();
-        let answer = bus.call_sync(
-            Some(WATCHER),
-            "/StatusNotifierWatcher",
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            Some(&what),
-            None,
-            gio::DBusCallFlags::NO_AUTO_START,
-            1000,
-            None::<&gio::Cancellable>,
-        );
-        answer.ok()?.child_value(0).as_variant()?.get()
-    };
-    ask().unwrap_or(false)
+/// Whether the user prefers dark windows. GTK only looks at its own setting.
+#[cfg(target_os = "linux")]
+pub fn is_dark() -> bool {
+    let is_dark: Option<u32> = ask_desktop(
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+        "Read",
+        ("org.freedesktop.appearance", "color-scheme"),
+    );
+    is_dark == Some(1)
 }
 
 #[cfg(not(target_os = "linux"))]

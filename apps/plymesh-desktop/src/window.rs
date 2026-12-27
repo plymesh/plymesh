@@ -36,7 +36,10 @@ fn open_now(app: &AppHandle) -> tauri::Result<()> {
     let config = app.config().app.windows[0].clone();
     let is_own =
         |url: &tauri::Url| url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost");
-    let w = WebviewWindowBuilder::from_config(app, &config)?.on_navigation(is_own).build()?;
+    let builder = WebviewWindowBuilder::from_config(app, &config)?.on_navigation(is_own);
+    #[cfg(target_os = "linux")]
+    let builder = builder.theme(system::is_dark().then_some(tauri::Theme::Dark));
+    let w = builder.build()?;
     w.set_focus()
 }
 

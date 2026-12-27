@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use plymesh::proto::control::MAX_CREDENTIAL;
 use plymesh::proto::issuer::claimed_issuer;
-use plymesh::{Connection, NodeAddr, Route};
+use plymesh::{ConnectError, Connection, NodeAddr, Route};
 use plymesh_client_commands::message::wrong;
 use plymesh_client_commands::{Code, Message, Progress};
 use plymesh_network::messages::{self as msg, Join, Rejection, Wait};
@@ -166,7 +166,10 @@ impl Networks {
     async fn talk(&self, id: NetworkId) -> io::Result<()> {
         let (addr, hello) = way(find(&mut lock(&self.all), id)?);
         let connection = timeout(REACH, self.endpoint.connect(addr, msg::CONTROL)).await;
-        let connection = connection.map_err(|_| late())?.map_err(io::Error::other)?;
+        let connection = connection.map_err(|_| late())?.map_err(|e| match e {
+            ConnectError::TimedOut => late(),
+            e => io::Error::other(e),
+        })?;
         let (mut send, mut recv) = connection.open_bi().await.map_err(io::Error::other)?;
         msg::write(&mut send, msg::HELLO, &hello).await?;
         let has = watch::Sender::new(None);

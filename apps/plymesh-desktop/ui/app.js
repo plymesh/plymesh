@@ -171,7 +171,8 @@ function Network({ n, app }) {
   if (n.is_removed) state = "removed";
   else if (n.is_paused) state = "paused";
   else if (n.interface_error) state = "problem";
-  const look = { works: "", paused: "resting" }[state] ?? "bad";
+  else if (!n.control && !n.members.some((m) => m.route)) state = "alone";
+  const look = { works: "", alone: "resting", paused: "resting" }[state] ?? "bad";
   const isActive = !n.is_removed && !n.is_paused;
   return html`<section class="card">
     <div class="row">
@@ -196,11 +197,12 @@ function Network({ n, app }) {
 
 function Service({ view, app }) {
   const [isStarting, setStarting] = useState(false);
+  const [hasFailed, setFailed] = useState(false);
   const { code } = view.problem;
   const kind = ["not_running", "not_permitted"].includes(code) ? code : "other";
   const start = async () => {
     setStarting(true);
-    await app.run("start_service");
+    setFailed(!await app.run("start_service"));
     setStarting(false);
   };
   const button = () => {
@@ -209,7 +211,8 @@ function Service({ view, app }) {
     return html`<p>${t(`service.about.${kind}`)}</p>
       <button class="main" disabled=${isStarting} onClick=${start}>
         ${t(isStarting ? "service.starting" : kind === "not_running" ? "service.start" : "service.allow")}
-      </button>`;
+      </button>
+      ${hasFailed && html`<p class="quiet text">${t("service.by_hand")}</p>`}`;
   };
   return html`<${Title}>${t(`service.title.${kind}`)}<//>
     <section class="card"><div class="stack">
@@ -463,6 +466,8 @@ function App() {
     const timer = setTimeout(() => setToast(""), 3000);
     return () => clearTimeout(timer);
   }, [toast]);
+  // They were about the page before.
+  useEffect(() => setNotes([]), [page]);
   // Whoever has just joined wants to see the network.
   const isDone = view?.joining.step === "done";
   useEffect(() => {

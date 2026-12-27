@@ -102,11 +102,16 @@ pub fn start(app: &AppHandle, command: Command) {
                 (texts.fill("news.not_joined", &[("reason", &reason)]), Step::Failed { problem })
             }
         };
+        let is_done = matches!(step, Step::Done { .. });
         if !set(&app, number, step) {
             return;
         }
         refresh(&app).await;
         if !window::is_open(&app) {
+            if is_done {
+                // The notification says it already.
+                set(&app, number, Step::None);
+            }
             notify(&app, &news);
             window::end_without_tray(&app);
         }

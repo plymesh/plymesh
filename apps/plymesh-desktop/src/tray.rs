@@ -95,11 +95,17 @@ fn describe(way: Option<&Way>, m: &MemberStatus, texts: &Texts) -> String {
     texts.get(key).into()
 }
 
-pub fn state(n: &NetworkStatus, texts: &Texts) -> String {
+/// It is not paused, but nobody can be reached.
+fn is_alone(n: &NetworkStatus) -> bool {
+    n.control.is_none() && n.members.iter().all(|m| m.route.is_none())
+}
+
+fn state(n: &NetworkStatus, texts: &Texts) -> String {
     let key = match n {
         _ if n.is_removed => "state.removed",
         _ if n.is_paused => "state.paused",
         _ if n.interface_error.is_some() => "state.problem",
+        _ if is_alone(n) => "state.alone",
         _ => "state.works",
     };
     texts.get(key).into()
@@ -143,7 +149,7 @@ impl Model {
         let is_bad = |n: &NetworkStatus| n.is_removed || n.interface_error.is_some();
         let look = match status {
             _ if status.problem.is_some() || status.networks.iter().any(is_bad) => Look::Problem,
-            _ if status.networks.iter().all(|n| n.is_paused) => Look::Resting,
+            _ if status.networks.iter().all(|n| n.is_paused || is_alone(n)) => Look::Resting,
             _ => Look::Normal,
         };
         let mut entries = Vec::new();
@@ -290,6 +296,9 @@ mod tests {
         let paused = model(vec![n]);
         assert_eq!((paused.look, copies(&paused.entries)), (Look::Resting, 0));
         assert_eq!(model(Vec::new()).look, Look::Resting);
+        let mut n = network("home", 1);
+        n.members.iter_mut().for_each(|m| m.route = None);
+        assert_eq!(model(vec![n]).look, Look::Resting);
         let mut n = network("home", 1);
         n.is_removed = true;
         assert_eq!(model(vec![n, network("work", 1)]).look, Look::Problem);
