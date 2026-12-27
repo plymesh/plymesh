@@ -28,7 +28,7 @@ fn unit(service: &Service, program: &str, users: &[String]) -> String {
     fill(service.unit, program, &users)
 }
 
-pub fn install(service: &Service, users: &[String]) -> io::Result<()> {
+pub fn install(service: &Service, users: &Users) -> io::Result<()> {
     check_root()?;
     let name = service.name;
     if !Path::new("/run/systemd/system").exists() {

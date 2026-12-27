@@ -126,23 +126,40 @@ impl Join {
 
 /// Tells a user what has to happen before this computer can join.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Wait {
-    pub text: String,
-    /// Where the user can do something about it.
-    pub url: Option<String>,
+#[non_exhaustive]
+pub enum Wait {
+    /// Somebody has to approve it.
+    Approval,
+    /// The service that decides about it does not answer at the moment.
+    Silence,
+    /// That service has said this. The text can be empty.
+    Service {
+        text: String,
+        /// Where the user can do something about it.
+        url: Option<String>,
+    },
 }
 
 impl Wait {
     pub fn encode(&self) -> Vec<u8> {
-        let url = self.url.as_deref().unwrap_or_default();
-        Writer::new().var(cut(&self.text, MAX_TEXT)).var(cut(url, MAX_TEXT)).finish()
+        let (kind, text, url) = match self {
+            Self::Approval => (0, "", ""),
+            Self::Silence => (1, "", ""),
+            Self::Service { text, url } => (2, &**text, url.as_deref().unwrap_or_default()),
+        };
+        Writer::new().u8(kind).var(cut(text, MAX_TEXT)).var(cut(url, MAX_TEXT)).finish()
     }
 
+    /// One of a later version only has its text.
     pub fn decode(body: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(body);
-        let (words, url) = (text(r.var(MAX_TEXT)?), text(r.var(MAX_TEXT)?));
+        let (kind, words, url) = (r.u8()?, text(r.var(MAX_TEXT)?), text(r.var(MAX_TEXT)?));
         params::check(r.rest())?;
-        Ok(Self { text: words, url: Some(url).filter(|u| !u.is_empty()) })
+        Ok(match kind {
+            0 => Self::Approval,
+            1 => Self::Silence,
+            _ => Self::Service { text: words, url: Some(url).filter(|u| !u.is_empty()) },
+        })
     }
 }
 
@@ -156,7 +173,7 @@ pub enum Rejection {
     Full,
     /// Something went wrong there.
     Failed,
-    /// Somebody has decided this, perhaps with an explanation.
+    /// Somebody has decided this. The explanation can be empty.
     Denied(String),
     /// It is not a member of the network, or there is no such network.
     NotMember,
@@ -371,8 +388,9 @@ mod tests {
         let mut encoded = join.encode();
         params::put(&mut encoded, CREDENTIAL, &[0xff]);
         assert!(Join::decode(&encoded).is_err());
-        for url in [None, Some("https://example.com/".to_owned())] {
-            let wait = Wait { text: "please wait".into(), url };
+        let service = |url| Wait::Service { text: "please wait".into(), url };
+        let page = service(Some("https://example.com/".to_owned()));
+        for wait in [Wait::Approval, Wait::Silence, service(None), page] {
             assert_eq!(check(&wait.encode(), Wait::decode), wait);
         }
         use Rejection::*;

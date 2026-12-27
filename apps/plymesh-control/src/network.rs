@@ -778,7 +778,7 @@ impl Network {
             (None, _) => None,
         };
         if grant.is_none() && position.is_none() && !is_first {
-            return Decision::Deny(Rejection::Denied("somebody has refused this".into()));
+            return Decision::Deny(Rejection::Denied(String::new()));
         }
         if key.is_once {
             key.used_by = Some(id.clone());
@@ -798,8 +798,7 @@ impl Network {
                 return Decision::Deny(Rejection::Failed);
             }
         }
-        let text = "somebody has to approve this computer first".into();
-        Decision::Wait(Wait { text, url: None })
+        Decision::Wait(Wait::Approval)
     }
 
     /// The approval is that of a service, if one was asked.

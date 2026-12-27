@@ -22,7 +22,7 @@ mod system;
 mod system {
     use super::*;
 
-    pub fn install(_: &Service, _: &[String]) -> io::Result<()> {
+    pub fn install(_: &Service, _: &Users) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
@@ -51,6 +51,36 @@ pub type Stopped = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// What the service does until then. The numbers are the users who can control it, if the system
 /// has such.
 pub type Serve = fn(Vec<u32>, Stopped) -> Pin<Box<dyn Future<Output = io::Result<()>>>>;
+
+/// Who can control a service, as well as administrators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Users {
+    /// As before, and for a new service the one who asks for this.
+    Same,
+    /// Only these.
+    Only(Vec<String>),
+    /// This one, too.
+    With(String),
+}
+
+impl From<Vec<String>> for Users {
+    fn from(users: Vec<String>) -> Self {
+        if users.is_empty() { Self::Same } else { Self::Only(users) }
+    }
+}
+
+impl Users {
+    /// `old` are those until now, as far as there are some.
+    fn after(&self, old: Vec<String>, this: impl FnOnce() -> Option<String>) -> Vec<String> {
+        match self {
+            Self::Only(users) => users.clone(),
+            Self::With(user) if old.contains(user) => old,
+            Self::With(user) => old.into_iter().chain([user.clone()]).collect(),
+            Self::Same if old.is_empty() => this().into_iter().collect(),
+            Self::Same => old,
+        }
+    }
+}
 
 /// A program that can be a service.
 pub struct Service {
@@ -84,11 +114,9 @@ impl Service {
         system::directory(self)
     }
 
-    /// Installs this program as a service and starts it, or replaces the one that is there. These
-    /// users can control it, as well as administrators. If there are none, they stay the same,
-    /// and for a new service it is the one who asks for this. Returns where the service keeps its
-    /// files.
-    pub fn install(&self, users: &[String]) -> io::Result<PathBuf> {
+    /// Installs this program as a service and starts it, or replaces the one that is there. Returns
+    /// where the service keeps its files.
+    pub fn install(&self, users: &Users) -> io::Result<PathBuf> {
         let directory = self.directory()?;
         system::install(self, users)?;
         let ready = (self.entry)().map(|dir| dir.join(ENTRY_FILE)).unwrap_or_default();
@@ -187,17 +215,19 @@ mod unix {
         Err(io::Error::new(io::ErrorKind::PermissionDenied, "this has to be run with sudo"))
     }
 
-    /// The IDs of the users. If there are none, of those that are in this file already, or of the
-    /// one who used sudo.
-    pub fn ids(users: &[String], installed: &Path) -> io::Result<Vec<String>> {
-        if users.is_empty() {
-            let old = fs::read_to_string(installed).map(|text| ids_in(&text)).unwrap_or_default();
-            let new = || std::env::var("SUDO_UID").into_iter().collect();
-            return Ok(if old.is_empty() { new() } else { old });
-        }
+    /// The IDs of the users. Those until now are in this file.
+    pub fn ids(users: &Users, installed: &Path) -> io::Result<Vec<String>> {
         // It must not take a name for an option.
-        let id = |u: &String| Ok(call("id", &["-u", "--", u])?.trim().to_owned());
-        users.iter().map(id).collect()
+        let id = |u: &String| -> io::Result<String> {
+            Ok(call("id", &["-u", "--", u])?.trim().to_owned())
+        };
+        let users = match users {
+            Users::Same => Users::Same,
+            Users::Only(all) => Users::Only(all.iter().map(id).collect::<io::Result<_>>()?),
+            Users::With(user) => Users::With(id(user)?),
+        };
+        let old = fs::read_to_string(installed).map(|text| ids_in(&text)).unwrap_or_default();
+        Ok(users.after(old, || std::env::var("SUDO_UID").ok()))
     }
 
     /// Those in a unit or a property list that has started the service until now.
@@ -230,5 +260,22 @@ mod unix {
             assert_eq!(super::ids_in(list), ["501"]);
             assert!(super::ids_in("ExecStart=/x service run\nUser=--user x").is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn users_are_added_or_replaced() {
+        let names = |all: &[&str]| all.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let after = |users: Users, old: &[&str]| users.after(names(old), || Some("me".into()));
+        assert_eq!(after(Users::Same, &[]), ["me"]);
+        assert_eq!(after(Users::Same, &["a"]), ["a"]);
+        assert_eq!(after(Users::Only(names(&["b"])), &["a"]), ["b"]);
+        assert_eq!(after(Users::With("b".into()), &["a"]), ["a", "b"]);
+        assert_eq!(after(Users::With("a".into()), &["a"]), ["a"]);
+        assert_eq!(after(Users::With("b".into()), &[]), ["b"]);
     }
 }

@@ -15,6 +15,7 @@ use plymesh_client_commands::status::RouteStatus;
 use plymesh_client_commands::{Command, Progress, Reply, doctor, is_code};
 use plymesh_local::{Offer, Welcome};
 use plymesh_system::files::create_private;
+use plymesh_system::service::Users;
 use plymesh_system::{logging, stopped};
 use tokio::net::TcpListener;
 use tracing::warn;
@@ -28,6 +29,7 @@ Usage: plymesh-client [--dir <directory>] <command>
   service install [--user <name>]... Run the client with interfaces as a service of the system from
                                      now on. The users can control it, or you if none are given.
                                      To be used again for a new version
+  service install --add <name>       The same, and this user can control it, too
   service uninstall
 
   status                             Show this node, the others and the applications
@@ -115,10 +117,15 @@ fn main() -> ExitCode {
 /// Returns `false` if there is no such command.
 fn system_service(args: &[&str]) -> io::Result<bool> {
     let [command, args @ ..] = args else { return Ok(false) };
-    let (users, []) = take_options("--user", args) else { return Ok(false) };
+    let (users, args) = take_options("--user", args);
+    let added = match args {
+        [] => None,
+        ["--add", user] if users.is_empty() && *command == "install" => Some((*user).to_owned()),
+        _ => return Ok(false),
+    };
     match *command {
         "install" => {
-            let directory = SERVICE.install(&users)?;
+            let directory = SERVICE.install(&added.map_or_else(|| users.into(), Users::With))?;
             println!("the service runs, its files are in {}", directory.display());
         }
         "uninstall" if users.is_empty() => {

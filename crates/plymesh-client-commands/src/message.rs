@@ -5,9 +5,22 @@ use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
+macro_rules! codes {
+    ($(#[$about:meta])* pub enum Code { $($(#[$each:meta])* $name:ident,)* }) => {
+        $(#[$about])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Code { $($(#[$each])* $name,)* }
+
+        impl Code {
+            /// For checking that there is a translation for each.
+            pub const ALL: &[Self] = &[$(Self::$name,)*];
+        }
+    };
+}
+
+codes! {
 /// What a [`Message`] is about. The names in brackets are its arguments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum Code {
     // Reaching the running client
     NotRunning,
@@ -27,6 +40,8 @@ pub enum Code {
     NetworkFull,
     /// Somebody has decided this (`reason`).
     Denied,
+    /// The same without a reason.
+    Refused,
     /// Something is wrong with the program that manages the network.
     ControlFailed,
     NotMember,
@@ -40,6 +55,14 @@ pub enum Code {
     BadName,
     /// Another network has it (`name`).
     NameTaken,
+
+    // Until this computer can join
+    /// Somebody has to approve it.
+    NeedsPerson,
+    /// The user has to do something there.
+    OpenPage,
+    /// That service decides about it.
+    ServiceSilent,
 
     // Networks
     InNoNetwork,
@@ -127,6 +150,7 @@ pub enum Code {
     /// There is only the text, for example of the system.
     #[serde(other)]
     Other,
+}
 }
 
 /// The arguments and the text may come from others, so they can be anything.

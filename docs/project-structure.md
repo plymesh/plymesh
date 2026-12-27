@@ -31,6 +31,7 @@
 | `apps/plymesh-relay` | 自建中继服务端 | 开发中 |
 | `apps/plymesh-control` | 组网程序：持有网络的密钥，决定谁能加入，不转发数据 | 开发中 |
 | `apps/plymesh-client` | 开箱即用的客户端：加入网络和虚拟网卡、一台机器上的应用共用的节点、端口转发和文件传输 | 开发中 |
+| `apps/plymesh-desktop` | 客户端的窗口和托盘，只与正在运行的 `plymesh-client` 通信。编译需要系统的网页组件，因此不在默认成员中 | 开发中 |
 
 ## 依赖规则
 
@@ -42,6 +43,7 @@
 6. `plymesh-system` 除 `plymesh-local` 外不依赖其他 Plymesh 模块。
 7. `plymesh-control` 不能依赖虚拟网卡和 `plymesh-netstack`，它不是网络的成员；`plymesh-client` 只能在测试中依赖它。
 8. `plymesh-client-commands` 只依赖 `plymesh-local` 和 `plymesh-system`，使用它的程序因此不包含网络代码。
+9. `plymesh-desktop` 也不能依赖核心库、`plymesh-network`、`plymesh-netstack` 和虚拟网卡：它不启动自己的节点，出错时不影响网络。
 
 除第 3 条外由 `scripts/check-layers.sh` 在 CI 中检查（需要 `jq`）。第 2 条按已知包名检查，引入新的虚拟网卡库时要同步更新脚本。
 

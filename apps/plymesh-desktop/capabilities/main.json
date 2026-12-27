@@ -1,0 +1,26 @@
+{
+  "identifier": "main",
+  "description": "What the window can do. Nothing of Tauri itself.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-allow-incoming",
+    "allow-cancel-join",
+    "allow-copy",
+    "allow-examine",
+    "allow-join",
+    "allow-leave",
+    "allow-look",
+    "allow-offer-subnet",
+    "allow-open-page",
+    "allow-pause",
+    "allow-quit",
+    "allow-restart",
+    "allow-set-autostart",
+    "allow-set-language",
+    "allow-settings",
+    "allow-start-service",
+    "allow-use-subnet"
+  ]
+}

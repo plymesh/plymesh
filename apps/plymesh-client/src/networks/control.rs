@@ -60,6 +60,24 @@ struct Told {
     routes: Vec<Subnet>,
 }
 
+/// What the user has to know while this computer waits.
+fn progress(wait: &Wait) -> Progress {
+    let about = |code, text: &str| Message::new(code, &[], text);
+    let approval = || about(Code::NeedsPerson, "somebody has to approve this computer first");
+    let (about, url) = match wait {
+        Wait::Silence => {
+            let text = "the service that decides who can join does not answer, trying again";
+            (about(Code::ServiceSilent, text), None)
+        }
+        Wait::Service { text, url: Some(url) } if text.is_empty() => {
+            (about(Code::OpenPage, "open this page to continue"), Some(url.clone()))
+        }
+        Wait::Service { text, url } if !text.is_empty() => (about(Code::Other, text), url.clone()),
+        _ => (approval(), None),
+    };
+    Progress { about, url }
+}
+
 /// Why this computer is not in the network.
 fn explain(reason: Rejection) -> io::Error {
     let (code, text) = match reason {
@@ -69,6 +87,9 @@ fn explain(reason: Rejection) -> io::Error {
         Rejection::Full => (Code::NetworkFull, "the network has no address left"),
         Rejection::NotMember => {
             (Code::NotMember, "this computer is not in the network there, join again")
+        }
+        Rejection::Denied(reason) if reason.is_empty() => {
+            (Code::Refused, "this computer was not let in")
         }
         Rejection::Denied(reason) => {
             let text = format!("this computer was not let in: {reason}");
@@ -358,8 +379,7 @@ async fn ask_to_join(
             msg::WAIT => {
                 let new = Wait::decode(&body).map_err(io::Error::other)?;
                 if waits.as_ref() != Some(&new) {
-                    let Wait { text, url } = new.clone();
-                    let _ = show.send(Progress { text, url });
+                    let _ = show.send(progress(&new));
                     *waits = Some(new);
                 }
             }

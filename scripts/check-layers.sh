@@ -77,5 +77,14 @@ if hits=$(grep -E "$forbidden|^plymesh(-[a-z-]+)? " <<<"$tree" |
   fail=1
 fi
 
+# Rule 9: the interface is not a node.
+tree=$(cargo tree -p plymesh-desktop -e normal,build --all-features --target all --prefix none)
+if hits=$(grep -E "$forbidden|^plymesh(-[a-z-]+)? " <<<"$tree" |
+  grep -vE '^plymesh-(desktop|client-commands|system|local) '); then
+  echo "error: plymesh-desktop must not depend on:" >&2
+  sort -u <<<"$hits" >&2
+  fail=1
+fi
+
 [[ $fail -eq 0 ]] && echo "layer check passed"
 exit "$fail"

@@ -529,12 +529,7 @@ impl Control {
                             return msg::write(send, msg::REJECTED, &reason.encode()).await;
                         }
                         // The user may be busy with what the service has said before.
-                        Err(_) => told.clone().unwrap_or_else(|| Wait {
-                            text: "the service that decides who can join does not answer, trying \
-                                   again"
-                                .into(),
-                            url: None,
-                        }),
+                        Err(_) => told.clone().unwrap_or(Wait::Silence),
                     }
                 }
                 Decision::Deny(reason) => {

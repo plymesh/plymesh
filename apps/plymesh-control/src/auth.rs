@@ -122,12 +122,10 @@ fn read_answer(body: &[u8]) -> Result<Answer, String> {
             }) {
                 return bad("`url` is not an address of a page, or is longer than 1000 bytes");
             }
-            let usual = match url {
-                Some(_) => "open this page to continue",
-                None => "somebody has to agree first",
-            };
-            let text = clean(r.text, MAX_TEXT).unwrap_or_else(|| usual.into());
-            Ok(Answer::Wait(Wait { text, url }))
+            Ok(Answer::Wait(match (clean(r.text, MAX_TEXT), url) {
+                (None, None) => Wait::Approval,
+                (text, url) => Wait::Service { text: text.unwrap_or_default(), url },
+            }))
         }
         (false, Some(true)) => {
             let valid = r.valid_seconds.unwrap_or(DEFAULT_VALID);
@@ -137,7 +135,7 @@ fn read_answer(body: &[u8]) -> Result<Answer, String> {
         }
         (false, Some(false)) => {
             let reason = clean(r.reason, MAX_TEXT);
-            Ok(Answer::Deny(reason.unwrap_or_else(|| "it is not permitted".into())))
+            Ok(Answer::Deny(reason.unwrap_or_default()))
         }
         (false, None) => bad("`allow` is missing"),
     }
@@ -210,15 +208,17 @@ mod tests {
 
         let denied = read(r#"{"allow":false,"reason":"账号已停用"}"#);
         assert_eq!(denied, Ok(Answer::Deny("账号已停用".into())));
-        assert_eq!(read(r#"{"allow":false}"#), Ok(Answer::Deny("it is not permitted".into())));
+        assert_eq!(read(r#"{"allow":false}"#), Ok(Answer::Deny(String::new())));
 
         let wait = |text: &str, url: Option<&str>| {
-            Ok(Answer::Wait(Wait { text: text.into(), url: url.map(Into::into) }))
+            Ok(Answer::Wait(Wait::Service { text: text.into(), url: url.map(Into::into) }))
         };
         let url = "https://a.example/1";
         let full = format!(r#"{{"wait":true,"allow":false,"url":"{url}","text":"log in"}}"#);
         assert_eq!(read(&full), wait("log in", Some(url)));
-        assert_eq!(read(r#"{"wait":true}"#), wait("somebody has to agree first", None));
+        let page = format!(r#"{{"wait":true,"url":"{url}"}}"#);
+        assert_eq!(read(&page), wait("", Some(url)));
+        assert_eq!(read(r#"{"wait":true}"#), Ok(Answer::Wait(Wait::Approval)));
         for bad in [
             "",
             "{}",

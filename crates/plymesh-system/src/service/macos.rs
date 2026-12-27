@@ -66,7 +66,7 @@ fn give(service: &Service, directory: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-pub fn install(service: &Service, users: &[String]) -> io::Result<()> {
+pub fn install(service: &Service, users: &Users) -> io::Result<()> {
     check_root()?;
     let file = plist_file(service);
     let users = ids(users, &file)?;

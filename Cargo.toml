@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "examples/*"]
+# Without the interface, which needs libraries that servers do not have.
+default-members = [
+    "crates/*",
+    "apps/plymesh-client",
+    "apps/plymesh-control",
+    "apps/plymesh-relay",
+    "examples/*",
+]
 # Not in Rust.
 exclude = ["examples/access-login", "examples/access-oidc", "examples/chat"]
 

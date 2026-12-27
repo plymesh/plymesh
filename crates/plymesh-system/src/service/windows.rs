@@ -193,7 +193,7 @@ fn tell_about_path() {
     };
 }
 
-pub fn install(service: &Service, users: &[String]) -> io::Result<()> {
+pub fn install(service: &Service, users: &Users) -> io::Result<()> {
     let access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
     let manager = ServiceManager::local_computer(None::<&OsStr>, access).map_err(error)?;
     let program = std::env::current_exe()?;
@@ -211,15 +211,9 @@ pub fn install(service: &Service, users: &[String]) -> io::Result<()> {
 
     let (home, data) = (home(service)?, directory(service)?);
     let list = home.join(USERS);
-    let users = match (users, &old) {
-        ([], Some(_)) => fs::read_to_string(&list).ok(),
-        _ => None,
-    }
-    .map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
-    .filter(|users| !users.is_empty())
-    .unwrap_or_else(|| {
-        if users.is_empty() { user().into_iter().collect() } else { users.to_vec() }
-    });
+    // Without a service, the list is of one that is not there any more.
+    let before = old.as_ref().and_then(|_| fs::read_to_string(&list).ok()).unwrap_or_default();
+    let users = users.after(before.lines().map(str::to_owned).collect(), user);
     let entry = (service.entry)().ok_or(io::ErrorKind::NotFound)?;
     if entry.exists() {
         // Other users may have had access.

@@ -38,7 +38,7 @@ impl fmt::Display for Way {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerStatus {
     pub name: String,
     pub node: String,
@@ -46,7 +46,7 @@ pub struct PeerStatus {
     pub route: Option<Way>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayStatus {
     /// Without the ID.
     pub address: String,
@@ -54,7 +54,7 @@ pub struct RelayStatus {
     pub error: Option<Message>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkStatus {
     pub name: String,
     pub id: String,
@@ -86,7 +86,7 @@ pub struct NetworkStatus {
 }
 
 /// A local network behind a member.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteStatus {
     pub subnet: String,
     /// The name of the member.
@@ -103,7 +103,7 @@ pub struct RouteStatus {
     pub error: Option<Message>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemberStatus {
     pub name: String,
     pub node: String,
@@ -115,7 +115,7 @@ pub struct MemberStatus {
     pub is_on_demand: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppStatus {
     pub app: String,
     pub is_running: bool,

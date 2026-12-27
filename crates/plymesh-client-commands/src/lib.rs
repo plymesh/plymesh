@@ -119,15 +119,15 @@ impl Request {
 /// What the user has to do or wait for before the answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {
-    /// From whoever manages the network, so it can be anything.
-    pub text: String,
+    /// Without a code, it is from whoever manages the network, and can be anything.
+    pub about: Message,
     /// Where the user can do something about it. This can be anything, too.
     pub url: Option<String>,
 }
 
 impl std::fmt::Display for Progress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.text)?;
+        self.about.fmt(f)?;
         self.url.iter().try_for_each(|url| write!(f, ": {url}"))
     }
 }

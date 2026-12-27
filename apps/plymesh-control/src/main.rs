@@ -94,7 +94,7 @@ fn system_service(args: &[&str]) -> io::Result<bool> {
     match *command {
         _ if !args.is_empty() => return Ok(false),
         "install" => {
-            let directory = SERVICE.install(&users)?;
+            let directory = SERVICE.install(&users.into())?;
             println!("the service runs, its files are in {}", directory.display());
         }
         "uninstall" if users.is_empty() => {
