@@ -17,6 +17,7 @@ if-addrs = "0.16"
 libc = "0.2"
 plymesh = { path = "crates/plymesh", version = "0.0.0" }
 plymesh-callback = { path = "crates/plymesh-callback", version = "0.0.0" }
+plymesh-client-commands = { path = "crates/plymesh-client-commands", version = "0.0.0" }
 plymesh-local = { path = "crates/plymesh-local", version = "0.0.0" }
 plymesh-netstack = { path = "crates/plymesh-netstack", version = "0.0.0" }
 plymesh-network = { path = "crates/plymesh-network", version = "0.0.0" }

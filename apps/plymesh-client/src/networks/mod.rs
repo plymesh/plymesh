@@ -19,16 +19,19 @@ use plymesh::proto::issuer::Invalid;
 use plymesh::{
     Access, Endpoint, NodeAddr, NodeId, RecvStream, RelayAddr, RelayState, Route, SendStream,
 };
+use plymesh_client_commands::message::wrong;
+use plymesh_client_commands::status::RelayStatus;
+use plymesh_client_commands::{Code, Message};
 use plymesh_network::messages as msg;
 use plymesh_network::{Entry, Member, NetworkId, Roster, Subnet, is_name, range};
-use plymesh_system::files::{error, wrong};
+use plymesh_system::files::error;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, info, warn};
 
+pub use self::control::Ask;
 use self::control::Contact;
 use self::network::Network;
-use crate::admin::RelayStatus;
 use crate::config::ConfiguredRelay;
 use crate::lock;
 use crate::peers::{Door, Incoming, Link, Peers, Wanted};
@@ -47,6 +50,8 @@ const CHECK_ADDRESSES: Duration = Duration::from_secs(3);
 /// How often to ask a node again that has said that it does not belong to a network. It may
 /// have just joined.
 const MAX_REFUSALS: u8 = 3;
+/// For telling others about a pause, before this node leaves the relays.
+const GOODBYE: Duration = Duration::from_secs(1);
 
 /// What the node at the other end of a connection has shown for a network.
 #[derive(Default, Clone)]
@@ -79,8 +84,10 @@ pub struct Overview {
     pub id: NetworkId,
     pub range: Subnet,
     /// How this node reaches the program that manages the network, or why it does not.
-    pub control: Result<(Route, Duration), String>,
+    pub control: Result<(Route, Duration), Message>,
     pub is_removed: bool,
+    pub is_paused: bool,
+    pub denies_incoming: bool,
     /// When the certificate of this node ends.
     pub not_after: u64,
     pub members: Vec<Entry>,
@@ -139,9 +146,10 @@ fn plans(all: &[Network]) -> Vec<Plan> {
         let (names, offered) = (names.collect(), n.passed_on());
         // Somebody may have ended this since the user has decided it.
         let used = n.used().filter(|(s, node)| n.subnets_of(node).contains(s)).collect();
-        Some(Plan { id: n.id, name, range, own, others, names, used, offered })
+        let denies_incoming = n.denies_incoming();
+        Some(Plan { id: n.id, name, range, own, others, names, used, offered, denies_incoming })
     };
-    all.iter().filter(|n| !n.is_removed()).filter_map(plan).collect()
+    all.iter().filter(|n| n.is_active()).filter_map(plan).collect()
 }
 
 impl Networks {
@@ -175,6 +183,12 @@ impl Networks {
             Err(e) => return Err(e),
         }
         all.sort_by(|a, b| a.name().cmp(b.name()));
+        for name in switch.configured() {
+            if !all.iter().any(|n| n.name() == name) {
+                // It may only be a wrong name, and then something is not protected.
+                warn!(network = name, "there are settings for a network that does not exist");
+            }
+        }
         // The endpoint has started with these.
         let in_use = configured.iter().map(|c| {
             let (addr, access) = (c.addr.clone(), c.access.clone());
@@ -207,13 +221,18 @@ impl Networks {
     pub fn refresh(&self) {
         // One after the other.
         let mut applied = lock(&self.applied);
-        let (wanted, relays, plans, is_open) = {
+        let (wanted, relays, plans, is_open, resting) = {
             let all = lock(&self.all);
-            let is_open = all.iter().any(|n| !n.is_removed());
-            (self.wanted(&all), self.relays(&all), plans(&all), is_open)
+            let is_open = all.iter().any(Network::is_active);
+            let resting = all.iter().filter(|n| n.is_paused() && !n.is_removed());
+            let resting = resting.flat_map(|n| n.roster.members.iter().map(|m| m.node));
+            let resting: HashSet<_> = resting.collect();
+            (self.wanted(&all), self.relays(&all), plans(&all), is_open, resting)
         };
         self.peers.open(Door::Members, is_open);
-        for node in self.peers.set_members(wanted) {
+        // Others of a network that is paused keep their permissions.
+        let gone = self.peers.set_members(wanted).into_iter().filter(|n| !resting.contains(n));
+        for node in gone {
             if let Err(error) = self.state.forget(&node) {
                 warn!(%node, %error, "cannot save that the node has no permissions any more");
             }
@@ -291,7 +310,7 @@ impl Networks {
         for c in &self.configured {
             put(c.addr.clone(), &c.access, None);
         }
-        for network in all.iter().filter(|n| !n.is_removed()) {
+        for network in all.iter().filter(|n| n.is_active() || n.is_leaving) {
             for (addr, access) in network.accesses() {
                 let has_permit = matches!(access, Access::Permit(_));
                 let revocations = network.revocation_list().filter(|_| has_permit);
@@ -345,8 +364,10 @@ impl Networks {
             address: addr.hosts.join(","),
             error: match state {
                 RelayState::Connected => None,
-                RelayState::Refused(reason) => Some(reason.to_string()),
-                _ => Some("it does not answer".into()),
+                RelayState::Refused(reason) => {
+                    Some(Message::new(Code::Other, &[], reason.to_string()))
+                }
+                _ => Some(Message::new(Code::NoAnswer, &[], "it does not answer")),
             },
         };
         self.endpoint.relays().into_iter().map(show).collect()
@@ -358,7 +379,7 @@ impl Networks {
     }
 
     pub fn has_relays(&self) -> bool {
-        lock(&self.all).iter().any(|n| n.relays().next().is_some())
+        lock(&self.all).iter().any(|n| n.is_active() && n.relays().next().is_some())
     }
 
     fn routes(&self, n: &Network) -> Vec<SubnetRoute> {
@@ -379,8 +400,10 @@ impl Networks {
             is_approved: n.subnets_of(&node).contains(&subnet),
             is_used: used.contains(&(subnet, node)),
             state: match used.contains(&(subnet, node)) {
+                _ if !n.is_active() => None,
                 true if !self.switch.has_interfaces => {
-                    Some(RouteState::Fails("this computer has no virtual interface".into()))
+                    let text = "this computer has no virtual interface";
+                    Some(RouteState::Fails(Message::new(Code::NeedsInterface, &[], text)))
                 }
                 true => self.switch.route(&n.id, &subnet),
                 false => None,
@@ -396,10 +419,13 @@ impl Networks {
             range: n.roster.range,
             control: self.contact(&n.id),
             is_removed: n.is_removed(),
+            is_paused: n.is_paused(),
+            denies_incoming: n.denies_incoming(),
             not_after: n.member.not_after,
             members: n.roster.members.clone(),
-            interface: self.switch.state(&n.id),
-            open: self.switch.open(&n.id),
+            // The interface may still be about to go.
+            interface: self.switch.state(&n.id).filter(|_| n.is_active()),
+            open: self.switch.open(&n.id).filter(|_| n.is_active()),
             routes: self.routes(n),
         };
         lock(&self.all).iter().map(show).collect()
@@ -475,7 +501,7 @@ impl Networks {
             let has_shown = seen.is_some_and(|s| s.member.is_some());
             let refusals = seen.map_or(0, |s| s.refusals);
             let is_silent = refusals >= if has_shown { MAX_REFUSALS } else { 1 };
-            !n.is_removed() && !is_silent && (has_shown || n.roster.get(&peer).is_some())
+            n.is_active() && !is_silent && (has_shown || n.roster.get(&peer).is_some())
         };
         all.iter().filter(is_common).map(|n| n.id).collect()
     }
@@ -551,7 +577,7 @@ impl Networks {
             if is_ok { Ok(None) } else { Err(plymesh_local::Code::Denied) }
         };
         let id = header.name.parse().ok();
-        let is_in = |n: &Network| Some(n.id) == id && !n.is_removed();
+        let is_in = |n: &Network| Some(n.id) == id && n.is_active();
         let id = id.filter(|_| lock(&self.all).iter().any(is_in));
         let result = match (write_answer(&mut send, answer(id.is_some())).await, id) {
             (Ok(()), Some(id)) => match self.listen(&link, id, &mut recv).await {
@@ -635,10 +661,16 @@ impl Networks {
             (Some(name), _) => all
                 .iter_mut()
                 .find(|n| n.name() == name || n.id.to_string() == name)
-                .ok_or_else(|| wrong(format!("there is no network {name:?}"))),
-            (None, 0) => Err(wrong("this computer is in no network")),
+                .ok_or_else(|| {
+                    let text = format!("there is no network {name:?}");
+                    wrong(Code::UnknownNetwork, &[("network", name)], text)
+                }),
+            (None, 0) => Err(wrong(Code::InNoNetwork, &[], "this computer is in no network")),
             (None, 1) => Ok(&mut all[0]),
-            (None, _) => Err(wrong("this computer is in several networks, say which one")),
+            (None, _) => {
+                let text = "this computer is in several networks, say which one";
+                Err(wrong(Code::SeveralNetworks, &[], text))
+            }
         }
     }
 
@@ -652,12 +684,14 @@ impl Networks {
     fn check_name(&self, name: Option<&str>) -> io::Result<()> {
         let Some(name) = name else { return Ok(()) };
         if !is_name(name) {
-            return Err(wrong(format!(
+            let text = format!(
                 "{name:?} is not a name, it can have up to 63 lowercase letters, digits and \"-\""
-            )));
+            );
+            return Err(wrong(Code::BadName, &[("name", name)], text));
         }
         if lock(&self.all).iter().any(|n| n.name() == name) {
-            return Err(wrong(format!("there is a network with the name {name:?} already")));
+            let text = format!("there is a network with the name {name:?} already");
+            return Err(wrong(Code::NameTaken, &[("name", name)], text));
         }
         Ok(())
     }
@@ -671,7 +705,7 @@ impl Networks {
         names.find(is_free).expect("there are many")
     }
 
-    /// Something about subnets.
+    /// Something that only this computer decides.
     fn change<T>(
         &self,
         name: Option<&str>,
@@ -682,6 +716,27 @@ impl Networks {
         result
     }
 
+    pub async fn pause(&self, name: Option<&str>, is_paused: bool) -> io::Result<()> {
+        let id = self.change(name, |n| {
+            n.pause(is_paused)?;
+            n.is_leaving = is_paused;
+            Ok(n.id)
+        })?;
+        if is_paused {
+            // Otherwise the others would only notice it after a while.
+            sleep(GOODBYE).await;
+            if let Ok(n) = find(&mut lock(&self.all), id) {
+                n.is_leaving = false;
+            }
+            self.refresh();
+        }
+        Ok(())
+    }
+
+    pub fn deny_incoming(&self, name: Option<&str>, is_denied: bool) -> io::Result<()> {
+        self.change(name, |n| n.deny_incoming(is_denied))
+    }
+
     /// Lets others use a network that this computer is in. If somebody still has to agree to
     /// this, returns the names of the network and of this computer that others know.
     pub fn offer(
@@ -690,7 +745,7 @@ impl Networks {
         name: Option<&str>,
         is_offered: bool,
     ) -> io::Result<Option<(String, String)>> {
-        let subnet = range::parse_subnet(subnet).map_err(wrong)?;
+        let subnet = parse_subnet(subnet)?;
         self.change(name, |n| {
             n.offer(subnet, is_offered)?;
             let own = n.roster.get(&n.own()).filter(|e| is_offered && !e.subnets.contains(&subnet));
@@ -705,10 +760,11 @@ impl Networks {
         through: Option<&str>,
         is_used: bool,
     ) -> io::Result<()> {
-        let subnet = range::parse_subnet(subnet).map_err(wrong)?;
+        let subnet = parse_subnet(subnet)?;
         if is_used && !self.switch.has_interfaces {
             let text = "this needs a virtual interface, see \"plymesh-client service install\"";
-            return Err(io::Error::new(io::ErrorKind::Unsupported, text));
+            let message = Message::new(Code::NeedsInterface, &[], text);
+            return Err(message.error(io::ErrorKind::Unsupported));
         }
         self.change(name, |n| {
             let node = through.map(|t| find_member(n, t)).transpose()?;
@@ -718,8 +774,15 @@ impl Networks {
 }
 
 fn find(all: &mut [Network], id: NetworkId) -> io::Result<&mut Network> {
-    let found = all.iter_mut().find(|n| n.id == id);
-    found.ok_or_else(|| wrong("this node has left the network"))
+    all.iter_mut().find(|n| n.id == id).ok_or_else(gone)
+}
+
+fn gone() -> io::Error {
+    wrong(Code::HasLeft, &[], "this node has left the network")
+}
+
+fn parse_subnet(text: &str) -> io::Result<Subnet> {
+    range::parse_subnet(text).map_err(|e| wrong(Code::BadSubnet, &[], e))
 }
 
 /// A member by its ID or name, with or without that of the network.
@@ -727,8 +790,11 @@ fn find_member(network: &Network, text: &str) -> io::Result<NodeId> {
     let full = |name: &str| format!("{name}.{}", network.name());
     let mut all = network.roster.members.iter();
     let found = all.find(|e| e.name == text || full(&e.name) == text || e.node.to_string() == text);
-    let name = network.name();
-    found.map(|e| e.node).ok_or_else(|| wrong(format!("{name} has no member {text:?}")))
+    found.map(|e| e.node).ok_or_else(|| {
+        let name = network.name();
+        let args = [("network", name), ("member", text)];
+        wrong(Code::UnknownMember, &args, format!("{name} has no member {text:?}"))
+    })
 }
 
 /// Whether the certificate that was shown is on the list of removed members.

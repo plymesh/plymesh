@@ -1,231 +1,27 @@
-//! What the commands of the client tell the running one. This is not for applications, and may
-//! change with every version.
+//! What the running client does for its commands and the interface.
 
 use std::io;
 use std::time::Duration;
 
 use plymesh::{NodeAddr, NodeId, Route};
+use plymesh_client_commands::status::{
+    AppStatus, MemberStatus, NetworkStatus, PeerStatus, RouteStatus, Way, WayKind,
+};
+use plymesh_client_commands::{Code, Command, Message, Progress, Reply};
 use plymesh_network::Entry;
 use plymesh_system::files::wrong;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::networks::{Overview, SubnetRoute, now};
+use crate::networks::{Ask, Overview, SubnetRoute, now};
 use crate::sessions::Sessions;
 use crate::tunnel::RouteState;
 use crate::{names, tunnel};
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
-pub enum Command {
-    Status,
-    Address,
-    AddPeer {
-        name: String,
-        address: String,
-    },
-    RemovePeer {
-        name: String,
-    },
-    Approve {
-        app: String,
-    },
-    RemoveApp {
-        app: String,
-    },
-    Allow {
-        app: String,
-        peer: String,
-        is_allowed: bool,
-    },
-    /// Tells the ID of a node.
-    Find {
-        node: String,
-    },
-    Networks,
-    /// For [`crate::doctor`].
-    Doctor,
-    /// `computer` is the name of this one in the network, and `name` is what the network is
-    /// called here, if not as everywhere else.
-    Join {
-        code: String,
-        computer: Option<String>,
-        #[serde(default)]
-        name: Option<String>,
-        /// For a service that decides who can join.
-        #[serde(default)]
-        credential: Option<String>,
-    },
-    LeaveNetwork {
-        network: Option<String>,
-    },
-    /// Lets others use a local network of this computer. This and the following are undone with
-    /// `stop`.
-    OfferSubnet {
-        subnet: String,
-        network: Option<String>,
-        stop: bool,
-    },
-    UseSubnet {
-        subnet: String,
-        network: Option<String>,
-        /// If several members have it.
-        through: Option<String>,
-        stop: bool,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Request {
-    /// Always `admin`.
-    #[serde(rename = "do")]
-    action: String,
-    pub own: String,
-    #[serde(flatten)]
-    pub command: Command,
-}
-
-impl Request {
-    pub fn new(own: String, command: Command) -> Self {
-        Self { action: "admin".into(), own, command }
-    }
-
-    pub fn parse(line: &[u8]) -> Option<Self> {
-        let value: Value = serde_json::from_slice(line).ok()?;
-        (value["do"] == "admin").then(|| serde_json::from_value(value).ok())?
-    }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct Reply {
-    pub error: Option<String>,
-    /// This is not the answer yet, but what the user has to do or wait for.
-    #[serde(default)]
-    pub progress: Option<String>,
-    /// The address of this node.
-    pub address: Option<String>,
-    pub peers: Vec<PeerStatus>,
-    pub apps: Vec<AppStatus>,
-    pub networks: Vec<NetworkStatus>,
-    #[serde(default)]
-    pub relays: Vec<RelayStatus>,
-    /// The configuration has settings for these networks, but this computer is not in them.
-    #[serde(default)]
-    pub unknown: Vec<String>,
-    /// What the user has asked for.
-    pub text: Option<String>,
-    /// What the user should know, too.
-    pub notes: Vec<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PeerStatus {
-    pub name: String,
-    pub node: String,
-    /// How the data gets there, or nothing if there is no connection.
-    pub route: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RelayStatus {
-    /// Without the ID.
-    pub address: String,
-    /// Why it cannot be used.
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct NetworkStatus {
-    pub name: String,
-    pub id: String,
-    /// The addresses of the members are from there.
-    pub range: String,
-    /// The way to the program that manages the network, and why there is none.
-    pub control: Option<String>,
-    pub control_error: Option<String>,
-    /// This computer has been removed from it.
-    pub is_removed: bool,
-    /// When this computer needs a new certificate, in days.
-    pub days_left: u64,
-    /// The name of its virtual interface.
-    pub interface: Option<String>,
-    /// Why there is none, although there should be.
-    pub interface_error: Option<String>,
-    /// With an interface, the names of members end with this for all programs.
-    #[serde(default)]
-    pub zone: Option<String>,
-    /// Why they do not.
-    #[serde(default)]
-    pub names_error: Option<String>,
-    /// Ports that others can connect to through the interface, if these are not all.
-    #[serde(default)]
-    pub open: Option<Vec<String>>,
-    pub members: Vec<MemberStatus>,
-    #[serde(default)]
-    pub routes: Vec<RouteStatus>,
-}
-
-/// A local network behind a member.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RouteStatus {
-    pub subnet: String,
-    /// The name of the member.
-    pub member: String,
-    /// It is this computer.
-    pub is_own: bool,
-    /// Others can use it.
-    pub is_approved: bool,
-    /// This computer wants to use it.
-    pub is_used: bool,
-    /// This computer is in this network itself at the moment.
-    pub is_here: bool,
-    /// Why it cannot be used.
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct MemberStatus {
-    pub name: String,
-    pub node: String,
-    pub addresses: Vec<String>,
-    /// It is this computer.
-    pub is_own: bool,
-    pub route: Option<String>,
-    /// There is only a connection when something needs it.
-    #[serde(default)]
-    pub is_on_demand: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct AppStatus {
-    pub app: String,
-    pub is_running: bool,
-    /// It waits until the user approves it.
-    pub is_waiting: bool,
-    /// The names of the nodes that can reach it.
-    pub nodes: Vec<String>,
-}
-
-impl Reply {
-    pub fn error(text: impl Into<String>) -> Self {
-        Self { error: Some(text.into()), ..Self::default() }
-    }
-
-    pub fn progress(text: String) -> Self {
-        Self { progress: Some(text), ..Self::default() }
-    }
-
-    fn text(text: impl Into<String>) -> Self {
-        Self { text: Some(text.into()), ..Self::default() }
-    }
-}
 
 /// `show` gets what the user has to know before the answer.
 pub async fn run(
     sessions: &Sessions,
     command: Command,
-    show: &mpsc::UnboundedSender<String>,
+    show: &mpsc::UnboundedSender<Progress>,
 ) -> Reply {
     let result = match command {
         // Without its relays, the address would be of little use.
@@ -233,8 +29,9 @@ pub async fn run(
             sessions.peers.online().await;
             execute(sessions, command)
         }
-        Command::Join { code, computer, name, credential } => {
-            let joined = sessions.networks.join(&code, computer, name, credential, show).await;
+        Command::Join { code, computer, name, credential, deny_incoming } => {
+            let ask = Ask { computer, name, credential, deny_incoming };
+            let joined = sessions.networks.join(&code, ask, show).await;
             joined.map(|(network, own)| Reply::text(format!("{own}.{network}")))
         }
         Command::LeaveNetwork { network } => {
@@ -242,13 +39,18 @@ pub async fn run(
             left.map(|(name, is_told)| {
                 let note = "the program that manages the network could not be reached. It still \
                             lists this computer until somebody removes it there";
-                let notes = if is_told { Vec::new() } else { vec![note.to_owned()] };
+                let note = (!is_told).then(|| Message::new(Code::StillListed, &[], note));
+                let notes = note.into_iter().collect();
                 Reply { notes, ..Reply::text(name) }
             })
         }
+        Command::Pause { network, stop } => {
+            let paused = sessions.networks.pause(network.as_deref(), !stop).await;
+            paused.map(|()| Reply::new())
+        }
         command => execute(sessions, command),
     };
-    result.unwrap_or_else(|e| Reply::error(e.to_string()))
+    result.unwrap_or_else(|e| Reply::error(Message::of(&e)))
 }
 
 fn find(sessions: &Sessions, peer: &str) -> io::Result<NodeId> {
@@ -261,7 +63,7 @@ fn execute(sessions: &Sessions, command: Command) -> io::Result<Reply> {
         Command::Status => return Ok(status(sessions)),
         Command::Address => {
             let address = Some(peers.address().to_string());
-            return Ok(Reply { address, ..Reply::default() });
+            return Ok(Reply { address, ..Reply::new() });
         }
         Command::AddPeer { name, address } => {
             let address: NodeAddr = address.parse().map_err(|e| wrong(format!("{e}")))?;
@@ -298,49 +100,54 @@ fn execute(sessions: &Sessions, command: Command) -> io::Result<Reply> {
         Command::Find { node } => return Ok(Reply::text(find(sessions, &node)?.to_string())),
         Command::Networks => {
             let networks = networks.overview().into_iter().map(|n| show(sessions, n)).collect();
-            return Ok(Reply { networks, ..Reply::default() });
+            return Ok(Reply { networks, ..Reply::new() });
         }
         Command::Doctor => {
             let all: Vec<_> = networks.overview().into_iter().map(|n| show(sessions, n)).collect();
             let relays = networks.relay_states();
             let unknown = networks.configured().into_iter();
             let unknown = unknown.filter(|name| !all.iter().any(|n| n.name == *name)).collect();
-            return Ok(Reply { networks: all, relays, unknown, ..Reply::default() });
+            return Ok(Reply { networks: all, relays, unknown, ..Reply::new() });
         }
         Command::OfferSubnet { subnet, network, stop } => {
             let waiting = networks.offer(&subnet, network.as_deref(), !stop)?;
             let note = |(network, own): (String, String)| {
-                format!(
+                let text = format!(
                     "others can use it after \"plymesh-control route approve {network} {own} \
                      {subnet}\", as long as {subnet} can be reached from here"
-                )
+                );
+                let args = [("network", &*network), ("member", &*own), ("subnet", &*subnet)];
+                Message::new(Code::NeedsApproval, &args, text)
             };
             let notes = waiting.map(note).into_iter().collect();
-            return Ok(Reply { notes, ..Reply::default() });
+            return Ok(Reply { notes, ..Reply::new() });
         }
         Command::UseSubnet { subnet, network, through, stop } => {
             networks.use_subnet(&subnet, network.as_deref(), through.as_deref(), !stop)?;
         }
-        Command::Join { .. } | Command::LeaveNetwork { .. } => {
+        Command::AllowIncoming { network, is_allowed } => {
+            networks.deny_incoming(network.as_deref(), !is_allowed)?;
+        }
+        Command::Join { .. } | Command::LeaveNetwork { .. } | Command::Pause { .. } => {
             unreachable!("they take a while")
         }
     }
-    Ok(Reply::default())
+    Ok(Reply::new())
 }
 
-fn route(sessions: &Sessions, node: &NodeId) -> Option<String> {
+fn route(sessions: &Sessions, node: &NodeId) -> Option<Way> {
     let link = sessions.peers.link(node)?;
     Some(describe(link.connection.route(), link.connection.stats().round_trip_time))
 }
 
-fn describe(route: Route, rtt: Duration) -> String {
-    let through = match route {
-        Route::Direct(addr) => format!("direct, {addr}"),
-        Route::DirectTcp(addr) => format!("direct over TCP, {addr}"),
-        Route::Relay(relay) => format!("through relay {}", short(&relay)),
-        other => format!("{other:?}"),
+fn describe(route: Route, rtt: Duration) -> Way {
+    let (kind, through) = match route {
+        Route::Direct(addr) => (WayKind::Direct, addr.to_string()),
+        Route::DirectTcp(addr) => (WayKind::DirectTcp, addr.to_string()),
+        Route::Relay(relay) => (WayKind::Relay, short(&relay)),
+        other => (WayKind::Other, format!("{other:?}")),
     };
-    format!("{through}, {} ms", rtt.as_millis())
+    Way { kind, through, ms: rtt.as_millis().try_into().unwrap_or(u64::MAX) }
 }
 
 fn show(sessions: &Sessions, n: Overview) -> NetworkStatus {
@@ -378,12 +185,14 @@ fn show(sessions: &Sessions, n: Overview) -> NetworkStatus {
         Some(tunnel::State::Works { name, names_error }) => {
             interface = Some(name);
             zone = names_error.is_none().then(|| names::zone(&n.name));
-            names = names_error;
+            names = names_error.map(|e| Message::new(Code::Other, &[], e));
         }
         Some(tunnel::State::Fails(error)) => interface_error = Some(error),
         None => {}
     }
     let (control, control_error) = match n.control {
+        // Nobody has tried.
+        _ if n.is_paused => (None, None),
         Ok((route, rtt)) => (Some(describe(route, rtt)), None),
         Err(error) => (None, Some(error)),
     };
@@ -400,6 +209,8 @@ fn show(sessions: &Sessions, n: Overview) -> NetworkStatus {
         range: n.range.to_string(),
         routes,
         is_removed: n.is_removed,
+        is_paused: n.is_paused,
+        denies_incoming: n.denies_incoming,
         days_left: n.not_after.saturating_sub(now()) / (24 * 3600),
         members,
     }
@@ -433,7 +244,7 @@ fn status(sessions: &Sessions) -> Reply {
         AppStatus { app, is_running: false, is_waiting: true, nodes }
     }));
     let address = Some(peers.address().to_string());
-    Reply { address, peers: all, apps, ..Reply::default() }
+    Reply { address, peers: all, apps, ..Reply::new() }
 }
 
 /// Enough of an ID to recognise it.

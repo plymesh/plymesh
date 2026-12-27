@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, warn};
 
-use crate::own::{Audience, Own, shown, stopped};
+use plymesh_client_commands::own::{Audience, Own, shown, stopped};
 
 const APP: &str = "plymesh/forward";
 /// For reaching the service.

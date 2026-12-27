@@ -7,7 +7,7 @@ use plymesh_system::files::{create_private, new_secret};
 
 use crate::client::{Client, Local};
 use crate::config::{Config, POLICY_FILE};
-use crate::own::Own;
+use plymesh_client_commands::own::Own;
 
 /// Is deleted at the end.
 struct Directory(PathBuf);

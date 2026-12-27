@@ -9,12 +9,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use plymesh_client::admin::{Command, NetworkStatus, Reply, RouteStatus};
 use plymesh_client::client::{Client, Local};
 use plymesh_client::config::Config;
 use plymesh_client::forward::{self, Service};
 use plymesh_client::interface::Interfaces;
-use plymesh_client::own::Own;
+use plymesh_client_commands::own::Own;
+use plymesh_client_commands::status::{NetworkStatus, RouteStatus};
+use plymesh_client_commands::{Command, Reply};
 use plymesh_control::commands as control;
 use plymesh_control::control::{PROGRAM, Running};
 use plymesh_control::network::KeyKind;
@@ -112,7 +113,8 @@ impl Computer {
 
     pub async fn join(&self, code: &str, computer: &str) -> Result<String, String> {
         let (code, computer) = (code.into(), Some(computer.into()));
-        let command = Command::Join { code, computer, name: None, credential: None };
+        let command =
+            Command::Join { code, computer, name: None, credential: None, deny_incoming: false };
         self.ask(command).await.map(|r| r.text.unwrap())
     }
 

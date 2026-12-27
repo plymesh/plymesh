@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use plymesh_client::admin::{Command, Reply};
 use plymesh_client::client::{Client, Local};
 use plymesh_client::config::Config;
 use plymesh_client::files::{self, Received};
 use plymesh_client::forward;
-use plymesh_client::own::Own;
+use plymesh_client_commands::own::Own;
+use plymesh_client_commands::{Command, Reply};
 use plymesh_local::{
     App, Code, Entry, Event, Hello, Kind, Refused, Stream, read_datagram, write_datagram,
 };

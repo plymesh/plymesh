@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use plymesh::{MAX_DATAGRAM, NodeId, RecvStream, SendStream, StreamError};
+use plymesh_client_commands::{Code as About, Command, Message, PROGRAM, Reply, Request};
 use plymesh_local::format::{self, is_app, is_name};
 use plymesh_local::{
     Action, Answer, Code, Event, Hello, Kind, Refused, Stream, Welcome, read_datagram, read_line,
@@ -29,7 +30,7 @@ use crate::codes::{Codes, OpenCode, Visit};
 use crate::networks::Networks;
 use crate::peers::{Channel, InUse, Incoming, Link, Peers, send_datagram};
 use crate::state::State;
-use crate::{PROGRAM, admin, lock, wire};
+use crate::{admin, lock, wire};
 
 /// Applications with this prefix are commands of the client.
 pub const OWN_PREFIX: &str = "plymesh/";
@@ -247,21 +248,22 @@ impl Sessions {
             let Some(next) = self.first_line(&mut reader).await else { return };
             line = next;
         }
-        if let Some(request) = admin::Request::parse(&line) {
+        if let Some(request) = Request::parse(&line) {
             if !is_same(&request.own, &self.own) {
-                let reply = admin::Reply::error("this is not permitted");
+                let reply =
+                    Reply::error(Message::new(About::NotPermitted, &[], "this is not permitted"));
                 let _ = write_line(&mut writer, &reply).await;
                 return;
             }
             // It may take very long, until somebody ends the command.
-            let can_wait = matches!(request.command, admin::Command::Join { .. });
+            let can_wait = matches!(request.command, Command::Join { .. });
             let (progress, mut news) = mpsc::unbounded_channel();
             let mut work = pin!(admin::run(&self, request.command, &progress));
             let reply = loop {
                 tokio::select! {
                     biased;
                     Some(text) = news.recv() => {
-                        let reply = admin::Reply::progress(text);
+                        let reply = Reply::progress(text);
                         if write_line(&mut writer, &reply).await.is_err() && can_wait {
                             return;
                         }

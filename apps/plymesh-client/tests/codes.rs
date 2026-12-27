@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use plymesh::Endpoint;
 use plymesh::proto::code::{Code, Secret};
-use plymesh_client::admin::Command;
-use plymesh_client::own::Audience;
 use plymesh_client::{files, forward};
+use plymesh_client_commands::Command;
+use plymesh_client_commands::own::Audience;
 use plymesh_local::Offer;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::JoinHandle;

@@ -3,17 +3,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::{env, io};
 
-use plymesh_client::admin::{Command, Reply, RouteStatus};
 use plymesh_client::client::{Client, Local};
-use plymesh_client::codes::is_code;
 use plymesh_client::config::{CONFIG_FILE, Config};
-use plymesh_client::doctor;
 use plymesh_client::files::{self, format_size};
 use plymesh_client::forward::{self, Service};
 use plymesh_client::interface::Interfaces;
-use plymesh_client::own::{Audience, Own};
 use plymesh_client::service::{self, SERVICE};
 use plymesh_client::temporary::Temporary;
+use plymesh_client_commands::own::{Audience, Own};
+use plymesh_client_commands::status::RouteStatus;
+use plymesh_client_commands::{Command, Progress, Reply, doctor, is_code};
 use plymesh_local::{Offer, Welcome};
 use plymesh_system::files::create_private;
 use plymesh_system::{logging, stopped};
@@ -39,6 +38,7 @@ Usage: plymesh-client [--dir <directory>] <command>
   peer remove <name>
 
   network join <code> [--computer <name>] [--name <network>] [--credential <text>]
+                      [--deny-incoming]
                                      Join a network with a code from `plymesh-control key create`.
                                      It can have another name on this computer. Some networks ask
                                      for a credential. If it is `-`, it is read from the input
@@ -49,6 +49,10 @@ Usage: plymesh-client [--dir <directory>] <command>
                                      example 192.168.1.0/24, or not any more
   network route use <ip>/<bits> [<network>] [--through <member>] [--stop]
                                      Reach the computers there from this one
+  network pause [<network>]          Take no part for now, but stay a member
+  network resume [<network>]
+  network incoming <allow|deny> [<network>]
+                                     Whether other members can connect to this computer
   network leave [<network>]
 
   app approve <app>                  Let an application use this node
@@ -179,7 +183,7 @@ async fn examine(directory: &Path) -> io::Result<()> {
     })?;
     let findings = doctor::check(&own.ask(Command::Doctor).await?).await;
     for f in &findings {
-        println!("{}  {}", if f.help.is_none() { "ok     " } else { "problem" }, f.text);
+        println!("{}  {}", if f.help.is_none() { "ok     " } else { "problem" }, f.about);
         if let Some(help) = &f.help {
             println!("         {help}");
         }
@@ -195,7 +199,8 @@ fn show(reply: &Reply) {
     println!("this node  {}", reply.address.as_deref().unwrap_or_default());
     println!("\nnodes");
     for p in &reply.peers {
-        println!("  {:<20} {}", p.name, p.route.as_deref().unwrap_or("offline"));
+        let route = p.route.as_ref().map_or("offline".into(), ToString::to_string);
+        println!("  {:<20} {route}", p.name);
     }
     if reply.peers.is_empty() {
         println!("  none, see \"peer add\" and \"network join\"");
@@ -241,6 +246,7 @@ async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
     };
     let through = take_option("--through", &mut args)?;
     let stop = take_flag("--stop", &mut args);
+    let deny_incoming = take_flag("--deny-incoming", &mut args);
     if args.iter().any(|a| a.starts_with("--")) {
         return Ok(false);
     }
@@ -248,7 +254,7 @@ async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
     let command = match (args.first(), &args[1.min(args.len())..]) {
         // A long code may have been copied with line breaks.
         (Some(&"join"), code @ [_, ..]) => {
-            Command::Join { code: code.concat(), computer, name, credential }
+            Command::Join { code: code.concat(), computer, name, credential, deny_incoming }
         }
         (Some(&"list"), []) => Command::Networks,
         (Some(&"route"), ["list"]) => Command::Networks,
@@ -259,12 +265,19 @@ async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
             let (subnet, network) = (text(subnet), rest.first().map(text));
             Command::UseSubnet { subnet, network, through, stop }
         }
+        (Some(action @ (&"pause" | &"resume")), rest @ ([] | [_])) => {
+            Command::Pause { network: rest.first().map(text), stop: *action == "resume" }
+        }
+        (Some(&"incoming"), [action @ ("allow" | "deny"), rest @ ..]) if rest.len() < 2 => {
+            let (network, is_allowed) = (rest.first().map(text), *action == "allow");
+            Command::AllowIncoming { network, is_allowed }
+        }
         (Some(&"leave"), rest @ ([] | [_])) => {
             Command::LeaveNetwork { network: rest.first().map(text) }
         }
         _ => return Ok(false),
     };
-    let show = |text: &str| eprintln!("waiting: {text}");
+    let show = |progress: &Progress| eprintln!("waiting: {progress}");
     let reply = Own::load(directory)?.ask_with(command, show).await?;
     for note in &reply.notes {
         eprintln!("note: {note}");
@@ -284,11 +297,12 @@ async fn network(directory: &Path, args: &[&str]) -> io::Result<bool> {
 
 fn describe(r: &RouteStatus) -> String {
     let RouteStatus { subnet, member, .. } = r;
+    let error = r.error.as_ref().map_or("", |e| &e.text);
     let state = match (r.is_own, r.is_approved) {
         (true, true) => "others can use it",
         (_, false) if r.is_used => "not offered any more",
         (_, false) => "waits for \"plymesh-control route approve\"",
-        _ if r.error.is_some() => &format!("cannot be used: {}", r.error.as_deref().unwrap_or("")),
+        _ if r.error.is_some() => &format!("cannot be used: {error}"),
         _ if r.is_here => "this computer is there itself at the moment",
         _ if r.is_used => "in use",
         _ => &format!("see \"network route use {subnet}\""),
@@ -310,13 +324,18 @@ fn show_networks(reply: &Reply) {
         if i > 0 {
             println!();
         }
-        let role = if n.is_removed { ", this computer has been removed" } else { "" };
+        let role = match (n.is_removed, n.is_paused) {
+            (true, _) => ", this computer has been removed",
+            (_, true) => ", paused",
+            _ => "",
+        };
         println!("{}  {}{role}", n.name, n.range);
         println!("  ID {}", n.id);
         match (&n.control, &n.control_error) {
-            _ if n.is_removed => {}
+            _ if n.is_removed || n.is_paused => {}
             (Some(route), _) => println!("  control {route}"),
-            (_, error) => println!("  control offline: {}", error.as_deref().unwrap_or_default()),
+            (_, Some(error)) => println!("  control offline: {error}"),
+            _ => {}
         }
         if let Some(name) = &n.interface {
             println!("  interface {name}");
@@ -331,6 +350,7 @@ fn show_networks(reply: &Reply) {
             println!("  no interface: {error}");
         }
         match n.open.as_deref() {
+            _ if n.denies_incoming => println!("  others cannot connect to this computer"),
             None => {}
             Some([]) => println!("  others cannot connect to this computer"),
             Some(open) => println!("  others can only connect to {}", open.join(", ")),
@@ -342,7 +362,8 @@ fn show_networks(reply: &Reply) {
         for m in &n.members {
             let route = match &m.route {
                 _ if m.is_own => "this computer",
-                Some(route) => route,
+                Some(route) => &route.to_string(),
+                _ if n.is_paused => "",
                 None if m.is_on_demand => "connects when needed",
                 None => "offline",
             };

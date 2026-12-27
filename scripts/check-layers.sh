@@ -68,5 +68,14 @@ if grep -qE '^plymesh-control ' <<<"$tree"; then
   fail=1
 fi
 
+# Rule 8: whoever only talks to the running client does not contain it.
+tree=$(cargo tree -p plymesh-client-commands -e normal,build --all-features --target all --prefix none)
+if hits=$(grep -E "$forbidden|^plymesh(-[a-z-]+)? " <<<"$tree" |
+  grep -vE '^plymesh-(client-commands|system|local) '); then
+  echo "error: plymesh-client-commands must not depend on:" >&2
+  sort -u <<<"$hits" >&2
+  fail=1
+fi
+
 [[ $fail -eq 0 ]] && echo "layer check passed"
 exit "$fail"

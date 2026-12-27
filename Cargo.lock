@@ -850,6 +850,7 @@ dependencies = [
  "aws-lc-rs",
  "if-addrs",
  "plymesh",
+ "plymesh-client-commands",
  "plymesh-control",
  "plymesh-local",
  "plymesh-netstack",
@@ -865,6 +866,17 @@ dependencies = [
  "tun-rs",
  "windows-sys 0.61.2",
  "winreg",
+]
+
+[[package]]
+name = "plymesh-client-commands"
+version = "0.0.0"
+dependencies = [
+ "plymesh-local",
+ "plymesh-system",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

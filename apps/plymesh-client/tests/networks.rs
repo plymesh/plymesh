@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use plymesh::proto::code::Code;
 use plymesh::{Endpoint, NodeAddr};
-use plymesh_client::admin::{Command, RouteStatus};
 use plymesh_client::interface::Interfaces;
+use plymesh_client_commands::status::RouteStatus;
+use plymesh_client_commands::{Command, Progress};
 use plymesh_control::commands as control;
 use plymesh_control::network::KeyKind;
 use plymesh_network::messages::CONTROL;
@@ -33,7 +34,7 @@ async fn computers_find_each_other_without_a_relay() {
     transfer(&c, &b, "b.home").await;
     let network = b.network().await;
     assert!(network.control.is_some() && !network.is_removed && network.days_left >= 179);
-    let is_known = |m: &plymesh_client::admin::MemberStatus| {
+    let is_known = |m: &plymesh_client_commands::status::MemberStatus| {
         m.addresses.len() == 2 && m.addresses[0].starts_with("10.")
     };
     assert!(network.members.len() == 3 && network.members.iter().all(is_known));
@@ -96,8 +97,18 @@ async fn computers_wait_for_an_approval() {
         let (own, code, computer) = (x.own(), code.clone(), Some(name.to_owned()));
         let (told, mut notes) = unbounded_channel();
         let task = tokio::spawn(async move {
-            let show = |text: &str| drop(told.send(text.to_owned()));
-            own.ask_with(Command::Join { code, computer, name: None, credential: None }, show).await
+            let show = |p: &Progress| drop(told.send(p.to_string()));
+            own.ask_with(
+                Command::Join {
+                    code,
+                    computer,
+                    name: None,
+                    credential: None,
+                    deny_incoming: false,
+                },
+                show,
+            )
+            .await
         });
         async move {
             let note = timeout(PATIENCE, notes.recv()).await.unwrap().unwrap();
@@ -183,8 +194,10 @@ async fn members_can_leave() {
     let delete = |force| control::Command::DeleteNetwork { network: "home".into(), force };
     assert!(control.ask(delete(false)).await.unwrap_err().contains("--force"));
     control.ask(delete(true)).await.unwrap();
-    c.sees_network("alone", |n| n.control_error.as_ref().is_some_and(|e| e.contains("not in")))
-        .await;
+    c.sees_network("alone", |n| {
+        n.control_error.as_ref().is_some_and(|e| e.text.contains("not in"))
+    })
+    .await;
 }
 
 /// Somebody has put back a copy of its files. Members know what has happened since then.
@@ -339,7 +352,13 @@ async fn networks_can_have_another_name_here() {
     a.join(&code, "a").await.unwrap();
     let join = |name: &str| {
         let (code, computer) = (code.clone(), Some("b".into()));
-        b.ask(Command::Join { code, computer, name: Some(name.into()), credential: None })
+        b.ask(Command::Join {
+            code,
+            computer,
+            name: Some(name.into()),
+            credential: None,
+            deny_incoming: false,
+        })
     };
     assert!(join("not a name").await.unwrap_err().contains("not a name"));
     assert_eq!(join("office").await.unwrap().text.unwrap(), "b.office");
@@ -347,6 +366,55 @@ async fn networks_can_have_another_name_here() {
     assert!(join("office").await.unwrap_err().contains("already"));
     // It keeps the name.
     assert_eq!(b.join(&code, "b").await.unwrap(), "b.office");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn networks_can_be_paused() {
+    let relay = Relay::new(&format!("[access]\ntokens = ['{TOKEN}']"));
+    let control = Control::new(ONLY).await;
+    control.add_relay(&relay.address(), Some(TOKEN)).await;
+    let [a, mut b, c] = add_three(&control, ONLY).await;
+    let pause = |stop: bool| Command::Pause { network: None, stop };
+    // An application on this computer that another member can use.
+    let app = || "example.com/test".to_owned();
+    let (own, entry) = (b.own(), plymesh_local::Entry::load(&b.dir.0).unwrap());
+    let (sender, asked) = tokio::sync::oneshot::channel();
+    let approve = async {
+        asked.await.unwrap();
+        own.ask(Command::Approve { app: app() }).await.unwrap();
+    };
+    let hello = plymesh_local::Hello { app: app(), ..Default::default() };
+    let start = plymesh_local::App::start(&entry, hello, || sender.send(()).unwrap());
+    let (started, ()) = tokio::join!(start, approve);
+    started.unwrap();
+    b.ask(Command::Allow { app: app(), peer: "a".into(), is_allowed: true }).await.unwrap();
+
+    b.ask(pause(false)).await.unwrap();
+    tokio::join!(a.sees(&["c.home"]), b.sees(&[]), c.sees(&["a.home"]));
+    let check = async |b: &Computer| {
+        let n = b.network().await;
+        assert!(n.is_paused && n.control.is_none() && n.control_error.is_none(), "{n:?}");
+        assert_eq!(n.members.len(), 3);
+        assert!(b.ask(Command::Doctor).await.unwrap().relays.is_empty());
+    };
+    check(&b).await;
+    b.stop().await;
+    b.start().await;
+    check(&b).await;
+    assert_eq!(b.online().await, [""; 0]);
+
+    b.ask(pause(true)).await.unwrap();
+    tokio::join!(a.sees(&["b.home", "c.home"]), b.sees(&["a.home", "c.home"]));
+    b.sees_network("in contact", |n| !n.is_paused && n.control.is_some()).await;
+    assert_eq!(b.ask(Command::Status).await.unwrap().apps[0].nodes, ["a.home"]);
+    transfer(&a, &b, "b").await;
+
+    // The program that manages the network still learns that it is over.
+    b.ask(pause(false)).await.unwrap();
+    b.sees(&[]).await;
+    assert!(b.leave().await.unwrap().notes.is_empty());
+    assert!(control.status().await.members.iter().all(|m| m.name != "b"));
+    assert!(b.ask(pause(false)).await.unwrap_err().contains("no network"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -417,7 +485,7 @@ async fn relays_can_serve_a_network() {
     let own = a.own();
     let e = own.start(
         "plymesh/x",
-        plymesh_client::own::Audience {
+        plymesh_client_commands::own::Audience {
             nodes: Vec::new(),
             offer: Some(plymesh_local::Offer { once: false }),
         },
@@ -491,7 +559,7 @@ async fn subnets_need_an_agreement() {
     // Nobody can agree to something that was not offered.
     assert!(control.approve_subnet("b", lan, false).await.is_err());
     let notes = b.offer(lan, false).await.unwrap().notes;
-    assert!(notes[0].contains(&format!("route approve home b {lan}")), "{notes:?}");
+    assert!(notes[0].text.contains(&format!("route approve home b {lan}")), "{notes:?}");
     control.sees_request("b").await;
     // Others do not even hear of it.
     assert!(c.network().await.routes.is_empty());

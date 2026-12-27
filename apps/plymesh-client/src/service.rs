@@ -12,7 +12,8 @@ use plymesh_system::service::{Service, Stopped};
 use crate::client::{Client, Local};
 use crate::config::Config;
 use crate::interface::Interfaces;
-use crate::{PROGRAM, names};
+use crate::names;
+use plymesh_client_commands::PROGRAM;
 
 pub static SERVICE: Service = Service {
     name: PROGRAM,

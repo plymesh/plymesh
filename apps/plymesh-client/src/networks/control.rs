@@ -10,9 +10,10 @@ use std::time::Duration;
 use plymesh::proto::control::MAX_CREDENTIAL;
 use plymesh::proto::issuer::claimed_issuer;
 use plymesh::{Connection, NodeAddr, Route};
+use plymesh_client_commands::message::wrong;
+use plymesh_client_commands::{Code, Message, Progress};
 use plymesh_network::messages::{self as msg, Join, Rejection, Wait};
 use plymesh_network::{NetworkId, Subnet};
-use plymesh_system::files::wrong;
 use plymesh_system::hostname;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -20,7 +21,7 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info};
 
 use super::network::{Admitted, Network};
-use super::{Networks, find, now, refused};
+use super::{Networks, find, gone, now};
 use crate::{codes, lock};
 
 /// Between attempts to reach such a program.
@@ -29,7 +30,18 @@ const REACH: Duration = Duration::from_secs(30);
 const ANSWER: Duration = Duration::from_secs(15);
 
 /// The connection for a network, or why there is none.
-pub type Contact = Result<Connection, String>;
+pub type Contact = Result<Connection, Message>;
+
+/// What a user can say about joining.
+#[derive(Default)]
+pub struct Ask {
+    /// The name of this computer.
+    pub computer: Option<String>,
+    /// What the network is called here.
+    pub name: Option<String>,
+    pub credential: Option<String>,
+    pub deny_incoming: bool,
+}
 
 /// Ends when it is dropped.
 struct Task(AbortHandle);
@@ -50,13 +62,22 @@ struct Told {
 
 /// Why this computer is not in the network.
 fn explain(reason: Rejection) -> io::Error {
-    refused(&match reason {
-        Rejection::Key => "the code has ended or was used already, ask for a new one".into(),
-        Rejection::Full => "the network has no address left".into(),
-        Rejection::Denied(text) => format!("this computer was not let in: {text}"),
-        Rejection::NotMember => "this computer is not in the network there, join again".into(),
-        _ => "something went wrong on the other computer, see its log".to_owned(),
-    })
+    let (code, text) = match reason {
+        Rejection::Key => {
+            (Code::CodeEnded, "the code has ended or was used already, ask for a new one")
+        }
+        Rejection::Full => (Code::NetworkFull, "the network has no address left"),
+        Rejection::NotMember => {
+            (Code::NotMember, "this computer is not in the network there, join again")
+        }
+        Rejection::Denied(reason) => {
+            let text = format!("this computer was not let in: {reason}");
+            let message = Message::new(Code::Denied, &[("reason", &reason)], text);
+            return message.error(io::ErrorKind::PermissionDenied);
+        }
+        _ => (Code::ControlFailed, "something went wrong on the other computer, see its log"),
+    };
+    Message::new(code, &[], text).error(io::ErrorKind::PermissionDenied)
 }
 
 /// Where the program is, and what a member shows there.
@@ -68,16 +89,16 @@ fn way(network: &Network) -> (NodeAddr, Vec<u8>) {
 }
 
 fn late() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "it does not answer")
+    Message::new(Code::NoAnswer, &[], "it does not answer").error(io::ErrorKind::TimedOut)
 }
 
 impl Networks {
     /// How this node reaches the program that manages the network, or why it does not.
-    pub(super) fn contact(&self, id: &NetworkId) -> Result<(Route, Duration), String> {
+    pub(super) fn contact(&self, id: &NetworkId) -> Result<(Route, Duration), Message> {
         match lock(&self.contacts).get(id) {
             Some(Ok(c)) => Ok((c.route(), c.stats().round_trip_time)),
-            Some(Err(text)) => Err(text.clone()),
-            None => Err("it was not tried yet".into()),
+            Some(Err(message)) => Err(message.clone()),
+            None => Err(Message::new(Code::NotTriedYet, &[], "it was not tried yet")),
         }
     }
 
@@ -89,7 +110,7 @@ impl Networks {
             changes.borrow_and_update();
             let current: Vec<_> = {
                 let all = lock(&self.all);
-                all.iter().filter(|n| !n.is_removed()).map(|n| n.id).collect()
+                all.iter().filter(|n| n.is_active()).map(|n| n.id).collect()
             };
             tasks.retain(|id, _| current.contains(id));
             lock(&self.contacts).retain(|id, _| current.contains(id));
@@ -107,10 +128,10 @@ impl Networks {
         let mut delay = RETRY[0];
         loop {
             let error = match self.talk(id).await {
-                Ok(()) => "the connection has ended".into(),
-                Err(e) => e.to_string(),
+                Ok(()) => Message::new(Code::ConnectionEnded, &[], "the connection has ended"),
+                Err(e) => Message::of(&e),
             };
-            debug!(network = %id, error, "no contact with the program that manages the network");
+            debug!(network = %id, %error, "no contact with the program that manages the network");
             let last = lock(&self.contacts).insert(id, Err(error));
             if matches!(last, Some(Ok(_))) {
                 delay = RETRY[0];
@@ -225,24 +246,25 @@ impl Networks {
     pub async fn join(
         &self,
         code: &str,
-        computer: Option<String>,
-        name: Option<String>,
-        credential: Option<String>,
-        show: &mpsc::UnboundedSender<String>,
+        ask: Ask,
+        show: &mpsc::UnboundedSender<Progress>,
     ) -> io::Result<(String, String)> {
+        let Ask { computer, name, credential, deny_incoming } = ask;
         self.check_name(name.as_deref())?;
         let code = codes::read(code)?;
         if code.node == self.own {
-            return Err(wrong("this code is from this computer, use it on another one"));
+            let text = "this code is from this computer, use it on another one";
+            return Err(wrong(Code::OwnCode, &[], text));
         }
         let addr = codes::address(&code)?;
         if credential.as_ref().is_some_and(|c| c.is_empty() || c.len() > MAX_CREDENTIAL) {
-            return Err(wrong(format!("a credential has 1 to {MAX_CREDENTIAL} bytes")));
+            let text = format!("a credential has 1 to {MAX_CREDENTIAL} bytes");
+            return Err(wrong(Code::BadCredential, &[], text));
         }
         let computer = computer.unwrap_or_else(hostname);
         let join = Join { proof: code.secret.proof(), computer, credential };
         let mut waits = None;
-        let (_connection, admitted) = loop {
+        let (_connection, mut admitted) = loop {
             let ask = async {
                 let connection = codes::dial(&self.endpoint, &addr, msg::CONTROL).await?;
                 let admitted = ask_to_join(&connection, &join, &mut waits, show).await?;
@@ -259,6 +281,7 @@ impl Networks {
                 other => break other?,
             }
         };
+        admitted.deny_incoming = deny_incoming;
         let names = {
             let mut all = lock(&self.all);
             let id = claimed_issuer(&admitted.papers.certificate).ok();
@@ -283,13 +306,16 @@ impl Networks {
         let (id, way, is_removed) = {
             let mut all = lock(&self.all);
             let network = Self::choose(&mut all, name)?;
+            network.is_leaving = true;
             (network.id, way(network), network.is_removed())
         };
+        // During a pause, its relays are not in use.
+        self.refresh();
         let goodbye = timeout(ANSWER, self.say_goodbye(way));
         let is_told = is_removed || goodbye.await.is_ok_and(|r| r.is_ok());
         let mut all = lock(&self.all);
         let i = all.iter().position(|n| n.id == id);
-        let network = all.remove(i.ok_or_else(|| wrong("this node has left the network"))?);
+        let network = all.remove(i.ok_or_else(gone)?);
         let name = network.name().to_owned();
         let result = network.delete();
         drop(all);
@@ -316,7 +342,7 @@ async fn ask_to_join(
     connection: &Connection,
     join: &Join,
     waits: &mut Option<Wait>,
-    show: &mpsc::UnboundedSender<String>,
+    show: &mpsc::UnboundedSender<Progress>,
 ) -> io::Result<Admitted> {
     let (mut send, mut recv) = connection.open_bi().await.map_err(io::Error::other)?;
     msg::write(&mut send, msg::JOIN, &join.encode()).await?;
@@ -332,8 +358,8 @@ async fn ask_to_join(
             msg::WAIT => {
                 let new = Wait::decode(&body).map_err(io::Error::other)?;
                 if waits.as_ref() != Some(&new) {
-                    let url = new.url.iter().map(|u| format!(": {u}")).collect::<String>();
-                    let _ = show.send(format!("{}{url}", new.text));
+                    let Wait { text, url } = new.clone();
+                    let _ = show.send(Progress { text, url });
                     *waits = Some(new);
                 }
             }

@@ -241,7 +241,7 @@ impl Running {
                 "{} is not running, and another program answers instead of it",
                 self.program
             );
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, text));
         }
         Ok(stream)
     }

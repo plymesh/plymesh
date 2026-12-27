@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use aws_lc_rs::hmac;
 use common::{Computer, Control, PATIENCE, TempDir};
-use plymesh_client::admin::{Command, Reply};
+use plymesh_client_commands::{Command, Progress, Reply};
 use plymesh_control::commands as control;
 use plymesh_control::network::KeyKind;
 use serde_json::{Value, json};
@@ -131,8 +131,9 @@ fn join(computer: &Computer, code: &str, name: &str, credential: Option<&str>) -
     let (computer, credential) = (Some(name.to_owned()), credential.map(Into::into));
     let (told, notes) = unbounded_channel();
     let task = tokio::spawn(async move {
-        let show = |text: &str| drop(told.send(text.to_owned()));
-        let command = Command::Join { code, computer, name: None, credential };
+        let show = |p: &Progress| drop(told.send(p.to_string()));
+        let command =
+            Command::Join { code, computer, name: None, credential, deny_incoming: false };
         own.ask_with(command, show).await.map_err(|e| e.to_string())
     });
     (task, notes)

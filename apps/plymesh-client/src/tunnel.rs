@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use plymesh::{Endpoint, NodeId};
+use plymesh_client_commands::{Code as Reason, Message};
 use plymesh_local::Code;
 use plymesh_netstack::dns::{self, Name};
 use plymesh_netstack::{
@@ -52,6 +53,8 @@ pub struct Plan {
     pub used: Vec<(Subnet, NodeId)>,
     /// Those of this computer that others may use.
     pub offered: Vec<Subnet>,
+    /// Nobody can connect to this computer, whatever the configuration says.
+    pub denies_incoming: bool,
 }
 
 impl Plan {
@@ -173,6 +176,8 @@ pub struct Switch {
     own: RwLock<Arc<Vec<IpAddr>>>,
     /// Of networks that may not exist.
     filters: Filters,
+    /// For networks in which nobody can connect to this computer.
+    closed: Mutex<HashMap<NetworkId, Arc<Filter>>>,
     acceleration: Acceleration,
     pub has_interfaces: bool,
 }
@@ -367,7 +372,7 @@ pub enum State {
         /// Why the system does not know the names of members.
         names_error: Option<String>,
     },
-    Fails(String),
+    Fails(Message),
 }
 
 /// What has become of a subnet that this computer uses.
@@ -376,7 +381,7 @@ pub enum RouteState {
     Works,
     /// This computer is in this network itself at the moment, or in one with the same addresses.
     Here,
-    Fails(String),
+    Fails(Message),
 }
 
 /// An interface, whose packets are read as long as this is there.
@@ -441,14 +446,9 @@ impl Tunnel {
     /// Creates and removes interfaces so that they fit to the networks.
     pub async fn run(self: Arc<Self>, mut plans: watch::Receiver<Vec<Plan>>) {
         let mut running: HashMap<NetworkId, Running> = HashMap::new();
-        let mut unknown: HashSet<_> = self.switch.filters.keys().collect();
         let mut next_try = Instant::now();
         loop {
             let wanted = plans.borrow_and_update().clone();
-            for name in unknown.extract_if(|name| !wanted.iter().any(|p| p.name == **name)) {
-                // It may only be a wrong name, and then something is not protected.
-                warn!(network = name, "there are settings for a network that does not exist");
-            }
             // The ones that are gone or have changed first, because of their addresses.
             running.retain(|id, r| {
                 let plan = wanted.iter().find(|p| p.id == *id);
@@ -508,13 +508,13 @@ impl Tunnel {
             }
             let (state, new) = match self.create(plan).await {
                 Ok(r) => (r.state(), Some(r)),
-                Err(e) => (State::Fails(e.to_string()), None),
+                Err(e) => (State::Fails(Message::of(&e)), None),
             };
             let old = lock(&self.switch.states).insert(plan.id, state.clone());
             if let State::Fails(error) = &state
                 && old.as_ref() != Some(&state)
             {
-                warn!(network = plan.name, error, "there is no virtual interface");
+                warn!(network = plan.name, %error, "there is no virtual interface");
             }
             if let State::Works { names_error: Some(error), .. } = &state {
                 warn!(network = plan.name, error, "the system does not know the names");
@@ -586,11 +586,14 @@ impl Tunnel {
                 self.publish(wanted, running);
                 let is_taken = is_system && routes::is_taken(subnet);
                 let error = match is_taken {
-                    true => Some("something else on this computer uses it already".to_owned()),
+                    true => {
+                        let text = "something else on this computer uses it already";
+                        Some(Message::new(Reason::SubnetTaken, &[], text))
+                    }
                     false => match change(*subnet, true).await {
                         Ok(Ok(())) => None,
-                        Ok(Err(e)) => Some(e.to_string()),
-                        Err(e) => Some(e.to_string()),
+                        Ok(Err(e)) => Some(Message::of(&e)),
+                        Err(e) => Some(Message::new(Reason::Other, &[], e.to_string())),
                     },
                 };
                 match error {
@@ -598,7 +601,7 @@ impl Tunnel {
                     Some(error) => {
                         let state = RouteState::Fails(error.clone());
                         if old.as_ref() != Some(&state) {
-                            warn!(network = plan.name, %subnet, error, "cannot use a subnet");
+                            warn!(network = plan.name, %subnet, %error, "cannot use a subnet");
                         }
                         running.get_mut(&plan.id).map(|r| r.routes.insert(*subnet, state));
                     }
@@ -609,12 +612,22 @@ impl Tunnel {
     }
 
     fn publish(&self, plans: &[Plan], running: &HashMap<NetworkId, Running>) {
+        let is_closed = |id: &NetworkId| plans.iter().any(|p| p.id == *id && p.denies_incoming);
+        let mut closed = lock(&self.switch.closed);
+        closed.retain(|id, _| is_closed(id));
         let active = plans.iter().filter_map(|p| {
             let r = running.get(&p.id);
             if r.is_none() && p.offered.is_empty() {
                 return None;
             }
-            let filter = self.switch.filters.get(&p.name).cloned().flatten();
+            let filter = match p.denies_incoming {
+                // It has to know what this computer has sent before.
+                true => {
+                    let new = || Arc::new(Filter::new(Vec::new()));
+                    Some(closed.entry(p.id).or_insert_with(new).clone())
+                }
+                false => self.switch.filters.get(&p.name).cloned().flatten(),
+            };
             let works = |s: &Subnet| r.is_some_and(|r| r.routes.get(s) == Some(&RouteState::Works));
             let routes = p.used.iter().filter(|(s, _)| works(s)).copied().collect();
             Some(Active::new(p.clone(), r.map(|r| r.interface.clone()), filter, routes))
@@ -659,17 +672,22 @@ impl Tunnel {
         if matches!(self.interfaces, Interfaces::System) {
             let range = &plan.range;
             let local = self.look(std::slice::from_ref(plan)).await;
-            let text = match local.iter().find(|l| routes::takes_from(range, **l)) {
+            let message = match local.iter().find(|l| routes::takes_from(range, **l)) {
                 Some((ip, n)) => {
-                    format!("this computer is in a network with the same addresses, {ip}/{n}")
+                    let address = format!("{ip}/{n}");
+                    let text =
+                        format!("this computer is in a network with the same addresses, {address}");
+                    Some(Message::new(Reason::SameAddresses, &[("address", &address)], text))
                 }
                 None if gateway.is_some_and(is_taken) => {
-                    format!("something else on this computer uses {range} already")
+                    let text = format!("something else on this computer uses {range} already");
+                    let args = [("range", &*range.to_string())];
+                    Some(Message::new(Reason::AddressesTaken, &args, text))
                 }
-                None => String::new(),
+                None => None,
             };
-            if !text.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::AddrInUse, text));
+            if let Some(message) = message {
+                return Err(message.error(io::ErrorKind::AddrInUse));
             }
             lock(&self.had).insert(about.ipv4.0.into());
         }

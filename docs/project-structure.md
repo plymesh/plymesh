@@ -21,6 +21,7 @@
 | `crates/plymesh-proto` | 协议格式、握手和会话加密 | 开发中 |
 | `crates/plymesh-network` | 虚拟网络的成员证明、名册，以及组网程序与成员之间的消息，中继不需要 | 开发中 |
 | `crates/plymesh-system` | 系统服务、本机命令、私有文件和日志，供 `plymesh-client` 和 `plymesh-control` 使用，不面向开发者 | 开发中 |
+| `crates/plymesh-client-commands` | 命令行和桌面界面与正在运行的 `plymesh-client` 通信的格式，以及 `doctor` 的检查，不面向开发者 | 开发中 |
 | `crates/plymesh-callback` | 用签名的 HTTP 请求询问使用者自己的服务，供 `plymesh-relay` 和 `plymesh-control` 使用，不面向开发者 | 开发中 |
 | `crates/plymesh-udp` | 一次发送多个 UDP 包（Linux、Windows），供核心库和中继使用，不面向开发者 | 开发中 |
 | `crates/plymesh` | 核心 P2P 库，对外入口 | 开发中 |
@@ -40,6 +41,7 @@
 5. `plymesh` 和 `plymesh-relay` 不能依赖 `plymesh-network`：中继只检查通行证，不知道虚拟网络的存在。
 6. `plymesh-system` 除 `plymesh-local` 外不依赖其他 Plymesh 模块。
 7. `plymesh-control` 不能依赖虚拟网卡和 `plymesh-netstack`，它不是网络的成员；`plymesh-client` 只能在测试中依赖它。
+8. `plymesh-client-commands` 只依赖 `plymesh-local` 和 `plymesh-system`，使用它的程序因此不包含网络代码。
 
 除第 3 条外由 `scripts/check-layers.sh` 在 CI 中检查（需要 `jq`）。第 2 条按已知包名检查，引入新的虚拟网卡库时要同步更新脚本。
 

@@ -8,6 +8,7 @@ use plymesh::Endpoint;
 use plymesh_client::forward;
 use plymesh_client::interface::{Interfaces, MemoryInterface};
 use plymesh_client::state::State;
+use plymesh_client_commands::Command;
 use plymesh_netstack::{
     Datagram, Echo, MTU, Packer, Packet, Parts, Progress, Segment, Tcp, refusal, split,
 };
@@ -319,6 +320,74 @@ async fn computers_can_refuse_connections() {
         at_a.send(&packet).await;
         assert_eq!(at_b.recv().await, packet);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_can_keep_others_out() {
+    let config = "[[network]]\nname = 'home'\nallow = ['udp:53']";
+    let ([(_a, mut at_a), (mut b, mut at_b)], _control) = two_with(["", config]).await;
+    let allow = |is_allowed| Command::AllowIncoming { network: None, is_allowed };
+    let (from, to) = (at_a.ipv4(), at_b.ipv4());
+    let [open, other] = [53, 54].map(|port| between((from, 4000), (to, port)));
+    at_a.send(&open).await;
+    assert_eq!(at_b.recv().await, open);
+
+    b.computer.ask(allow(false)).await.unwrap();
+    b.computer.sees_network("closed", |n| n.open.as_ref().is_some_and(Vec::is_empty)).await;
+    assert!(b.computer.network().await.denies_incoming);
+    at_a.send(&open).await;
+    assert_eq!(Packet::parse(&at_a.recv().await).unwrap().source(), to);
+    assert!(at_b.is_silent().await);
+    // This computer still gets answers, also when something else about the network changes.
+    let question = between((to, 60), (from, 4000));
+    at_b.send(&question).await;
+    assert_eq!(at_a.recv().await, question);
+    b.computer.offer("192.0.2.0/24", false).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+    let answer = between((from, 4000), (to, 60));
+    at_a.send(&answer).await;
+    assert_eq!(at_b.recv().await, answer);
+
+    // It stays like this.
+    b.computer.stop().await;
+    b.computer.start().await;
+    let mut at_b = b.interface().await;
+    b.computer.sees(&["a.home"]).await;
+    learns(&mut at_b, "a.home.internal", true).await;
+    at_a.send(&open).await;
+    assert_eq!(Packet::parse(&at_a.recv().await).unwrap().source(), to);
+    assert!(at_b.is_silent().await);
+
+    // What the configuration forbids is not up to the user.
+    b.computer.ask(allow(true)).await.unwrap();
+    b.computer.sees_network("open", |n| n.open.as_ref().is_some_and(|o| o.len() == 1)).await;
+    at_a.send(&open).await;
+    assert_eq!(at_b.recv().await, open);
+    at_a.send(&other).await;
+    assert_eq!(Packet::parse(&at_a.recv().await).unwrap().source(), to);
+    assert!(at_b.is_silent().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_takes_the_interface_away() {
+    let ([(a, mut at_a), (mut b, mut at_b)], _control) = two().await;
+    let pause = |stop| Command::Pause { network: None, stop };
+    let addresses = (at_b.ipv4(), at_b.ipv6());
+    b.computer.ask(pause(false)).await.unwrap();
+    assert_eq!(b.computer.network().await.interface, None);
+    while timeout(PATIENCE, at_b.0.recv.recv()).await.unwrap().is_some() {}
+    a.computer.sees(&[]).await;
+    b.computer.stop().await;
+    b.computer.start().await;
+    assert!(timeout(Duration::from_millis(500), b.interfaces.recv()).await.is_err());
+
+    b.computer.ask(pause(true)).await.unwrap();
+    let mut at_b = b.interface().await;
+    assert_eq!((at_b.ipv4(), at_b.ipv6()), addresses);
+    tokio::join!(a.computer.sees(&["b.home"]), b.computer.sees(&["a.home"]));
+    learns(&mut at_b, "a.home.internal", true).await;
+    at_a.reaches(&mut at_b, 500).await;
+    at_b.reaches(&mut at_a, 500).await;
 }
 
 /// The addresses that a name has, or the code of the error.

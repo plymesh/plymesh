@@ -12,10 +12,12 @@ use std::path::{Path, PathBuf};
 use plymesh::proto::Error;
 use plymesh::proto::issuer::{Invalid, Permit, RevocationList, claimed_issuer};
 use plymesh::{Access, NodeId, RelayAddr};
+use plymesh_client_commands::Code;
+use plymesh_client_commands::message::wrong;
 use plymesh_network::{
     Entry, MAX_SUBNETS, Member, NetworkId, NetworkRelay, Papers, Roster, Subnet, range,
 };
-use plymesh_system::files::{create_private, error, write, wrong};
+use plymesh_system::files::{create_private, error, write};
 use serde::{Deserialize, Serialize};
 
 pub const NETWORK_FILE: &str = "network.json";
@@ -38,6 +40,12 @@ struct Saved {
     /// Those that this computer uses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     used: Vec<Used>,
+    /// This computer takes no part at the moment.
+    #[serde(default)]
+    is_paused: bool,
+    /// Others cannot connect to this computer, whatever the configuration says.
+    #[serde(default)]
+    denies_incoming: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +63,8 @@ pub struct Admitted {
     pub revocations: Vec<u8>,
     /// Of the program that manages the network.
     pub addresses: Vec<SocketAddr>,
+    /// The user does not want others to connect to this computer.
+    pub deny_incoming: bool,
 }
 
 pub struct Network {
@@ -69,6 +79,8 @@ pub struct Network {
     revocations: RevocationList,
     pub signed_revocations: Vec<u8>,
     saved: Saved,
+    /// Its relays are still necessary for saying goodbye.
+    pub is_leaving: bool,
 }
 
 fn failed(e: Error) -> io::Error {
@@ -114,6 +126,7 @@ impl Network {
             revocations,
             signed_revocations,
             saved,
+            is_leaving: false,
         })
     }
 
@@ -166,8 +179,13 @@ impl Network {
         name: impl FnOnce(&Roster) -> String,
         now: u64,
     ) -> io::Result<Self> {
-        let Admitted { papers, roster: signed_roster, revocations: signed_revocations, addresses } =
-            admitted;
+        let Admitted {
+            papers,
+            roster: signed_roster,
+            revocations: signed_revocations,
+            addresses,
+            deny_incoming,
+        } = admitted;
         // It is the network of whoever has made the code, and that was checked.
         let id = claimed_issuer(&papers.certificate).map_err(failed)?;
         let revocations = read_revocations(&signed_revocations, &id).map_err(failed)?;
@@ -176,7 +194,9 @@ impl Network {
             .and_then(|m| Permit::verify(&papers.permit, &id, &own, list, now).map(|_| m));
         let member = member.map_err(|e| match e {
             Error::Certificate(Invalid::NotYetValid | Invalid::Expired) => {
-                wrong("the clocks of the two computers differ, set the wrong one and try again")
+                let text =
+                    "the clocks of the two computers differ, set the wrong one and try again";
+                wrong(Code::ClocksDiffer, &[], text)
             }
             e => failed(e),
         })?;
@@ -188,6 +208,8 @@ impl Network {
         let mut saved = known.filter(|k| k.id == id).map(|k| k.saved.clone()).unwrap_or_default();
         (saved.name, saved.id) = (name(&roster), id.to_string());
         saved.addresses.insert(control.to_string(), addresses);
+        saved.is_paused = false;
+        saved.denies_incoming |= deny_incoming;
         let this = Self {
             directory: parent.join(id.to_string()),
             own,
@@ -199,6 +221,7 @@ impl Network {
             revocations,
             signed_revocations,
             saved,
+            is_leaving: false,
         };
         this.save_all()?;
         Ok(this)
@@ -219,10 +242,33 @@ impl Network {
         self.revocations.covers(&self.own, self.member.serial)
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.saved.is_paused
+    }
+
+    /// Whether this node takes part in the network.
+    pub fn is_active(&self) -> bool {
+        !self.is_removed() && !self.is_paused()
+    }
+
+    pub fn denies_incoming(&self) -> bool {
+        self.saved.denies_incoming
+    }
+
+    pub fn pause(&mut self, is_paused: bool) -> io::Result<()> {
+        self.saved.is_paused = is_paused;
+        self.save_own()
+    }
+
+    pub fn deny_incoming(&mut self, is_denied: bool) -> io::Result<()> {
+        self.saved.denies_incoming = is_denied;
+        self.save_own()
+    }
+
     /// Other members that this node may talk to.
     pub fn others(&self) -> impl Iterator<Item = &Entry> {
-        let is_removed = self.is_removed();
-        self.roster.members.iter().filter(move |e| e.node != self.own && !is_removed)
+        let is_active = self.is_active();
+        self.roster.members.iter().filter(move |e| e.node != self.own && is_active)
     }
 
     pub fn sequences(&self) -> [u64; 2] {
@@ -342,22 +388,26 @@ impl Network {
 
     /// Lets others use a network of this computer, or not any more.
     pub fn offer(&mut self, subnet: Subnet, is_offered: bool) -> io::Result<()> {
-        let text = subnet.to_string();
-        let is_there = self.saved.offered.contains(&text);
+        let name = subnet.to_string();
+        let is_there = self.saved.offered.contains(&name);
         if !is_offered && !is_there {
-            return Err(wrong(format!("this computer does not offer {subnet}")));
+            let text = format!("this computer does not offer {subnet}");
+            return Err(wrong(Code::NotOffered, &[("subnet", &name)], text));
         }
         if is_offered && !is_there {
             if self.roster.range.includes(&subnet) {
-                return Err(wrong(format!("{subnet} is a part of the network itself")));
+                let text = format!("{subnet} is a part of the network itself");
+                return Err(wrong(Code::PartOfNetwork, &[("subnet", &name)], text));
             }
             if self.saved.offered.len() >= MAX_SUBNETS {
-                return Err(wrong(format!("a computer can offer up to {MAX_SUBNETS} subnets")));
+                let text = format!("a computer can offer up to {MAX_SUBNETS} subnets");
+                let max = MAX_SUBNETS.to_string();
+                return Err(wrong(Code::TooManySubnets, &[("max", &max)], text));
             }
         }
-        self.saved.offered.retain(|s| *s != text);
+        self.saved.offered.retain(|s| *s != name);
         if is_offered {
-            self.saved.offered.push(text);
+            self.saved.offered.push(name);
         }
         self.save_own()
     }
@@ -378,27 +428,33 @@ impl Network {
             return if is_gone {
                 self.save_own()
             } else {
-                Err(wrong(format!("this computer does not use {subnet}")))
+                let message = format!("this computer does not use {subnet}");
+                Err(wrong(Code::NotUsed, &[("subnet", &text)], message))
             };
         }
-        let mut all: Vec<_> = self.others().filter(|e| e.subnets.contains(&subnet)).collect();
+        // Also during a pause.
+        let others = self.roster.members.iter().filter(|e| e.node != self.own);
+        let others = others.filter(|_| !self.is_removed());
+        let mut all: Vec<_> = others.filter(|e| e.subnets.contains(&subnet)).collect();
         if let Some(node) = through {
             all.retain(|e| e.node == node);
         }
         let node = match all[..] {
             [e] => e.node,
             [] if self.offered().contains(&subnet) => {
-                return Err(wrong(format!("this computer offers {subnet} itself")));
+                let message = format!("this computer offers {subnet} itself");
+                return Err(wrong(Code::OffersItself, &[("subnet", &text)], message));
             }
             [] => {
-                let text = format!("nobody offers {subnet}, see \"network route list\"");
-                return Err(wrong(text));
+                let message = format!("nobody offers {subnet}, see \"network route list\"");
+                return Err(wrong(Code::NobodyOffers, &[("subnet", &text)], message));
             }
             _ => {
                 let names: Vec<_> = all.iter().map(|e| e.name.as_str()).collect();
-                let text =
-                    format!("{} offer {subnet}, choose one with --through", names.join(", "));
-                return Err(wrong(text));
+                let names = names.join(", ");
+                let message = format!("{names} offer {subnet}, choose one with --through");
+                let args = [("subnet", &*text), ("members", &*names)];
+                return Err(wrong(Code::SeveralOffer, &args, message));
             }
         };
         self.saved.used.retain(|u| u.subnet != text);
@@ -408,7 +464,7 @@ impl Network {
 
     /// Whether this node accepts another one with this certificate, which was checked before.
     pub fn accepts(&self, member: &Member, now: u64) -> bool {
-        let is_in = !self.is_removed() && self.roster.get(&member.node).is_some();
+        let is_in = self.is_active() && self.roster.get(&member.node).is_some();
         let is_removed = self.revocations.covers(&member.node, member.serial);
         is_in && !is_removed && member.check_time(now).is_ok()
     }
@@ -484,6 +540,7 @@ mod tests {
                 roster: self.signed_roster(),
                 revocations: self.revoke(None),
                 addresses: vec!["192.0.2.1:5".parse().unwrap()],
+                deny_incoming: false,
             }
         }
 
@@ -552,6 +609,31 @@ mod tests {
         let path = network.directory.clone();
         network.delete().unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn what_the_user_wants_is_saved() {
+        let dir = TempDir::new();
+        let mut control = Control::new();
+        let (own, other) = (node(), node());
+        let theirs = control.join(&TempDir::new(), other);
+        let mut network = control.join(&dir, own);
+        assert!(network.is_active() && !network.denies_incoming());
+        network.pause(true).unwrap();
+        network.deny_incoming(true).unwrap();
+        let network = Network::load(&network.directory, own).unwrap();
+        assert!(network.is_paused() && !network.is_active() && network.denies_incoming());
+        assert!(network.others().next().is_none() && !network.accepts(&theirs.member, NOW));
+        // Whoever joins again wants to take part, but not to be open suddenly.
+        let name = |r: &Roster| r.name.clone();
+        let admitted = control.admit(own);
+        let known = Some(&network);
+        let again = Network::join(&dir.0, own, control.node, admitted, known, name, NOW).unwrap();
+        assert!(again.is_active() && again.denies_incoming());
+        // As it was before there were these settings.
+        let old = r#"{"name": "home", "id": "x"}"#;
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        assert!(!saved.is_paused && !saved.denies_incoming);
     }
 
     #[test]

@@ -10,7 +10,8 @@ use plymesh::{NodeAddr, NodeId, SecretKey};
 use plymesh_system::files::{Lock, create_private, error, hash, new_secret, read, write, wrong};
 use serde::{Deserialize, Serialize};
 
-use crate::{PROGRAM, lock};
+use crate::lock;
+use plymesh_client_commands::PROGRAM;
 
 const KEY_FILE: &str = "key";
 const STATE_FILE: &str = "state.json";

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use plymesh::proto::code::{Code, Proof, Secret};
 use plymesh::{ConnectError, Connection, Endpoint, NodeAddr, NodeId, Refusal, Unusable};
+use plymesh_client_commands::{Code as About, Message, message};
 use plymesh_local::Code as Reason;
 use plymesh_system::files::wrong;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,12 +40,10 @@ fn failed(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::other(e)
 }
 
-pub fn is_code(text: &str) -> bool {
-    text.starts_with("plymesh1")
-}
-
 pub fn read(text: &str) -> io::Result<Code> {
-    Code::decode(text).map_err(|e| wrong(format!("this is not a complete code: {e}")))
+    Code::decode(text).map_err(|e| {
+        message::wrong(About::BadCode, &[], format!("this is not a complete code: {e}"))
+    })
 }
 
 /// Where the node is that a code leads to.
@@ -110,6 +109,7 @@ pub async fn dial(endpoint: &Endpoint, addr: &NodeAddr, protocol: &[u8]) -> io::
     }
     let hosts: Vec<_> = addr.relays.iter().map(|r| r.hosts.join(",")).collect();
     let hosts = hosts.join(" and ");
+    let is_silent = matches!(last, Some(ConnectError::RelayUnreachable));
     let reason = match last {
         Some(ConnectError::RelayUnreachable) => format!(
             "no relay can be used, {hosts} does not answer. A firewall may block its port for \
@@ -123,7 +123,11 @@ pub async fn dial(endpoint: &Endpoint, addr: &NodeAddr, protocol: &[u8]) -> io::
         Some(e) => format!("{e}. It has to be on, and the code may have ended"),
     };
     let text = format!("cannot reach the other computer: {reason}");
-    Err(io::Error::new(io::ErrorKind::TimedOut, text))
+    let message = match is_silent {
+        true => Message::new(About::RelaysSilent, &[("relays", &hosts)], text),
+        false => Message::new(About::Unreachable, &[("reason", &reason)], text),
+    };
+    Err(message.error(io::ErrorKind::TimedOut))
 }
 
 /// The same for something that another command offers. The other computer may be known already.
