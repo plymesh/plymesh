@@ -252,7 +252,8 @@ mod tests {
         let last = events.last(1).unwrap().remove(0);
         assert_eq!((last.by.source, last.deed.action), (Source::Other, Action::Other));
 
-        file.set_len(MAX_SIZE).unwrap();
+        // Windows does not allow it for a file that is open for appending.
+        OpenOptions::new().write(true).open(&events.path).unwrap().set_len(MAX_SIZE).unwrap();
         (7..9).for_each(add);
         assert_eq!(times(9), [8, 7, 6, 5, 3, 2, 1]);
         assert!(fs::metadata(&events.path).unwrap().len() < 1000);

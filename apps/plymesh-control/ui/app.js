@@ -707,6 +707,14 @@ function Main({ onLeave, setLanguage }) {
   const [isSilent, setSilent] = useState(false);
   const [toast, setToast] = useState("");
 
+  const onMove = () => { setPlace(place()); setNotes([]); };
+  /** Without HTTPS, Safari loads the page again if it follows a link to `#...` by itself. */
+  const move = (to) => {
+    if (to === location.hash) return;
+    history.pushState(null, "", to);
+    onMove();
+  };
+
   /** Whether the program does not know this browser any more. */
   const isOver = (e) => {
     if (e.code !== "not_logged_in") return false;
@@ -741,9 +749,8 @@ function Main({ onLeave, setLanguage }) {
     };
   }, []);
   useEffect(() => {
-    const onMove = () => { setPlace(place()); setNotes([]); };
-    window.addEventListener("hashchange", onMove);
-    return () => window.removeEventListener("hashchange", onMove);
+    window.addEventListener("popstate", onMove);
+    return () => window.removeEventListener("popstate", onMove);
   }, []);
   useEffect(() => { document.title = `${t(page)} - Plymesh`; });
   useEffect(() => {
@@ -772,7 +779,7 @@ function Main({ onLeave, setLanguage }) {
     attempt,
     complain,
     tell: setToast,
-    go: (to, id) => { location.hash = `#/${to}/${id ?? n?.id ?? ""}`; },
+    go: (to, id) => move(`#/${to}/${id ?? n?.id ?? ""}`),
     /** Nothing if it did not work. */
     run: async (name, args) => {
       try {
@@ -818,7 +825,13 @@ function Main({ onLeave, setLanguage }) {
         ${view.networks.map((x) => html`<option key=${x.id} value=${x.id}>${x.name}</option>`)}
       </select>`}
       <nav aria-label=${t("pages")}>${pages.map((p) => html`<a key=${p}
-        href=${`#/${p}/${n?.id ?? ""}`} aria-current=${p === shown ? "page" : undefined}>${t(p)}
+        href=${`#/${p}/${n?.id ?? ""}`} aria-current=${p === shown ? "page" : undefined}
+        onClick=${(e) => {
+          // The user may want it in another tab.
+          if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+          e.preventDefault();
+          move(e.currentTarget.getAttribute("href"));
+        }}>${t(p)}
         ${count[p] > 0 && html`<span class="count">${count[p]}</span>`}</a>`)}
       </nav>
     </header>

@@ -367,14 +367,13 @@ pub struct Relay {
 
 impl Relay {
     pub fn new(settings: &str) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let listen = listener.local_addr().unwrap();
-        drop(listener);
+        let listen = "127.0.0.1:0".parse().unwrap();
         let mut this = Self { dir: TempDir::new(), listen, stop: None, thread: None };
         this.start(settings);
         this
     }
 
+    /// Again at the same address.
     pub fn start(&mut self, settings: &str) {
         let path = self.dir.0.join("relay.toml");
         let text = format!("state_dir = 'state'\nlisten = ['{}']\n{settings}", self.listen);
@@ -386,11 +385,11 @@ impl Relay {
         self.thread = Some(std::thread::spawn(move || {
             tokio::runtime::Runtime::new().unwrap().block_on(async move {
                 let server = Server::new(&config).unwrap();
-                started.send(()).unwrap();
+                started.send(server.local_addrs().unwrap()[0]).unwrap();
                 server.run(async { drop(stopped.await) }).await;
             });
         }));
-        is_started.recv().unwrap();
+        self.listen = is_started.recv().unwrap();
     }
 
     pub fn stop(&mut self) {
