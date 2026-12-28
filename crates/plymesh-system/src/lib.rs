@@ -10,7 +10,10 @@ pub mod files;
 #[cfg(windows)]
 pub mod firewall;
 pub mod logging;
+pub mod message;
 pub mod service;
+pub mod terminal;
+pub mod way;
 
 /// A panic elsewhere does not make the data useless.
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -19,10 +19,11 @@ use plymesh_network::{
     Entry, MAX_NAME, MAX_RELAYS, Member, NetworkId, NetworkKey, NetworkRelay, Papers, Roster,
     Subnet, is_name,
 };
-use plymesh_system::files::{create_private, error, hash, write, wrong};
+use plymesh_system::files::{create_private, error, hash, write};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::Grant;
+use crate::message::{Code, wrong};
 
 const DAY: u64 = 24 * 3600;
 /// How long certificates are valid.
@@ -199,6 +200,10 @@ fn failed(e: Error) -> io::Error {
     io::Error::other(e)
 }
 
+fn no_address() -> io::Error {
+    io::Error::other("there is no address left in the network")
+}
+
 /// For this program itself, which has guests: those who want to join.
 fn own_permit(key: &NetworkKey, own: NodeId, now: u64) -> io::Result<(Vec<u8>, Permit)> {
     let mut permit = Permit::new(own, now, now.saturating_sub(EARLIER), now + VALIDITY);
@@ -209,9 +214,11 @@ fn own_permit(key: &NetworkKey, own: NodeId, now: u64) -> io::Result<(Vec<u8>, P
 pub fn check_name(name: &str) -> io::Result<()> {
     match is_name(name) {
         true => Ok(()),
-        false => Err(wrong(format!(
-            "{name:?} is not a name: they have up to 63 lowercase letters, digits and \"-\""
-        ))),
+        false => {
+            let text = "they have up to 63 lowercase letters, digits and \"-\"";
+            let text = format!("{name:?} is not a name: {text}");
+            Err(wrong(Code::BadName, &[("name", name)], text))
+        }
     }
 }
 
@@ -333,6 +340,11 @@ impl Network {
         &self.roster.name
     }
 
+    /// Whether the user means this one.
+    pub fn is_called(&self, text: &str) -> bool {
+        self.name() == text || self.id.to_string() == text
+    }
+
     pub fn sequences(&self) -> [u64; 2] {
         [self.roster.sequence, self.revocations.sequence]
     }
@@ -429,7 +441,9 @@ impl Network {
             Some(i) if roster.relays[i] == relay => return Ok(()),
             Some(i) => roster.relays[i] = relay,
             None if roster.relays.len() >= MAX_RELAYS => {
-                return Err(wrong(format!("a network can have up to {MAX_RELAYS} relays")));
+                let text = format!("a network can have up to {MAX_RELAYS} relays");
+                let max = MAX_RELAYS.to_string();
+                return Err(wrong(Code::TooManyRelays, &[("max", &max)], text));
             }
             None => roster.relays.push(relay),
         }
@@ -450,8 +464,15 @@ impl Network {
         };
         match self.roster.relays.iter().filter(is_it).collect::<Vec<_>>()[..] {
             [relay] => Ok(relay),
-            [] => Err(wrong(format!("{} has no relay {text:?}", self.name()))),
-            _ => Err(wrong("several relays have this address, use the ID")),
+            [] => {
+                let args = [("network", self.name()), ("relay", text)];
+                let text = format!("{} has no relay {text:?}", self.name());
+                Err(wrong(Code::UnknownRelay, &args, text))
+            }
+            _ => {
+                let text = "several relays have this address, use the ID";
+                Err(wrong(Code::SeveralRelays, &[], text))
+            }
         }
     }
 
@@ -514,9 +535,12 @@ impl Network {
         now: u64,
     ) -> io::Result<()> {
         let is_agreed_already = self.subnets_of(node).contains(&subnet);
+        let args = subnet.to_string();
+        let args = [("subnet", &args[..])];
         if !is_agreed {
             if !is_agreed_already {
-                return Err(wrong(format!("{subnet} was not approved")));
+                let text = format!("{subnet} was not approved");
+                return Err(wrong(Code::NotApproved, &args, text));
             }
             return self.set_subnets(node, |s| *s != subnet, None, now);
         }
@@ -524,13 +548,15 @@ impl Network {
             return Ok(());
         }
         if !self.requests.get(node).is_some_and(|all| all.contains(&subnet)) {
-            return Err(wrong(format!(
+            let text = format!(
                 "that computer does not offer {subnet}, or has not been connected. Run \
                  \"plymesh-client network route advertise {subnet}\" there first"
-            )));
+            );
+            return Err(wrong(Code::NotOffered, &args, text));
         }
         if self.roster.range.includes(&subnet) {
-            return Err(wrong(format!("{subnet} is a part of the network itself")));
+            let text = format!("{subnet} is a part of the network itself");
+            return Err(wrong(Code::PartOfNetwork, &args, text));
         }
         self.set_subnets(node, |_| true, Some(subnet), now)
     }
@@ -543,9 +569,7 @@ impl Network {
         now: u64,
     ) -> io::Result<()> {
         let mut roster = self.roster.clone();
-        let Some(mut entry) = roster.get(node).cloned() else {
-            return Err(wrong("not a member"));
-        };
+        let mut entry = roster.get(node).cloned().ok_or_else(|| self.no_member(node))?;
         entry.subnets.retain(stays);
         entry.subnets.extend(new);
         roster.insert(entry);
@@ -562,7 +586,7 @@ impl Network {
             return Ok(next);
         }
         let range = roster.range;
-        let IpAddr::V4(base) = range.addr() else { return Err(wrong("not an IPv4 range")) };
+        let IpAddr::V4(base) = range.addr() else { return Err(no_address()) };
         let size = 1u32 << (32 - u32::from(range.prefix()));
         let used: HashSet<_> = roster.members.iter().flat_map(|e| &e.addresses).copied().collect();
         let ip = |host| IpAddr::V4(Ipv4Addr::from(u32::from(base) + host));
@@ -582,8 +606,7 @@ impl Network {
                         // Those who are here need it more than those who may come back.
                         let mut all = self.saved.left.iter().map(|l| l.address);
                         let oldest = all.find(|a| !used.contains(a));
-                        let none = || wrong("there is no address left in the network");
-                        (oldest.ok_or_else(none)?, name, next)
+                        (oldest.ok_or_else(no_address)?, name, next)
                     }
                 }
             }
@@ -596,7 +619,7 @@ impl Network {
 
     /// Signs papers for somebody in the roster. The other result is what the certificate says.
     fn issue(&mut self, node: &NodeId, now: u64) -> io::Result<(Papers, Member)> {
-        let entry = self.roster.get(node).ok_or_else(|| wrong("not a member"))?.clone();
+        let entry = self.roster.get(node).ok_or_else(|| self.no_member(node))?.clone();
         let revoked = self.revocations.revoked.get(node).copied().unwrap_or(0);
         let last = self.saved.issued.get(&node.to_string()).map_or(0, |i| i.serial).max(revoked);
         let (from, until) = (now.saturating_sub(EARLIER), now + VALIDITY);
@@ -643,9 +666,13 @@ impl Network {
         check_name(name)?;
         let mut roster = self.roster.clone();
         if roster.members.iter().any(|e| e.name == name && e.node != *node) {
-            return Err(wrong(format!("there is another member with the name {name}")));
+            let text = format!("there is another member with the name {name}");
+            return Err(wrong(Code::NameTaken, &[("name", name)], text));
         }
-        let mut entry = roster.get(node).ok_or_else(|| wrong("not a member"))?.clone();
+        let mut entry = roster.get(node).ok_or_else(|| self.no_member(node))?.clone();
+        if entry.name == name {
+            return Ok(());
+        }
         entry.name = name.into();
         roster.insert(entry);
         self.replace_roster(roster, now)
@@ -663,7 +690,8 @@ impl Network {
         self.saved.issued.insert(id.clone(), Issued { serial: last, not_after: now + VALIDITY });
         list.revoked.insert(*node, last);
         if list.revoked.len() > MAX_REVOKED {
-            return Err(wrong("too many members were removed in the last months"));
+            let text = "too many members were removed in the last months";
+            return Err(wrong(Code::TooManyRemoved, &[], text));
         }
         list.sequence = now.max(list.sequence + 1);
         let signed = self.key.revoke(&list).map_err(failed)?;
@@ -697,7 +725,18 @@ impl Network {
             e.name == text || Some(e.name.as_str()) == short || e.node.to_string() == text
         };
         let found = all.find(is_it).map(|e| e.node);
-        found.ok_or_else(|| wrong(format!("{} has no member {text:?}", self.name())))
+        found.ok_or_else(|| self.no_member(text))
+    }
+
+    /// Nothing if it is no member.
+    pub fn name_of(&self, node: &NodeId) -> String {
+        self.roster.get(node).map(|e| e.name.clone()).unwrap_or_default()
+    }
+
+    fn no_member(&self, member: impl ToString) -> io::Error {
+        let member = member.to_string();
+        let text = format!("{} has no member {member:?}", self.name());
+        wrong(Code::UnknownMember, &[("network", self.name()), ("member", &member)], text)
     }
 
     // Services
@@ -745,13 +784,13 @@ impl Network {
     pub fn create_key(&mut self, kind: KeyKind, now: u64) -> io::Result<(String, Secret)> {
         self.saved.keys.retain(|k| k.is_valid(now));
         if kind.needs_approval && kind.service.is_some() {
-            return Err(wrong(
-                "a service decides on its own. It can tell a computer to wait until somebody has \
-                 approved it there",
-            ));
+            let text = "a service decides on its own. It can tell a computer to wait until \
+                        somebody has approved it there";
+            return Err(wrong(Code::ServiceDecides, &[], text));
         }
         if self.saved.keys.len() >= MAX_KEYS {
-            return Err(wrong("there are too many keys, remove some with \"key remove\""));
+            let text = "there are too many keys, remove some with \"key remove\"";
+            return Err(wrong(Code::TooManyKeys, &[], text));
         }
         let secret = Secret::generate().map_err(failed)?;
         let hash = hash(&secret.proof().0);
@@ -774,15 +813,21 @@ impl Network {
         let before = self.saved.keys.len();
         self.saved.keys.retain(|k| k.id != id);
         if self.saved.keys.len() == before {
-            return Err(wrong(format!("{} has no key {id:?}", self.name())));
+            let args = [("network", self.name()), ("key", id)];
+            let text = format!("{} has no key {id:?}", self.name());
+            return Err(wrong(Code::UnknownKey, &args, text));
         }
         self.save()
     }
 
     /// Whether somebody with this proof means this network.
     pub fn has_key(&self, proof: &Proof) -> bool {
+        self.key_id(proof).is_some()
+    }
+
+    pub fn key_id(&self, proof: &Proof) -> Option<&str> {
         let hash = hash(&proof.0);
-        self.saved.keys.iter().any(|k| k.hash == hash)
+        self.saved.keys.iter().find(|k| k.hash == hash).map(|k| &k.id[..])
     }
 
     /// Somebody wants to join with a key. `grant` is what the service has said that the key asks
@@ -888,23 +933,32 @@ impl Network {
         self.saved.waiting.iter().filter(|w| !w.is_approved)
     }
 
+    /// One of these by its name, or the start of its ID.
+    pub fn find_waiting(&self, text: &str) -> io::Result<&Waiting> {
+        let is_id = |w: &Waiting| text.len() >= 8 && w.node.starts_with(text);
+        let is_it = |w: &&Waiting| w.name == text || is_id(w);
+        match self.waiting().filter(is_it).collect::<Vec<_>>()[..] {
+            [one] => Ok(one),
+            [] => {
+                let args = [("network", self.name()), ("computer", text)];
+                let text = format!("no computer {text:?} waits for {}", self.name());
+                Err(wrong(Code::NotWaiting, &args, text))
+            }
+            _ => {
+                let text = "several computers have this name, use the ID";
+                Err(wrong(Code::SeveralWaiting, &[], text))
+            }
+        }
+    }
+
     /// Lets a computer in that waits, or refuses this.
     pub fn approve(&mut self, text: &str, is_approved: bool) -> io::Result<()> {
-        // The start of an ID is enough.
-        let is_id = |w: &Waiting| text.len() >= 8 && w.node.starts_with(text);
-        let is_it = |w: &&mut Waiting| !w.is_approved && (w.name == text || is_id(w));
-        let mut found: Vec<_> = self.saved.waiting.iter_mut().filter(is_it).collect();
-        match &mut found[..] {
-            [one] if is_approved => one.is_approved = true,
-            [one] => {
-                let node = one.node.clone();
-                self.saved.waiting.retain(|w| w.node != node);
-            }
-            [] => {
-                let text = format!("no computer {text:?} waits for {}", self.name());
-                return Err(wrong(text));
-            }
-            _ => return Err(wrong("several computers have this name, use the ID")),
+        let node = self.find_waiting(text)?.node.clone();
+        if is_approved {
+            let all = self.saved.waiting.iter_mut().filter(|w| w.node == node);
+            all.for_each(|w| w.is_approved = true);
+        } else {
+            self.saved.waiting.retain(|w| w.node != node);
         }
         self.save()
     }

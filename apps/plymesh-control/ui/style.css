@@ -1,0 +1,71 @@
+/* Only for the web page, see `crates/plymesh-page` for the rest. */
+main { max-width: 860px; margin: 0 auto; }
+main.login { max-width: 420px; padding-top: 12vh; }
+
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 14px; }
+.top strong { font-size: 16px; }
+.top select { width: auto; max-width: 220px; }
+.top nav { display: flex; flex-wrap: wrap; gap: 2px; flex-basis: 100%; border-bottom: 1px solid var(--line); }
+.top nav a {
+  padding: 8px 12px;
+  color: var(--quiet);
+  text-decoration: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.top nav a:hover { color: var(--text); }
+.top nav a[aria-current="page"] { color: var(--text); font-weight: 600; border-color: var(--accent); }
+a { color: var(--accent); }
+
+.count {
+  display: inline-block;
+  min-width: 18px;
+  padding: 0 5px;
+  margin-left: 5px;
+  border-radius: 9px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.list > li { padding: 9px 0; border-top: 1px solid var(--line); }
+.list > li:first-child { border-top: 0; padding-top: 0; }
+.list > li:last-child { padding-bottom: 0; }
+.row.wrap { flex-wrap: wrap; }
+/* The buttons get their own line before the name has no place. */
+.row.wrap > .grow { flex: 1 1 200px; }
+.list .stack { margin-top: 8px; }
+.bad.quiet { color: var(--bad); }
+.warning p + p, .note p + p { margin-top: 4px; }
+.warning button, .note button { color: var(--text); flex: none; }
+pre { margin: 6px 0 0; padding: 8px 10px; border-radius: 7px; background: var(--back); white-space: pre-wrap; font: 13px/1.5 ui-monospace, Consolas, monospace; }
+code { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+ol { margin: 0; padding-left: 22px; }
+ol > li + li { margin-top: 8px; }
+
+.stack label.choice { display: flex; gap: 9px; align-items: flex-start; font-weight: 400; margin-bottom: 0; }
+.choice input { margin: 4px 0 0; flex: none; }
+.choice strong { display: block; }
+
+.events { display: grid; grid-template-columns: auto auto 1fr; gap: 6px 16px; }
+.events li { display: contents; }
+
+@media (max-width: 560px) {
+  .top nav a { padding: 8px 7px; }
+  .events { display: block; }
+  .events li { display: block; padding: 8px 0; border-top: 1px solid var(--line); }
+  .events li:first-child { border-top: 0; }
+  .events li > span { display: inline; margin-right: 10px; }
+  .events li > div { margin-top: 2px; }
+  /* Fingers are larger, and otherwise phones magnify the page. */
+  button { min-height: 38px; }
+  button.link { min-height: 0; }
+  input[type="text"], input[type="password"], input[type="search"], select { font-size: 16px; min-height: 38px; }
+}
+
+.block { display: block; }
+.toast { max-width: 360px; margin: 0 auto; }
+/* Only there for a moment, and it must not move the page. */
+.copied { position: fixed; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; }

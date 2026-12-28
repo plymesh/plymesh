@@ -67,6 +67,111 @@ plymesh-client network join plymesh1…
 
 地址范围自动选择，也可以用 `network create home --range 10.20.0.0/22` 指定，以后不能修改。
 
+上面和下面的命令，都可以改在[网页](#管理网页)上完成。
+
+## 管理网页
+
+设置密码之后，就可以在浏览器中管理网络，包括手机：
+
+```sh
+plymesh-control web password     # 输入两次密码；直接按回车时生成一个并显示
+plymesh-control web              # 显示网址和状态
+plymesh-control web off          # 删除密码，关闭网页，所有登录失效
+```
+
+默认只有这台电脑能打开：<http://127.0.0.1:41080/>。**没有设置密码时，没有网页，也不监听任何端口。**
+
+在 Docker 中：`docker compose -f control.compose.yaml exec control plymesh-control web password`。
+
+### 从其他电脑和手机打开
+
+程序只负责监听，在哪里监听由你决定。在 [`config.toml`](#配置) 中写上，然后重新启动：
+
+```toml
+[web]
+listen = ["0.0.0.0:41080", "[::]:41080"]     # 这台电脑的所有地址
+```
+
+| 从哪里打开 | 怎样做 |
+|---|---|
+| 网络中的其他成员（推荐） | 组网程序所在的电脑也用[客户端](client.md)加入网络，然后打开 `http://<它的名字>.home.internal:41080/`。Plymesh 已加密，不需要证书。被邀请的成员也能看到登录页，但没有密码就不能进入。只想让他们打开时，把 `listen` 写成它在网络中的地址，例如 `["10.20.0.2:41080"]` |
+| 同一局域网 | 打开 `http://192.168.1.5:41080/`。没有 HTTPS，同一局域网中的人可能看到密码 |
+| 互联网 | 保持默认的 `127.0.0.1`，由 nginx、Caddy 等提供 HTTPS，见下文 |
+
+系统的防火墙打开时，还要放行 TCP 41080。Windows 上安装时已放行这个程序。
+
+### 使用 nginx 或 Caddy
+
+Caddy 自动申请证书：
+
+```caddyfile
+control.example.com {
+    reverse_proxy 127.0.0.1:41080
+}
+```
+
+nginx：
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name control.example.com;
+    ssl_certificate     /etc/ssl/control.example.com.pem;
+    ssl_certificate_key /etc/ssl/control.example.com.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:41080;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+```
+
+然后在 `config.toml` 中写上它的地址，也可以是一个范围，例如 `172.16.0.0/12`：
+
+```toml
+[web]
+proxies = ["127.0.0.1"]
+```
+
+不写时，所有访问者看起来都来自同一个地址：一个人猜错密码，其他人也要等待。只写你自己的反向代理，因为程序会相信它说的地址。
+
+也可以放在子目录下，页面不需要其他设置。但同一网站的其他页面能读到浏览器保存的登录状态，因此最好使用单独的域名：
+
+```nginx
+location /plymesh/ {
+    proxy_pass http://127.0.0.1:41080/;          # 最后的 / 不能少
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+```
+
+```caddyfile
+example.com {
+    redir /plymesh /plymesh/
+    handle_path /plymesh/* {
+        reverse_proxy 127.0.0.1:41080
+    }
+}
+```
+
+### 密码和登录
+
+- 只有一个密码，知道它的人可以管理所有网络。至少 12 个字符。
+- 关闭网页一小时后，或登录 12 小时后，要重新登录。选择“记住这个浏览器”后是 30 天。
+- 同一个地址输错 5 次后，要等 1 分钟，以后每次加倍，最多 15 分钟。已登录的浏览器不受影响。
+- 忘记密码时，用 `web password` 重新设置，所有浏览器都要重新登录。
+- 网页不能修改 `config.toml`，也不能导出网络的密钥。
+
+### 操作记录
+
+谁在什么时候做了什么，在网页的“记录”中，或者用命令查看：
+
+```sh
+plymesh-control events           # 最近 50 条，时间为 UTC
+plymesh-control events 500
+```
+
+其中有命令和网页的操作、成员的加入和离开、登录和错误的密码，没有任何 key、令牌和密码。它保存在目录的 `events.jsonl` 中，满 1 MiB 后换新文件，保留一个旧的。能修改目录的人也能修改它。
+
 ## 谁可以加入
 
 加入 key 决定谁可以加入。可以同时有几个，各自移除：
@@ -150,7 +255,7 @@ plymesh-control key create home --auth login
 - **检查签名**：请求头 `Plymesh-Signature` 是 `HMAC-SHA256(secret, 时间戳 || 内容)` 的十六进制，时间戳在 `Plymesh-Timestamp` 中，单位为秒。请拒绝签名错误或时间相差超过一分钟的请求，否则任何人都能冒充组网程序。
 - `node` 已经过验证，不能伪造。请让一次性的凭证只对第一个使用它的 `node` 有效，并允许它重复询问，因为回答可能没有送到。
 - **登录页面要显示电脑的名字和 `node` 的开头**，并提醒用户只在自己发起时才继续。否则有人可以把自己的登录网址发给同事，用同事的账号加入。
-- **拒绝只能用 `"allow": false`**。对 `renew` 这样回答，成员立即被移除，以后要重新加入，得到新的地址；原因在它再次加入时才显示。对 `renew` 不需要回答等待，这样的回答只会让组网程序一分钟后再问。
+- **拒绝只能用 `"allow": false`**。对 `renew` 这样回答，成员立即被移除，以后要重新加入；原因在它再次加入时才显示。对 `renew` 不需要回答等待，这样的回答只会让组网程序一分钟后再问。
 - **服务中断时**（没有回应、证书错误、状态不是 200 或回答有误），已加入的电脑不受影响，要加入的电脑继续等待。中断很久时，成员用到证明失效为止，即 60 到 180 天。从配置中删除 `[[auth]]` 也算中断；不再需要服务时，请让成员用另一个 key 再加入一次，名字和地址不变。
 - 请忽略不认识的字段，对不认识的 `event` 回答 200 和 `{}`，以后的版本可能增加。
 - `timeout_ms` 默认 3000，最多 5000。服务的证书必须由系统信任的机构签发；使用自己的机构时，把它加入系统的证书，或用环境变量 `SSL_CERT_FILE` 指定。
@@ -166,6 +271,7 @@ plymesh-control member remove home laptop
 ```
 
 - 被移除的电脑立即与在线的成员断开。不在线的成员在下次连上组网程序或任何一个成员时得知，在此之前仍可能接受它。
+- 离开或被移除的电脑在 90 天内重新加入时，得到原来的地址和名字。网段快用完时，先收回最早离开的。
 - 它用过的 key 还有效时，它可以再次加入。移除时会提示是哪个 key。由自己的服务决定的 key，还要服务同意。
 - 成员证明的有效期是 180 天，自动续期。组网程序连续关闭不超过 60 天，就没有影响。
 
@@ -209,7 +315,7 @@ plymesh-control relay remove home relay.example.com:443
 
 ## 配置
 
-目录中的 `config.toml` 只有端口、代理、日志和自己的服务，第一次运行时自动写入，[内容](../../deploy/plymesh-control.toml)包括说明。修改后再运行一次 `service install`，或重新启动 `run`。
+目录中的 `config.toml` 只有端口、代理、日志、网页的监听地址和自己的服务，第一次运行时自动写入，[内容](../../deploy/plymesh-control.toml)包括说明。修改后再运行一次 `service install`，或重新启动 `run`。
 
 自己运行 `plymesh-control run` 时，目录是：
 
@@ -230,6 +336,7 @@ plymesh-control relay remove home relay.example.com:443
 | 现象 | 原因 |
 |---|---|
 | `plymesh-control is not running` | 先[安装](#安装)，或运行 `plymesh-control run`，并使用同一个用户和目录 |
+| 浏览器打不开网页 | 用 `plymesh-control web` 查看是否设置了密码、监听哪些地址，以及监听失败的原因 |
 | `status` 中的中继显示 `does not accept the token` 等 | 令牌错误，或中继的 `[[group]]` 中没有这个网络的 ID |
 | 加入时 `cannot reach the other computer` | 组网程序没有运行，或者不在同一局域网又没有中继 |
 | 加入时 `no relay can be used` | 那台电脑连不上中继，通常是网络或防火墙拦截了中继的端口 |

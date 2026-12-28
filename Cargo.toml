@@ -21,6 +21,9 @@ publish = false
 
 [workspace.dependencies]
 aws-lc-rs = "1.20"
+http-body-util = "0.1"
+hyper = { version = "1.13", features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 if-addrs = "0.16"
 libc = "0.2"
 plymesh = { path = "crates/plymesh", version = "0.0.0" }
@@ -30,6 +33,7 @@ plymesh-local = { path = "crates/plymesh-local", version = "0.0.0" }
 plymesh-netstack = { path = "crates/plymesh-netstack", version = "0.0.0" }
 plymesh-network = { path = "crates/plymesh-network", version = "0.0.0" }
 plymesh-system = { path = "crates/plymesh-system", version = "0.0.0" }
+plymesh-page = { path = "crates/plymesh-page", version = "0.0.0" }
 plymesh-proto = { path = "crates/plymesh-proto", version = "0.0.0" }
 plymesh-udp = { path = "crates/plymesh-udp", version = "0.0.0" }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

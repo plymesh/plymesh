@@ -16,7 +16,7 @@ use plymesh::{
 use plymesh_network::messages::{self as msg, Join, Rejection, Wait};
 use plymesh_network::{Member, NetworkId, NetworkRelay, Subnet, range};
 use plymesh_system::commands::{Listener, Local, Published};
-use plymesh_system::files::{Lock, create_private, error, random, read, write, wrong};
+use plymesh_system::files::{self, Lock, create_private, error, random, read, write};
 use plymesh_system::lock;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -26,7 +26,10 @@ use tracing::{debug, info, warn};
 use crate::auth::{Answer, Event, Grant, Services};
 use crate::commands;
 use crate::config::Config;
+use crate::events::{Action, By, Deed, Events, Source};
+use crate::message::{Code, Message, wrong};
 use crate::network::{Admitted, Approval, Decision, KeyKind, NETWORK_FILE, Network, Standing};
+use crate::web::{self, Web};
 
 pub const PROGRAM: &str = "plymesh-control";
 const KEY_FILE: &str = "key";
@@ -125,6 +128,8 @@ pub struct Control {
     changed: watch::Sender<()>,
     services: Services,
     asking: Semaphore,
+    pub events: Arc<Events>,
+    pub web: Web,
 }
 
 /// The program as long as it runs. Dropping it is like a crash.
@@ -140,7 +145,7 @@ fn key(directory: &Path) -> io::Result<SecretKey> {
     let path = directory.join(KEY_FILE);
     if let Some(text) = read(&path)? {
         let key = SecretKey::from_secret_str(text.trim());
-        return key.map_err(|e| error(&path, &wrong(e.to_string())));
+        return key.map_err(|e| error(&path, &files::wrong(e.to_string())));
     }
     let key = SecretKey::generate().map_err(io::Error::other)?;
     write(&path, key.to_secret_string().as_bytes())?;
@@ -207,6 +212,7 @@ impl Running {
         let endpoint = start_endpoint(directory, config)?;
         let own = endpoint.node_id();
         info!(node = %own, "started");
+        let events = Arc::new(Events::new(directory));
         let control = Arc::new(Control {
             directory: directory.join(DIRECTORY),
             own,
@@ -220,6 +226,8 @@ impl Running {
             changed: watch::Sender::new(()),
             services,
             asking: Semaphore::new(MAX_ASKING),
+            web: Web::new(directory, config.web.clone(), events.clone()),
+            events,
         });
         for (service, problem) in control.services() {
             if let Some(problem) = problem {
@@ -235,6 +243,7 @@ impl Running {
         tasks.spawn(control.clone().keep_current());
         tasks.spawn(control.clone().keep_asking());
         tasks.spawn(commands::serve(control.clone(), listener));
+        tasks.spawn(web::serve(control.clone()));
         Ok(Self { control, lock, published, tasks })
     }
 
@@ -325,6 +334,7 @@ impl Control {
                 }
             }
             self.refresh();
+            self.web.report_failures();
             let next = Instant::now() + CHECK;
             let mut addresses = self.addresses();
             while Instant::now() < next {
@@ -397,13 +407,17 @@ impl Control {
             let mut all = lock(&self.all);
             let network = all.iter_mut().find(|n| n.id == id);
             let network = network.filter(|n| n.is_current(&node, &approval));
-            network.map(|n| n.remove(&node, now()))
+            network.map(|n| {
+                let deed = Deed::new(Action::MemberRemoved).object(n.name_of(&node)).node(node);
+                n.remove(&node, now()).map(|_| deed.detail(user.as_ref()))
+            })
         };
         match removed {
             None => {}
             Some(Err(error)) => warn!(%node, network, %error, "cannot remove a member"),
-            Some(Ok(_)) => {
+            Some(Ok(deed)) => {
                 info!(%node, network, service, user, reason, "a member was removed by a service");
+                self.events.add(now(), By::new(Source::Service, service), Some(network), deed);
                 self.dismiss(id, node).await;
             }
         }
@@ -470,7 +484,7 @@ impl Control {
             msg::JOIN => self.on_join(&visitor, &body, &mut send).await,
             msg::HELLO => self.on_hello(&visitor, &body, &mut send, &mut recv).await,
             msg::LEAVE => self.on_leave(&visitor, &body, &mut send).await,
-            _ => Err(wrong("a stream starts with another message")),
+            _ => Err(files::wrong("a stream starts with another message")),
         };
         if let Err(error) = result {
             debug!(node = %visitor.connection.peer(), %error, "a stream has failed");
@@ -563,12 +577,23 @@ impl Control {
         let Some(network) = all.iter_mut().find(|n| Some(n.id) == id) else {
             return Decision::Deny(Rejection::Key);
         };
+        let is_new = network.roster.get(&node).is_none();
+        // With the last question, the key may have gone.
+        let key = network.key_id(&join.proof).map(str::to_owned);
         let decision = network.ask(node, &join.proof, &join.computer, grant, is_first, now());
         let name = network.name();
         match &decision {
             Decision::Allow(_) => {
                 let user = network.approval(&node).and_then(|a| a.user.as_deref());
                 info!(%node, network = name, user, "a computer has joined");
+                if is_new {
+                    let by = match network.approval(&node) {
+                        Some(a) => By::new(Source::Service, &a.service),
+                        None => By { source: Source::Key, who: key },
+                    };
+                    let deed = Deed::new(Action::MemberJoined).object(network.name_of(&node));
+                    self.events.add(now(), by, Some(name.into()), deed.node(node).detail(user));
+                }
             }
             Decision::Wait(_) if is_first => info!(%node, network = name, "a computer waits"),
             _ => {}
@@ -620,8 +645,10 @@ impl Control {
         if matches!(standing, Some(Standing::Member(_))) {
             let mut all = lock(&self.all);
             if let Some(network) = all.iter_mut().find(|n| n.id == id) {
+                let deed = Deed::new(Action::MemberLeft).object(network.name_of(&node)).node(node);
                 network.remove(&node, now())?;
                 info!(%node, network = network.name(), "a member has left");
+                self.events.add(now(), By::MEMBER, Some(network.name().into()), deed);
             }
         }
         msg::write(send, msg::DONE, &[]).await?;
@@ -756,7 +783,7 @@ impl Control {
             let is_new = {
                 let mut all = lock(&self.all);
                 let network = all.iter_mut().find(|n| n.id == id);
-                let network = network.ok_or_else(|| wrong("the network is gone"))?;
+                let network = network.ok_or_else(gone)?;
                 match kind {
                     msg::HAVE => {
                         let has = msg::get_sequences(&body).map_err(io::Error::other)?;
@@ -798,8 +825,11 @@ impl Control {
 
     fn with<T>(&self, name: &str, f: impl FnOnce(&mut Network) -> io::Result<T>) -> io::Result<T> {
         let mut all = lock(&self.all);
-        let network = all.iter_mut().find(|n| n.name() == name || n.id.to_string() == name);
-        f(network.ok_or_else(|| wrong(format!("there is no network {name:?}")))?)
+        let network = all.iter_mut().find(|n| n.is_called(name));
+        f(network.ok_or_else(|| {
+            let text = format!("there is no network {name:?}");
+            wrong(Code::UnknownNetwork, &[("network", name)], text)
+        })?)
     }
 
     /// The same if something changes.
@@ -842,10 +872,11 @@ impl Control {
     pub fn create(&self, name: &str, range: Option<&str>) -> io::Result<NetworkId> {
         let mut all = lock(&self.all);
         if all.iter().any(|n| n.name() == name) {
-            return Err(wrong(format!("there is a network {name:?} already")));
+            let text = format!("there is a network {name:?} already");
+            return Err(wrong(Code::NetworkExists, &[("network", name)], text));
         }
         let range = match range {
-            Some(range) => range::parse(range).map_err(wrong)?,
+            Some(range) => range::parse(range).map_err(|e| wrong(Code::BadRange, &[], e))?,
             None => {
                 let known = all.iter().map(|n| (n.roster.range.addr(), n.roster.range.prefix()));
                 let used: Vec<_> = known.chain(local_networks()).collect();
@@ -854,7 +885,7 @@ impl Control {
                     found = found.or(range::choose(random()?, &used));
                 }
                 let text = "all of 10.0.0.0/8 is in use, choose a range with --range";
-                found.ok_or_else(|| wrong(text))?
+                found.ok_or_else(|| wrong(Code::NoRangeLeft, &[], text))?
             }
         };
         let new = Network::create(&self.directory, self.own, name, range, now())?;
@@ -869,16 +900,20 @@ impl Control {
     /// Without its key, nobody can change the network any more.
     pub fn delete(&self, name: &str, is_forced: bool) -> io::Result<()> {
         let id = self.with(name, |n| match n.roster.members.len() {
-            count if count > 0 && !is_forced => Err(wrong(format!(
-                "{name} has {count} members. They stay connected until their certificates end, \
-                 but nobody can change the network any more. Use --force if you want that"
-            ))),
+            count if count > 0 && !is_forced => {
+                let text = format!(
+                    "{name} has {count} members. They stay connected until their certificates \
+                     end, but nobody can change the network any more. Use --force if you want that"
+                );
+                let args = [("network", name), ("count", &count.to_string())];
+                Err(wrong(Code::HasMembers, &args, text))
+            }
             _ => Ok(n.id),
         })?;
         let network = {
             let mut all = lock(&self.all);
             let i = all.iter().position(|n| n.id == id);
-            all.remove(i.ok_or_else(|| wrong("the network is gone"))?)
+            all.remove(i.ok_or_else(gone)?)
         };
         let result = network.delete();
         self.refresh();
@@ -891,9 +926,10 @@ impl Control {
         name: &str,
         text: &str,
         token: Option<String>,
-    ) -> io::Result<Vec<String>> {
+    ) -> io::Result<Vec<Message>> {
         let addr: RelayAddr = text.parse().map_err(|e| {
-            wrong(format!("{e}. A relay is <ID>@<host>:<port>, see \"plymesh-relay id\""))
+            let text = format!("{e}. A relay is <ID>@<host>:<port>, see \"plymesh-relay id\"");
+            wrong(Code::BadRelay, &[], text)
         })?;
         let RelayAddr { node, hosts, .. } = addr.clone();
         let relay = NetworkRelay { node, hosts, token };
@@ -913,19 +949,25 @@ impl Control {
             let stranded = n.stranded_without(&node);
             if !stranded.is_empty() && !is_forced {
                 let names = stranded[..stranded.len().min(20)].join(", ");
-                let text = match n.roster.relays.len() {
-                    1 => format!(
-                        "this is the only relay. Without it, members find each other only in the \
-                         same local network. Add another one first, or use --force. This is about \
-                         {names}"
+                let (code, text) = match n.roster.relays.len() {
+                    1 => (
+                        Code::OnlyRelay,
+                        format!(
+                            "this is the only relay. Without it, members find each other only in \
+                             the same local network. Add another one first, or use --force. This \
+                             is about {names}"
+                        ),
                     ),
-                    _ => format!(
-                        "these computers do not know another relay yet, because they have not \
-                         been connected since it was added: {names}. They could not come back. \
-                         Wait for them, or use --force"
+                    _ => (
+                        Code::StrandedMembers,
+                        format!(
+                            "these computers do not know another relay yet, because they have not \
+                             been connected since it was added: {names}. They could not come \
+                             back. Wait for them, or use --force"
+                        ),
                     ),
                 };
-                return Err(wrong(text));
+                return Err(wrong(code, &[("members", &names)], text));
             }
             n.remove_relay(&node, now())
         })
@@ -936,15 +978,16 @@ impl Control {
         &self,
         name: &str,
         kind: KeyKind,
-    ) -> io::Result<(String, String, Vec<String>)> {
+    ) -> io::Result<(String, String, Vec<Message>)> {
         let service = kind.service.clone();
         if let Some(service) = &service
             && !self.services.names().any(|n| n == service)
         {
-            return Err(wrong(format!(
+            let text = format!(
                 "there is no service {service:?}. Add it to config.toml as [[auth]], and start \
                  this program again"
-            )));
+            );
+            return Err(wrong(Code::UnknownService, &[("service", service)], text));
         }
         let (id, relays, network) = self.with(name, |n| {
             let (id, secret) = n.create_key(kind, now())?;
@@ -961,10 +1004,12 @@ impl Control {
         if let Some(service) = &service
             && let Err(e) = self.services.check(service, name).await
         {
-            notes.push(format!(
+            let text = format!(
                 "the service {service:?} does not work: {e}. Until it does, nobody can join with \
                  this key"
-            ));
+            );
+            let args = [("service", &service[..]), ("reason", &e)];
+            notes.push(Message::new(Code::ServiceFails, &args, text));
         }
         Ok((code, id, notes))
     }
@@ -974,7 +1019,7 @@ impl Control {
         secret: Secret,
         relays: &[NetworkRelay],
         network: &NetworkId,
-    ) -> io::Result<(String, Vec<String>)> {
+    ) -> io::Result<(String, Vec<Message>)> {
         let made = self.endpoint.make_code(secret, relays.iter().map(address), ANSWER).await;
         let (code, unusable) = made.map_err(io::Error::other)?;
         let blame = |(addr, reason): Unusable| {
@@ -984,16 +1029,18 @@ impl Control {
         let mut notes: Vec<_> = unusable.into_iter().filter_map(blame).collect();
         if code.relays.is_empty() {
             if !relays.is_empty() {
-                return Err(io::Error::other(notes.join("\n")));
+                // The first one is enough to start with, but the text has them all.
+                let all: Vec<_> = notes.iter().map(ToString::to_string).collect();
+                let first = notes.swap_remove(0);
+                return Err(Message { text: all.join("\n"), ..first }.error(io::ErrorKind::Other));
             }
             if code.direct.is_empty() {
-                return Err(wrong("a relay is necessary, see \"relay add\""));
+                let text = "a relay is necessary, see \"relay add\"";
+                return Err(wrong(Code::NeedsRelay, &[], text));
             }
-            notes.push(
-                "there is no relay, so computers can only join from the same local network, or if \
-                 this one has a public address. See \"relay add\""
-                    .into(),
-            );
+            let text = "there is no relay, so computers can only join from the same local network, \
+                        or if this one has a public address. See \"relay add\"";
+            notes.push(Message::new(Code::NoRelay, &[], text));
         }
         Ok((code.encode().map_err(io::Error::other)?.to_string(), notes))
     }
@@ -1032,7 +1079,8 @@ impl Control {
     }
 
     pub fn agree(&self, name: &str, member: &str, subnet: &str, is_agreed: bool) -> io::Result<()> {
-        let subnet: Subnet = range::parse_subnet(subnet).map_err(wrong)?;
+        let subnet: Subnet = range::parse_subnet(subnet)
+            .map_err(|e| wrong(Code::BadSubnet, &[("subnet", subnet)], e))?;
         self.change(name, |n| n.agree(&n.find(member)?, subnet, is_agreed, now()))
     }
 }
@@ -1061,22 +1109,40 @@ fn address(relay: &NetworkRelay) -> RelayAddr {
     addr
 }
 
+fn gone() -> io::Error {
+    io::Error::other("the network is gone")
+}
+
 /// Why computers cannot join through a relay, and what to do about it.
-fn blame(relay: &NetworkRelay, reason: Option<Refusal>, network: &NetworkId) -> String {
-    let name = relay.hosts.join(",");
+fn blame(relay: &NetworkRelay, reason: Option<Refusal>, network: &NetworkId) -> Message {
+    let name = &relay.hosts.join(",")[..];
+    let network = &network.to_string()[..];
     match reason {
-        None => format!(
-            "relay {name} does not answer. Check whether it runs, and whether a firewall blocks \
-             its port for UDP and TCP"
-        ),
-        Some(Refusal::NotAllowed) if relay.token.is_none() => format!(
-            "relay {name} does not accept this network yet. Its configuration needs\n\n\
-             [[group]]\nissuer = \"{network}\"\n"
-        ),
-        Some(Refusal::NotAllowed) => format!(
-            "relay {name} does not accept the token, or does not let nodes with it have guests. \
-             See docs/app/relay.md"
-        ),
-        Some(reason) => format!("relay {name}: {reason}"),
+        None => {
+            let text = format!(
+                "relay {name} does not answer. Check whether it runs, and whether a firewall \
+                 blocks its port for UDP and TCP"
+            );
+            Message::new(Code::RelaySilent, &[("relay", name)], text)
+        }
+        Some(Refusal::NotAllowed) if relay.token.is_none() => {
+            let text = format!(
+                "relay {name} does not accept this network yet. Its configuration needs\n\n\
+                 [[group]]\nissuer = \"{network}\"\n"
+            );
+            Message::new(Code::RelayNeedsGroup, &[("relay", name), ("network", network)], text)
+        }
+        Some(Refusal::NotAllowed) => {
+            let text = format!(
+                "relay {name} does not accept the token, or does not let nodes with it have \
+                 guests. See docs/app/relay.md"
+            );
+            Message::new(Code::RelayRefusesToken, &[("relay", name)], text)
+        }
+        Some(reason) => {
+            let reason = &reason.to_string()[..];
+            let args = [("relay", name), ("reason", reason)];
+            Message::new(Code::RelayFails, &args, format!("relay {name}: {reason}"))
+        }
     }
 }

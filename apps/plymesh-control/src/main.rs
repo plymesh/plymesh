@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::{env, io};
@@ -5,11 +6,13 @@ use std::{env, io};
 use plymesh_control::commands::{Command, KeyStatus, NetworkStatus, Reply, Request};
 use plymesh_control::config::Config;
 use plymesh_control::control::{PROGRAM, Running};
+use plymesh_control::events::{Action, Event, Source};
 use plymesh_control::network::KeyKind;
 use plymesh_control::service::{self, SERVICE};
+use plymesh_control::web::{MIN_LENGTH, WebStatus};
 use plymesh_system::commands::{Local, Running as Commands};
-use plymesh_system::files::{create_private, wrong};
-use plymesh_system::{logging, stopped};
+use plymesh_system::files::{create_private, random, wrong};
+use plymesh_system::{logging, stopped, terminal};
 
 const USAGE: &str = "\
 Usage: plymesh-control [--dir <directory>] <command>
@@ -47,6 +50,12 @@ Usage: plymesh-control [--dir <directory>] <command>
   route approve <network> <member> <ip>/<bits> [--stop]
                                      Let others use a local network that a member offers, or not
                                      any more
+
+  events [<count>]                   Show what was done, and by whom
+
+  web                                Show where the web page is
+  web password                       Set its password. Without one, there is no page
+  web off                            Remove the password, and the page with it
 
   --version";
 
@@ -131,6 +140,8 @@ enum Show<'a> {
     Keys(Option<&'a str>),
     Members(Option<&'a str>),
     Routes(Option<&'a str>),
+    Events,
+    Web,
     /// Or of another command.
     Text(&'a str),
 }
@@ -227,6 +238,17 @@ async fn execute(directory: Option<PathBuf>, args: &[&str]) -> io::Result<bool> 
             let (network, member, subnet) = (text(network), text(member), text(subnet));
             (Command::ApproveSubnet { network, member, subnet, stop }, Show::Text(""))
         }
+        ["events"] => (Command::Events { count: 50 }, Show::Events),
+        ["events", count] => match count.parse() {
+            Ok(count) => (Command::Events { count }, Show::Events),
+            Err(_) => return Ok(false),
+        },
+        ["web"] => (Command::WebStatus, Show::Web),
+        // The user should not have to choose one if nothing runs, so it is asked for later.
+        ["web", "password"] => {
+            (Command::SetPassword { password: String::new(), current: None }, Show::Web)
+        }
+        ["web", "off"] => (Command::WebOff, Show::Text("")),
         _ => return Ok(false),
     };
     let directory = match directory {
@@ -234,10 +256,15 @@ async fn execute(directory: Option<PathBuf>, args: &[&str]) -> io::Result<bool> 
         None => service::directory().await?,
     };
     let running = Commands::load(&directory, PROGRAM)?;
+    let mut command = command;
+    if let Command::SetPassword { password, .. } = &mut command {
+        running.is_there().await?;
+        *password = choose_password()?;
+    }
     let request = Request { own: running.secret.clone(), command };
     let reply: Reply = running.ask(&request, |_| true).await?;
     if let Some(error) = reply.error {
-        return Err(io::Error::other(error));
+        return Err(io::Error::other(error.text));
     }
     for note in &reply.notes {
         eprintln!("note: {note}");
@@ -255,6 +282,8 @@ async fn execute(directory: Option<PathBuf>, args: &[&str]) -> io::Result<bool> 
         Show::Keys(name) => print_keys(&chosen(name)?),
         Show::Members(name) => print_members(&chosen(name)?),
         Show::Routes(name) => print_routes(&chosen(name)?),
+        Show::Events => reply.events.iter().rev().for_each(print_event),
+        Show::Web => print_web(&reply.web.unwrap_or_default()),
         Show::Text(before) => {
             let words = [before, reply.text.as_deref().unwrap_or_default()];
             let line = words.into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
@@ -281,7 +310,8 @@ fn print_status(reply: &Reply) {
             println!("  {requests} subnets are not approved, see \"route list\"");
         }
         for r in &n.relays {
-            println!("  relay {}  {}", r.address, r.error.as_deref().unwrap_or("connected"));
+            let state = r.error.as_ref().map_or("connected", |e| &e.text);
+            println!("  relay {}  {}", r.address, state);
         }
         if n.relays.is_empty() {
             println!("  no relay, see \"relay add\"");
@@ -340,7 +370,7 @@ fn print_members(networks: &[&NetworkStatus]) {
         println!("{}  {}", n.name, n.range);
         for m in &n.members {
             let address = m.addresses.first().map_or("", String::as_str);
-            let route = m.route.as_deref().unwrap_or("offline");
+            let route = m.route.as_ref().map_or("offline".to_owned(), ToString::to_string);
             let user = m.user.as_ref().map(|u| format!(", user {u}")).unwrap_or_default();
             println!("  {:<20} {address:<15} {route}{user}", m.name);
         }
@@ -368,6 +398,129 @@ fn print_routes(networks: &[&NetworkStatus]) {
     }
 }
 
+/// Asks the user for a new password, or makes one.
+fn choose_password() -> io::Result<String> {
+    if !terminal::is_there() {
+        // From another program, which knows what it wants.
+        return terminal::read_password("");
+    }
+    let text = format!("New password, at least {MIN_LENGTH} characters, or Enter to get one: ");
+    let first = terminal::read_password(&text)?;
+    if first.is_empty() {
+        let password = new_password()?;
+        println!("The password is {password}");
+        return Ok(password);
+    }
+    match terminal::read_password("The same again: ")? == first {
+        true => Ok(first),
+        false => Err(wrong("these are two different passwords, nothing has changed")),
+    }
+}
+
+/// Such as `x7k2m-9qpwz-4hd8r-tn3vc`, with 100 random bits.
+fn new_password() -> io::Result<String> {
+    // Without those that look the same.
+    const LETTERS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    let letters = random::<20>()?.map(|b| char::from(LETTERS[usize::from(b) % LETTERS.len()]));
+    let groups: Vec<_> = letters.chunks(5).map(|c| c.iter().collect::<String>()).collect();
+    Ok(groups.join("-"))
+}
+
+fn print_web(web: &WebStatus) {
+    if !web.has_password {
+        println!("there is no web page, set a password with \"web password\"");
+        return;
+    }
+    let is_everywhere = |p: &SocketAddr| p.ip().is_unspecified();
+    for p in &web.places {
+        let port = p.address.port();
+        match &p.error {
+            Some(error) => println!("cannot listen on {}: {error}", p.address),
+            None if is_everywhere(&p.address) => {
+                let kind = if p.address.is_ipv4() { "IPv4" } else { "IPv6" };
+                println!("http://<any {kind} address of this computer>:{port}/");
+            }
+            None => println!("http://{}/", p.address),
+        }
+    }
+    if web.places.is_empty() {
+        println!("the configuration has no address where to listen");
+    }
+    match web.logins {
+        0 => println!("nobody is logged in"),
+        1 => println!("1 browser is logged in"),
+        n => println!("{n} browsers are logged in"),
+    }
+    if web.places.iter().any(|p| !p.address.ip().is_loopback()) {
+        println!(
+            "\nnote: without HTTPS, others in the same local network may be able to see the \
+             password. It is safe through a Plymesh network, or with a proxy that has HTTPS"
+        );
+    }
+}
+
+/// Such as `2026-12-28 09:15`.
+fn date(time: u64) -> String {
+    let (mut day, minute) = (time / 86_400, time % 86_400 / 60);
+    let is_leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let mut year = 1970;
+    while day >= 365 + u64::from(is_leap(year)) {
+        day -= 365 + u64::from(is_leap(year));
+        year += 1;
+    }
+    let february = 28 + u64::from(is_leap(year));
+    let mut month = 1;
+    for days in [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if day < days {
+            break;
+        }
+        day -= days;
+        month += 1;
+    }
+    let (hour, minute) = (minute / 60, minute % 60);
+    format!("{year}-{month:02}-{:02} {hour:02}:{minute:02}", day + 1)
+}
+
+fn print_event(event: &Event) {
+    let object = event.deed.object.as_deref().unwrap_or_default();
+    let detail = event.deed.detail.as_deref();
+    let with = |before: &str| detail.map(|d| format!("{before}{d}")).unwrap_or_default();
+    let what = match event.deed.action {
+        Action::NetworkCreated => "created the network".into(),
+        Action::NetworkRemoved => "removed the network".into(),
+        Action::RelayAdded => format!("added the relay {object}"),
+        Action::RelayRemoved => format!("removed the relay {object}"),
+        Action::KeyCreated => format!("created the key {object}"),
+        Action::KeyRemoved => format!("removed the key {object}"),
+        Action::ComputerApproved => format!("approved {object}"),
+        Action::ComputerRefused => format!("refused {object}"),
+        Action::MemberJoined => format!("{object} has joined{}", with(", user ")),
+        Action::MemberLeft => format!("{object} has left"),
+        Action::MemberRemoved => format!("removed {object}{}", with(", user ")),
+        Action::MemberRenamed => format!("renamed {object}{}", with(" to ")),
+        Action::SubnetApproved => format!("approved {object}{}", with(" behind ")),
+        Action::SubnetStopped => format!("stopped {object}{}", with(" behind ")),
+        Action::LoggedIn => "logged in".into(),
+        Action::LoginFailed => format!("used a wrong password{}", with(", times: ")),
+        Action::LoggedOut => "logged out".into(),
+        Action::LoginsEnded => "ended all logins".into(),
+        Action::PasswordSet => "set the password of the web page".into(),
+        Action::PasswordRemoved => "turned the web page off".into(),
+        Action::Other => "did something that this version does not know".into(),
+    };
+    let source = match event.by.source {
+        Source::Command => "command",
+        Source::Web => "web page",
+        Source::Key => "key",
+        Source::Service => "service",
+        Source::Member => "member",
+        Source::Other => "other",
+    };
+    let who = event.by.who.as_ref().map(|w| format!(" {w}")).unwrap_or_default();
+    let network = event.network.as_ref().map(|n| format!("{n}: ")).unwrap_or_default();
+    println!("{} UTC  {:<24} {network}{what}", date(event.time), format!("{source}{who}"));
+}
+
 async fn run(directory: &Path) -> io::Result<()> {
     create_private(directory)?;
     Config::prepare(directory);
@@ -381,4 +534,29 @@ async fn run(directory: &Path) -> io::Result<()> {
     stopped.await;
     running.stop().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_are_right() {
+        for (time, expected) in [
+            (0, "1970-01-01 00:00"),
+            (951_782_400, "2000-02-29 00:00"),
+            (1_798_761_599, "2026-12-31 23:59"),
+            (1_798_761_600, "2027-01-01 00:00"),
+            (4_107_542_400, "2100-03-01 00:00"),
+        ] {
+            assert_eq!(date(time), expected);
+        }
+    }
+
+    #[test]
+    fn passwords_are_different() {
+        let password = new_password().unwrap();
+        assert!(password.len() == 23 && password.len() >= MIN_LENGTH);
+        assert_ne!(password, new_password().unwrap());
+    }
 }

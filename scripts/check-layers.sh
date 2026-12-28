@@ -80,11 +80,20 @@ fi
 # Rule 9: the interface is not a node.
 tree=$(cargo tree -p plymesh-desktop -e normal,build --all-features --target all --prefix none)
 if hits=$(grep -E "$forbidden|^plymesh(-[a-z-]+)? " <<<"$tree" |
-  grep -vE '^plymesh-(desktop|client-commands|system|local) '); then
+  grep -vE '^plymesh-(desktop|client-commands|page|system|local) '); then
   echo "error: plymesh-desktop must not depend on:" >&2
   sort -u <<<"$hits" >&2
   fail=1
 fi
+
+# Rule 10: only the program that manages networks has a web server.
+for package in plymesh plymesh-relay plymesh-client; do
+  tree=$(cargo tree -p "$package" -e normal,build --all-features --target all --prefix none)
+  if grep -qE '^hyper ' <<<"$tree"; then
+    echo "error: $package must not depend on hyper" >&2
+    fail=1
+  fi
+done
 
 [[ $fail -eq 0 ]] && echo "layer check passed"
 exit "$fail"

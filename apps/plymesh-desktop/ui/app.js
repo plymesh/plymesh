@@ -1,5 +1,6 @@
 // What the window shows. Everything from others only becomes text.
-import { html, render, useEffect, useRef, useState } from "./vendor/preact.js";
+import { Switch, Title, isChinese, known, say, speak, t } from "./shared/parts.js";
+import { html, render, useEffect, useRef, useState } from "./shared/preact.js";
 
 const invoke = window.__TAURI__.core.invoke;
 const PAUSE = 2000;
@@ -9,39 +10,10 @@ const SOON = 30;
 
 let chosen;
 
-/** Values can contain brackets, too, so it only looks once. */
-const fill = (text, args) => text.replace(/\{(\w+)\}/g, (_, name) => args?.[name] ?? "?");
-const t = (key, args) => fill(chosen.texts.texts[key] ?? key, args);
-/** The text in English, if there is no other. */
-const say = ({ code, args, text }) => {
-  const known = chosen.texts.texts[`message.${code}`];
-  return known === undefined ? text : fill(known, args);
-};
-const isChinese = () => chosen.texts.language === "zh";
 const because = (cause) => (cause && isChinese() ? `：${say(cause)}` : "");
 
 /** Errors of the program itself are only texts. */
 const asMessage = (e) => (e?.text ? e : { code: "other", text: String(e?.message ?? e) });
-
-function Title({ children, onBack, hasFocus = true }) {
-  const title = useRef();
-  // So that a screen reader tells where the user is now.
-  useEffect(() => { if (hasFocus) title.current.focus(); }, []);
-  return html`<div class="head">
-    ${onBack && html`<button onClick=${onBack}>${t("back")}</button>`}
-    <h1 ref=${title} tabindex="-1">${children}</h1>
-  </div>`;
-}
-
-function Switch({ id, label, isOn, isBusy, onChange }) {
-  return html`<input type="checkbox" role="switch" id=${id} aria-label=${label} checked=${isOn}
-    disabled=${isBusy} onChange=${(e) => {
-      const wanted = e.target.checked;
-      // It only changes when that has happened.
-      e.target.checked = isOn;
-      onChange(wanted);
-    }} />`;
-}
 
 const way = (m) => {
   if (!m.route) return t(m.is_on_demand ? "way.on_demand" : "way.offline");
@@ -325,7 +297,7 @@ function Doctor({ onBack }) {
     );
     return () => { isOver = true; };
   }, [round]);
-  const help = (f) => (chosen.texts.texts[`help.${f.code}`] ?? f.help);
+  const help = (f) => (known(`help.${f.code}`) ?? f.help);
   const bad = found?.filter((f) => f.help) ?? [];
   const good = found?.filter((f) => !f.help) ?? [];
   const summary = bad.length ? t("doctor.bad", { count: bad.length }) : t("doctor.good");
@@ -548,7 +520,7 @@ function App() {
 
 const choose = async () => {
   chosen = await invoke("settings");
-  document.documentElement.lang = isChinese() ? "zh-CN" : "en";
+  speak(chosen.texts.language, chosen.texts.texts);
 };
 
 choose().then(

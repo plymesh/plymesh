@@ -2,18 +2,20 @@
 //! files of the program, which commands change.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::{fs, io};
 
 use plymesh::{Builder, Endpoint, Proxy};
 use plymesh_callback::{DEFAULT_TIMEOUT_MS, Settings};
-use plymesh_network::is_name;
+use plymesh_network::{Subnet, is_name};
 use plymesh_system::files::{read, write};
-use serde::Deserialize;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer};
 use toml::Value;
 
 pub const CONFIG_FILE: &str = "config.toml";
+const WEB_PORT: u16 = 41080;
 /// The same as without a file.
 const EXAMPLE: &str = include_str!("../../../deploy/plymesh-control.toml");
 
@@ -29,7 +31,35 @@ pub struct Config {
     /// For reaching relays. `env` takes it from the environment.
     proxy: Option<String>,
     pub log: String,
+    pub web: WebSettings,
     auth: Vec<Auth>,
+}
+
+/// The web page, see [`crate::web`].
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WebSettings {
+    pub listen: Vec<SocketAddr>,
+    /// Other programs that say where a request comes from.
+    #[serde(deserialize_with = "read_proxies")]
+    pub proxies: Vec<Subnet>,
+}
+
+impl Default for WebSettings {
+    fn default() -> Self {
+        Self { listen: vec![(Ipv4Addr::LOCALHOST, WEB_PORT).into()], proxies: Vec::new() }
+    }
+}
+
+/// Addresses, or ranges of them.
+fn read_proxies<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Subnet>, D::Error> {
+    let read = |text: String| {
+        let one = |ip: IpAddr| Subnet::new(ip, if ip.is_ipv4() { 32 } else { 128 }).ok();
+        let subnet = text.parse().ok().or_else(|| one(text.parse().ok()?));
+        let error = || format!("{text:?} is not an address, and not a range like 172.16.0.0/12");
+        subnet.ok_or_else(|| D::Error::custom(error()))
+    };
+    Vec::<String>::deserialize(from)?.into_iter().map(read).collect()
 }
 
 /// A service that decides who can join.
@@ -47,7 +77,8 @@ impl Default for Config {
     fn default() -> Self {
         let (port, listen_tcp, proxy) = (None, Vec::new(), None);
         let (log, auth) = ("info".into(), Vec::new());
-        Self { port, listen_tcp, relay_only: false, proxy, log, auth }
+        let web = WebSettings::default();
+        Self { port, listen_tcp, relay_only: false, proxy, log, web, auth }
     }
 }
 
@@ -122,14 +153,29 @@ mod tests {
         assert!(config.port.is_none() && !config.relay_only && config.log == "info");
         // With everything that is only a comment.
         let is_setting = |l: &&str| {
-            l.strip_prefix("# ").is_some_and(|l| l.contains(" = ") || l.starts_with("[["))
+            l.strip_prefix("# ").is_some_and(|l| l.contains(" = ") || l.starts_with('['))
         };
         let all: Vec<_> =
             EXAMPLE.lines().filter(is_setting).map(|l| l.trim_start_matches("# ")).collect();
         let config: Config = toml::from_str(&all.join("\n")).unwrap();
         assert!(config.port.is_some() && !config.listen_tcp.is_empty() && config.proxy.is_some());
         assert!(config.services(Path::new("x")).unwrap().contains_key("login"));
+        assert!(config.web.listen.len() == 2 && config.web.proxies.len() == 2);
         assert!(toml::from_str::<Config>("prot = 5").is_err());
+    }
+
+    #[test]
+    fn the_web_page_is_only_here_by_default() {
+        let read = |text: &str| toml::from_str::<Config>(text).map(|c| c.web);
+        for text in ["", "[web]", "[web]\nproxies = ['127.0.0.1']"] {
+            assert_eq!(read(text).unwrap().listen, ["127.0.0.1:41080".parse().unwrap()]);
+        }
+        assert!(read("[web]\nlisten = []").unwrap().listen.is_empty());
+        let web = read("[web]\nproxies = ['::1', '172.16.0.0/12']").unwrap();
+        assert_eq!(web.proxies, ["::1/128", "172.16.0.0/12"].map(|s| s.parse().unwrap()));
+        for bad in ["proxies = ['nginx']", "proxies = ['172.16.0.1/12']", "listen = [':5']"] {
+            assert!(read(&format!("[web]\n{bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

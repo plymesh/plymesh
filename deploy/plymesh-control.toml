@@ -18,6 +18,11 @@
 # 日志级别：error、warn、info、debug。
 # log = "info"
 
+# 管理网页，用 plymesh-control web password 设置密码后才能打开，见 docs/app/control.md。
+# [web]
+# listen = ["0.0.0.0:41080", "[::]:41080"]     # 默认只有这台电脑能打开：["127.0.0.1:41080"]
+# proxies = ["127.0.0.1", "172.16.0.0/12"]     # 前面的 nginx 等，由它们说明访问者的地址
+
 # 由自己的服务决定谁可以加入，例如公司的账号系统，见 docs/app/control.md。
 # 用 plymesh-control key create <网络> --auth login 创建的 key 会询问它。
 # [[auth]]

@@ -10,6 +10,7 @@ use plymesh_client::interface::Interfaces;
 use plymesh_client_commands::status::RouteStatus;
 use plymesh_client_commands::{Command, Progress};
 use plymesh_control::commands as control;
+use plymesh_control::events::{Action, By, Source};
 use plymesh_control::network::KeyKind;
 use plymesh_network::messages::CONTROL;
 use plymesh_network::{Member, NetworkKey};
@@ -143,9 +144,10 @@ async fn computers_wait_for_an_approval() {
 async fn removed_members_are_cut_off() {
     let ([a, mut b, mut c], control) = three("").await;
     b.stop().await;
+    let before = own_addresses(&c).await;
     let notes = control.remove("c").await.unwrap().notes;
     // The key that everybody has used is still there.
-    assert!(notes.len() == 1 && notes[0].contains("key remove"), "{notes:?}");
+    assert!(notes.len() == 1 && notes[0].text.contains("key remove"), "{notes:?}");
     let soon = Duration::from_secs(5);
     tokio::join!(a.sees_within(&[], soon), c.sees_within(&[], soon));
     assert!(c.network().await.is_removed);
@@ -157,9 +159,25 @@ async fn removed_members_are_cut_off() {
     assert!(c.online().await.is_empty() && b.online().await == ["a.home"]);
     assert!(control.remove("c").await.is_err());
 
-    // With a key, it can come back.
-    c.join(&control.code().await, "c").await.unwrap();
+    // With a key, it can come back, and is the same as before.
+    assert_eq!(c.join(&control.code().await, "other").await.unwrap(), "c.home");
+    assert_eq!(own_addresses(&c).await, before);
     tokio::join!(b.sees(&["a.home", "c.home"]), c.sees(&["a.home", "b.home"]));
+    transfer(&b, &c, "c.home").await;
+    let events = control.events().await;
+    let last: Vec<_> = events.iter().rev().take(3).map(|e| (e.by.source, e.deed.action)).collect();
+    let expected = [
+        (Source::Key, Action::MemberJoined),
+        (Source::Command, Action::KeyCreated),
+        (Source::Command, Action::MemberRemoved),
+    ];
+    assert_eq!(last, expected, "{events:?}");
+    assert_eq!(events.last().unwrap().deed.object.as_deref(), Some("c"));
+}
+
+async fn own_addresses(computer: &Computer) -> Vec<String> {
+    let members = computer.network().await.members;
+    members.into_iter().find(|m| m.is_own).unwrap().addresses
 }
 
 /// Members tell each other, so that it does not matter if the program stops at once.
@@ -186,6 +204,8 @@ async fn members_can_leave() {
     tokio::join!(a.sees(&["c.home"]), c.sees(&["a.home"]));
     assert!(b.ask(Command::Networks).await.unwrap().networks.is_empty());
     assert_eq!(control.status().await.members.len(), 2);
+    let last = control.events().await.pop().unwrap();
+    assert_eq!((last.by, last.deed.action), (By::MEMBER, Action::MemberLeft));
     control.stop().await;
     assert!(!a.leave().await.unwrap().notes.is_empty());
     c.sees(&[]).await;

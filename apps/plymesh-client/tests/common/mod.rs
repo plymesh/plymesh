@@ -18,6 +18,7 @@ use plymesh_client_commands::status::{NetworkStatus, RouteStatus};
 use plymesh_client_commands::{Command, Reply};
 use plymesh_control::commands as control;
 use plymesh_control::control::{PROGRAM, Running};
+use plymesh_control::events::Event;
 use plymesh_control::network::KeyKind;
 use plymesh_relay::server::Server;
 use plymesh_relay::state::StateDir;
@@ -204,7 +205,7 @@ impl Control {
         let request = control::Request { own: commands.secret.clone(), command };
         let reply: control::Reply = commands.ask(&request, |_| true).await.unwrap();
         match reply.error {
-            Some(error) => Err(error),
+            Some(error) => Err(error.text),
             None => Ok(reply),
         }
     }
@@ -216,6 +217,14 @@ impl Control {
 
     pub async fn status(&self) -> control::NetworkStatus {
         self.ask(control::Command::Status).await.unwrap().networks.remove(0)
+    }
+
+    /// What was done, and by whom.
+    pub async fn events(&self) -> Vec<Event> {
+        let command = control::Command::Events { count: 100 };
+        let mut all = self.ask(command).await.unwrap().events;
+        all.reverse();
+        all
     }
 
     pub async fn sees(&self, what: &str, f: impl Fn(&control::NetworkStatus) -> bool) {
@@ -270,7 +279,8 @@ impl Control {
     pub async fn add_relay(&self, address: &str, token: Option<&str>) -> Vec<String> {
         let (address, token) = (address.into(), token.map(Into::into));
         let command = control::Command::AddRelay { network: "home".into(), address, token };
-        self.ask(command).await.unwrap().notes
+        let notes = self.ask(command).await.unwrap().notes;
+        notes.into_iter().map(|n| n.text).collect()
     }
 
     pub async fn remove_relay(&self, relay: &str, force: bool) -> Result<control::Reply, String> {

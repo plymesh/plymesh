@@ -13,6 +13,7 @@ use aws_lc_rs::hmac;
 use common::{Computer, Control, PATIENCE, TempDir};
 use plymesh_client_commands::{Command, Progress, Reply};
 use plymesh_control::commands as control;
+use plymesh_control::events::{Action, By, Deed, Source};
 use plymesh_control::network::KeyKind;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -174,11 +175,11 @@ async fn a_service_decides_who_can_join() {
     // The user hears at once if the service does not work. The key can be used later.
     let create = || control::Command::CreateKey { network: "home".into(), kind: kind() };
     let reply = control.ask(create()).await.unwrap();
-    assert!(reply.notes.iter().any(|n| n.contains("status 500")), "{:?}", reply.notes);
+    assert!(reply.notes.iter().any(|n| n.text.contains("status 500")), "{:?}", reply.notes);
     assert_eq!(services(&control).await, [("login".into(), Some("status 500".into()))]);
     service.answers(|_| Some(json!({})));
     let reply = control.ask(create()).await.unwrap();
-    assert!(!reply.notes.iter().any(|n| n.contains("service")), "{:?}", reply.notes);
+    assert!(!reply.notes.iter().any(|n| n.text.contains("service")), "{:?}", reply.notes);
     assert_eq!(services(&control).await, [("login".into(), None)]);
     let code = reply.text.unwrap();
 
@@ -214,6 +215,10 @@ async fn a_service_decides_who_can_join() {
     assert!(status.members.iter().all(|m| m.user.as_deref() == Some("ann")));
     let used = status.keys.iter().find(|k| k.uses > 0).unwrap();
     assert_eq!((used.uses, used.service.as_deref()), (2, Some("login")));
+    let last = control.events().await.pop().unwrap();
+    assert_eq!(last.by, By::new(Source::Service, "login"));
+    let expected = Deed::new(Action::MemberJoined).object("ann-s-box-2").detail(Some("ann"));
+    assert_eq!(last.deed, expected.node(b.address().node));
 
     // Without the key, nobody has to be asked.
     let count = service.asked("join").len();
@@ -274,6 +279,9 @@ async fn members_stay_while_the_service_is_down() {
     service.is_asked("renew", count + 2).await;
     tokio::join!(a.sees(&["c.home"]), b.sees(&[]), c.sees(&["a.home"]));
     assert!(b.network().await.is_removed);
+    let last = control.events().await.pop().unwrap();
+    let deed = Deed::new(Action::MemberRemoved).object("b").detail(Some("b"));
+    assert_eq!((last.by.source, last.deed), (Source::Service, deed.node(b.address().node)));
     let users = service.asked("renew").into_iter().map(|r| r["user"].clone());
     assert!(users.clone().any(|u| u == "a") && users.clone().all(|u| u == "a" || u == "b"));
     // Nobody is asked about again so soon.
@@ -369,7 +377,7 @@ async fn the_example_works() {
     let (mut control, a) = tokio::join!(Control::new(&config), Computer::new(""));
     let create = control::Command::CreateKey { network: "home".into(), kind: kind() };
     let reply = control.ask(create).await.unwrap();
-    assert!(!reply.notes.iter().any(|n| n.contains("service")), "{:?}", reply.notes);
+    assert!(!reply.notes.iter().any(|n| n.text.contains("service")), "{:?}", reply.notes);
     let code = reply.text.unwrap();
 
     let mut joining = join(&a, &code, "<b>laptop", None);

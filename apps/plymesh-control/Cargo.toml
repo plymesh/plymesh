@@ -10,14 +10,20 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 if-addrs.workspace = true
 plymesh.workspace = true
 plymesh-callback.workspace = true
 plymesh-local.workspace = true
 plymesh-network.workspace = true
+plymesh-page.workspace = true
 plymesh-system.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 toml.workspace = true
 tracing.workspace = true

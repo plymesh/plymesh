@@ -211,7 +211,9 @@ fn networks_can_be_joined() {
     let error = b.run(&route(&["use", lan, "--through", "nas"])).unwrap_err();
     assert!(error.contains("needs a virtual interface"), "{error}");
     a.run(&route(&["advertise", lan, "--stop"])).unwrap();
-    assert!(a.run(&route(&["list"])).unwrap().contains("there are none"));
+    // The approval ends as soon as the other program has heard about it.
+    let is_gone = || a.run(&route(&["list"])).unwrap().contains("there are none");
+    wait_until("gone", &is_gone);
 
     assert_eq!(b.run(&["network", "leave"]).unwrap(), "left office");
     assert!(b.run(&["network", "list"]).unwrap().contains("in no network"));

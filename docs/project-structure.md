@@ -20,8 +20,9 @@
 |---|---|---|
 | `crates/plymesh-proto` | 协议格式、握手和会话加密 | 开发中 |
 | `crates/plymesh-network` | 虚拟网络的成员证明、名册，以及组网程序与成员之间的消息，中继不需要 | 开发中 |
-| `crates/plymesh-system` | 系统服务、本机命令、私有文件和日志，供 `plymesh-client` 和 `plymesh-control` 使用，不面向开发者 | 开发中 |
+| `crates/plymesh-system` | 系统服务、本机命令、私有文件、日志，以及可翻译的消息，供 `plymesh-client` 和 `plymesh-control` 使用，不面向开发者 | 开发中 |
 | `crates/plymesh-client-commands` | 命令行和桌面界面与正在运行的 `plymesh-client` 通信的格式，以及 `doctor` 的检查，不面向开发者 | 开发中 |
+| `crates/plymesh-page` | 桌面界面和组网程序的网页共用的文件：Preact、样式和基本组件。没有构建步骤，不面向开发者 | 开发中 |
 | `crates/plymesh-callback` | 用签名的 HTTP 请求询问使用者自己的服务，供 `plymesh-relay` 和 `plymesh-control` 使用，不面向开发者 | 开发中 |
 | `crates/plymesh-udp` | 一次发送多个 UDP 包（Linux、Windows），供核心库和中继使用，不面向开发者 | 开发中 |
 | `crates/plymesh` | 核心 P2P 库，对外入口 | 开发中 |
@@ -29,7 +30,7 @@
 | `crates/plymesh-netstack` | 检查 IP 包，把它们装入数据报，在本机终结 TCP 连接。只处理内存中的数据，不碰系统接口，不含 `unsafe` | 开发中 |
 | `crates/plymesh-ffi` | 其他语言的绑定 | 未创建 |
 | `apps/plymesh-relay` | 自建中继服务端 | 开发中 |
-| `apps/plymesh-control` | 组网程序：持有网络的密钥，决定谁能加入，不转发数据 | 开发中 |
+| `apps/plymesh-control` | 组网程序：持有网络的密钥，决定谁能加入，不转发数据。附带管理网页 | 开发中 |
 | `apps/plymesh-client` | 开箱即用的客户端：加入网络和虚拟网卡、一台机器上的应用共用的节点、端口转发和文件传输 | 开发中 |
 | `apps/plymesh-desktop` | 客户端的窗口和托盘，只与正在运行的 `plymesh-client` 通信。编译需要系统的网页组件，因此不在默认成员中 | 开发中 |
 
@@ -44,6 +45,7 @@
 7. `plymesh-control` 不能依赖虚拟网卡和 `plymesh-netstack`，它不是网络的成员；`plymesh-client` 只能在测试中依赖它。
 8. `plymesh-client-commands` 只依赖 `plymesh-local` 和 `plymesh-system`，使用它的程序因此不包含网络代码。
 9. `plymesh-desktop` 也不能依赖核心库、`plymesh-network`、`plymesh-netstack` 和虚拟网卡：它不启动自己的节点，出错时不影响网络。
+10. `plymesh`、`plymesh-relay` 和 `plymesh-client` 不能依赖 `hyper`：只有组网程序带有网页服务端。
 
 除第 3 条外由 `scripts/check-layers.sh` 在 CI 中检查（需要 `jq`）。第 2 条按已知包名检查，引入新的虚拟网卡库时要同步更新脚本。
 
