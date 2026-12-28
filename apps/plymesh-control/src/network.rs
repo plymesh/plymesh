@@ -31,6 +31,8 @@ pub const VALIDITY: u64 = 180 * DAY;
 pub const RENEW_AFTER: u64 = VALIDITY / 3 * 2;
 /// Clocks differ a little.
 const EARLIER: u64 = 3600;
+/// Those who come back in that time get their address and name again.
+const KEEP: u64 = 90 * DAY;
 const MAX_KEYS: usize = 256;
 /// Computers that wait for an approval.
 const MAX_WAITING: usize = 64;
@@ -61,6 +63,18 @@ struct Saved {
     /// The number of the newest roster that a member has, by its ID.
     #[serde(default)]
     known: BTreeMap<String, u64>,
+    /// Those who are no members any more, the first to go first.
+    #[serde(default)]
+    left: Vec<Left>,
+}
+
+/// What somebody had as a member.
+#[derive(Clone, Serialize, Deserialize)]
+struct Left {
+    node: String,
+    name: String,
+    address: IpAddr,
+    since: u64,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -290,6 +304,7 @@ impl Network {
             approvals: BTreeMap::new(),
             since: BTreeMap::new(),
             known: BTreeMap::new(),
+            left: Vec::new(),
         };
         let mut this = Self {
             directory: parent.join(key.id().to_string()),
@@ -539,8 +554,9 @@ impl Network {
 
     // Members
 
-    /// Puts a member into the roster, with a name that is like the wanted one.
-    fn add(&self, roster: &mut Roster, node: NodeId, name: &str) -> io::Result<u32> {
+    /// Puts a member into the roster, with a name that is like the wanted one, or with what it had
+    /// before.
+    fn add(&self, roster: &mut Roster, node: NodeId, name: &str, now: u64) -> io::Result<u32> {
         let next = self.saved.next;
         if roster.get(&node).is_some() {
             return Ok(next);
@@ -549,15 +565,33 @@ impl Network {
         let IpAddr::V4(base) = range.addr() else { return Err(wrong("not an IPv4 range")) };
         let size = 1u32 << (32 - u32::from(range.prefix()));
         let used: HashSet<_> = roster.members.iter().flat_map(|e| &e.addresses).copied().collect();
-        // Not one that was free only recently, as long as there are others.
-        let mut hosts = (next..size - 1).chain(2..next.min(size - 1));
         let ip = |host| IpAddr::V4(Ipv4Addr::from(u32::from(base) + host));
-        let host = hosts.find(|h| !used.contains(&ip(*h)));
-        let host = host.ok_or_else(|| wrong("there is no address left in the network"))?;
+        let kept: Vec<_> = self.saved.left.iter().filter(|l| l.is_kept(now)).collect();
+        let id = node.to_string();
+        let own = kept.iter().find(|l| l.node == id && !used.contains(&l.address));
+        let (address, name, next) = match own {
+            Some(own) => (own.address, &own.name[..], next),
+            None => {
+                let kept: HashSet<_> = kept.iter().map(|l| l.address).collect();
+                // Not one that was free only recently, as long as there are others.
+                let mut hosts = (next..size - 1).chain(2..next.min(size - 1));
+                let is_free = |h: &u32| !used.contains(&ip(*h)) && !kept.contains(&ip(*h));
+                match hosts.find(is_free) {
+                    Some(host) => (ip(host), name, host + 1),
+                    None => {
+                        // Those who are here need it more than those who may come back.
+                        let mut all = self.saved.left.iter().map(|l| l.address);
+                        let oldest = all.find(|a| !used.contains(a));
+                        let none = || wrong("there is no address left in the network");
+                        (oldest.ok_or_else(none)?, name, next)
+                    }
+                }
+            }
+        };
         let mut entry = Entry::new(node, free_name(roster, name));
-        entry.addresses = vec![ip(host), ipv6(&self.id, &node).into()];
+        entry.addresses = vec![address, ipv6(&self.id, &node).into()];
         roster.insert(entry);
-        Ok(host + 1)
+        Ok(next)
     }
 
     /// Signs papers for somebody in the roster. The other result is what the certificate says.
@@ -633,6 +667,13 @@ impl Network {
         }
         list.sequence = now.max(list.sequence + 1);
         let signed = self.key.revoke(&list).map_err(failed)?;
+        self.saved.left.retain(|l| l.is_kept(now) && l.node != id);
+        if let Some(entry) = self.roster.get(node)
+            && let Some(address) = entry.addresses.iter().find(|a| a.is_ipv4())
+        {
+            let (name, address) = (entry.name.clone(), *address);
+            self.saved.left.push(Left { node: id.clone(), name, address, since: now });
+        }
         // It must not come back with the same one.
         self.saved.keys.retain(|k| k.used_by.as_ref() != Some(&id));
         self.saved.known.remove(&id);
@@ -816,13 +857,15 @@ impl Network {
         }
         let mut roster = self.roster.clone();
         let is_new = roster.get(&node).is_none();
-        let Ok(next) = self.add(&mut roster, node, name) else {
+        let Ok(next) = self.add(&mut roster, node, name, now) else {
             return Decision::Deny(Rejection::Full);
         };
         let done = (|| {
             if is_new {
                 self.saved.next = next;
                 self.replace_roster(roster, now)?;
+                let new = self.roster.get(&node).map_or(&[][..], |e| &e.addresses);
+                self.saved.left.retain(|l| !new.contains(&l.address));
                 let hash = hash(&proof.0);
                 let key = self.saved.keys.iter_mut().find(|k| k.hash == hash);
                 key.into_iter().for_each(|k| k.uses += 1);
@@ -864,6 +907,12 @@ impl Network {
             _ => return Err(wrong("several computers have this name, use the ID")),
         }
         self.save()
+    }
+}
+
+impl Left {
+    fn is_kept(&self, now: u64) -> bool {
+        now < self.since.saturating_add(KEEP)
     }
 }
 
@@ -1192,6 +1241,51 @@ mod tests {
         };
         // Without the network itself, the one for names, and the last one.
         assert_eq!((last.as_str(), network.roster.members.len()), ("Full", 13));
+        range::check(&network.roster, &network.id).unwrap();
+    }
+
+    #[test]
+    fn who_comes_back_is_the_same_as_before() {
+        let dir = TempDir::new();
+        let mut network = create(&dir, "10.1.2.0/28");
+        let (_, proof) = key(&mut network, FIXED);
+        let address = |n: &Network, node: &NodeId| n.roster.get(node).unwrap().addresses[0];
+        let name = |n: &Network, node: &NodeId| n.roster.get(node).unwrap().name.clone();
+        let [a, b, c] = [(); 3].map(|()| node());
+        for node in [a, b, c] {
+            ask(&mut network, node, &proof, NOW).unwrap();
+        }
+        network.rename(&a, "nas", NOW).unwrap();
+        let before = [a, b, c].map(|n| address(&network, &n));
+        for (i, node) in [a, b, c].iter().enumerate() {
+            network.remove(node, NOW + i as u64).unwrap();
+        }
+        let mut network = load(&network);
+        ask(&mut network, a, &proof, NOW + KEEP - 1).unwrap();
+        assert_eq!((address(&network, &a), &name(&network, &a)[..]), (before[0], "nas"));
+
+        // Somebody else has the name now, but not the address.
+        let other = admit(&mut network, "laptop-2");
+        ask(&mut network, b, &proof, NOW + KEEP).unwrap();
+        assert_eq!(address(&network, &b), before[1]);
+        assert_eq!(name(&network, &b), "laptop-2-2");
+        // It has been away for too long, but nobody else needs the address yet.
+        ask(&mut network, c, &proof, NOW + KEEP + 2).unwrap();
+        assert_ne!(address(&network, &c), before[2]);
+
+        // The first to go makes room for others.
+        let gone = [other.node, b].map(|n| (n, address(&network, &n)));
+        network.remove(&other.node, NOW + KEEP + 3).unwrap();
+        network.remove(&b, NOW + KEEP + 4).unwrap();
+        let mut last = Vec::new();
+        for _ in 0..13 - network.roster.members.len() {
+            let node = node();
+            ask(&mut network, node, &proof, NOW + KEEP + 5).unwrap();
+            last.push(address(&network, &node));
+        }
+        assert_eq!(last[last.len() - 2..], gone.map(|(_, address)| address));
+        assert_eq!(ask(&mut network, b, &proof, NOW + KEEP + 5).unwrap_err(), "Full");
+        assert!(network.saved.left.is_empty());
         range::check(&network.roster, &network.id).unwrap();
     }
 
